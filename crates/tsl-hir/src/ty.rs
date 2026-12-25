@@ -6,10 +6,11 @@
 //! handles and are used like enum variants: `Ty::F64`, `Ty::Str`, ...
 
 use std::{
-    collections::HashMap,
     fmt,
     sync::{OnceLock, RwLock},
 };
+
+use tsl_diagnostics::map::HashMap;
 
 /// A ts-lite type.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,8 +159,10 @@ const PRIMITIVES: [TyKind; 15] = [
 ];
 
 struct Interner {
-    kinds: Vec<TyKind>,
-    index: HashMap<TyKind, u32>,
+    /// (Never freed, as the interner itself: read without copying them, see
+    /// [`Ty::kind_ref`].)
+    kinds: Vec<&'static TyKind>,
+    index: HashMap<&'static TyKind, u32>,
     class_names: Vec<String>,
     /// The names of recursive type aliases (see [`Ty::reserve_recursive`]).
     recursive_names: HashMap<u32, String>,
@@ -168,17 +171,20 @@ struct Interner {
 fn interner() -> &'static RwLock<Interner> {
     static INTERNER: OnceLock<RwLock<Interner>> = OnceLock::new();
     INTERNER.get_or_init(|| {
-        let kinds = PRIMITIVES.to_vec();
+        let kinds: Vec<&'static TyKind> = PRIMITIVES
+            .iter()
+            .map(|k| &*Box::leak(Box::new(k.clone())))
+            .collect();
         let index = kinds
             .iter()
             .enumerate()
-            .map(|(i, k)| (k.clone(), i as u32))
+            .map(|(i, k)| (*k, i as u32))
             .collect();
         RwLock::new(Interner {
             kinds,
             index,
             class_names: Vec::new(),
-            recursive_names: HashMap::new(),
+            recursive_names: HashMap::default(),
         })
     })
 }
@@ -211,7 +217,8 @@ impl Ty {
             return Ty(i);
         }
         let i = w.kinds.len() as u32;
-        w.kinds.push(kind.clone());
+        let kind: &'static TyKind = Box::leak(Box::new(kind));
+        w.kinds.push(kind);
         w.index.insert(kind, i);
         Ty(i)
     }
@@ -224,7 +231,8 @@ impl Ty {
     pub fn reserve_recursive(name: &str) -> Ty {
         let mut w = interner().write().expect("type interner");
         let i = w.kinds.len() as u32;
-        w.kinds.push(TyKind::Union(Vec::new()));
+        static RESERVED: TyKind = TyKind::Union(Vec::new());
+        w.kinds.push(&RESERVED);
         w.recursive_names.insert(i, name.to_string());
         Ty(i)
     }
@@ -234,13 +242,13 @@ impl Ty {
     /// it empty) for any other body. Later unions of the same members are this
     /// type.
     pub fn define_recursive(self, body: Ty) -> bool {
-        let kind = body.kind();
-        let shape = match &kind {
+        let kind = body.kind_ref();
+        let shape = match kind {
             // (`type A = string | A` refers to itself directly.)
             TyKind::Union(members) => !members.contains(&self),
             // `type A<T> = readonly (T | A<T>)[]`: an array of a union.
             TyKind::Array(e) | TyKind::ReadonlyArray(e) => {
-                matches!(e.kind(), TyKind::Union(_))
+                matches!(e.kind_ref(), TyKind::Union(_))
             }
             _ => false,
         };
@@ -248,7 +256,7 @@ impl Ty {
             return false;
         }
         let mut w = interner().write().expect("type interner");
-        w.kinds[self.0 as usize] = kind.clone();
+        w.kinds[self.0 as usize] = kind;
         w.index.insert(kind, self.0);
         true
     }
@@ -273,7 +281,7 @@ impl Ty {
 
     /// Whether this is a `readonly T[]`.
     pub fn is_readonly_array(self) -> bool {
-        matches!(self.kind(), TyKind::ReadonlyArray(_))
+        matches!(self.kind_ref(), TyKind::ReadonlyArray(_))
     }
 
     /// `RegExpExecArray` (`exec`) or `RegExpMatchArray`.
@@ -316,16 +324,16 @@ impl Ty {
 
     /// The class type and extra properties of a [`TyKind::Ext`] type.
     pub fn ext_parts(self) -> Option<(Ty, Vec<(String, Ty)>)> {
-        match self.kind() {
-            TyKind::Ext(base, fields) => Some((base, fields)),
+        match self.kind_ref() {
+            TyKind::Ext(base, fields) => Some((*base, fields.clone())),
             _ => None,
         }
     }
 
     /// The class type of a [`TyKind::Ext`] type, or the type itself.
     pub fn without_ext(self) -> Ty {
-        match self.kind() {
-            TyKind::Ext(base, _) => base,
+        match self.kind_ref() {
+            TyKind::Ext(base, _) => *base,
             _ => self,
         }
     }
@@ -352,7 +360,7 @@ impl Ty {
 
     /// Whether this is a function type with a rest parameter.
     pub fn has_rest(self) -> bool {
-        matches!(self.kind(), TyKind::Func(_, _, true))
+        matches!(self.kind_ref(), TyKind::Func(_, _, true))
     }
 
     /// The literal type of `values` (one base); `boolean` for both
@@ -376,8 +384,8 @@ impl Ty {
 
     /// The base and values of a literal type.
     pub fn literals(self) -> Option<(Ty, Vec<Lit>)> {
-        match self.kind() {
-            TyKind::Literal(base, values) => Some((base, values)),
+        match self.kind_ref() {
+            TyKind::Literal(base, values) => Some((*base, values.clone())),
             _ => None,
         }
     }
@@ -385,8 +393,8 @@ impl Ty {
     /// The base of a literal type (its representation), or the type
     /// itself.
     pub fn repr(self) -> Ty {
-        match self.kind() {
-            TyKind::Literal(base, _) => base,
+        match self.kind_ref() {
+            TyKind::Literal(base, _) => *base,
             _ => self,
         }
     }
@@ -394,9 +402,9 @@ impl Ty {
     /// The type with literal types (also in a union) replaced by their
     /// bases, as for a mutable variable initialized with a value of it.
     pub fn widened(self) -> Ty {
-        match self.kind() {
-            TyKind::Literal(base, _) => base,
-            TyKind::Union(members) => Ty::union(members.into_iter().map(Ty::widened)),
+        match self.kind_ref() {
+            TyKind::Literal(base, _) => *base,
+            TyKind::Union(members) => Ty::union(members.iter().map(|m| m.widened())),
             _ => self,
         }
     }
@@ -405,15 +413,18 @@ impl Ty {
     /// conversion: `to` is its base or a literal type of the same base with
     /// all of its values.
     pub fn lit_within(self, to: Ty) -> bool {
-        let Some((base, values)) = self.literals() else {
+        let TyKind::Literal(base, values) = self.kind_ref() else {
             return false;
         };
-        if to == base {
+        if to == *base {
             return true;
         }
-        match to.literals() {
-            Some((b, all)) => b == base && values.iter().all(|v| all.contains(v)),
-            None => false,
+        match to.kind_ref() {
+            // (Both sorted.)
+            TyKind::Literal(b, all) => {
+                b == base && values.iter().all(|v| all.binary_search(v).is_ok())
+            }
+            _ => false,
         }
     }
 
@@ -427,15 +438,17 @@ impl Ty {
         if self.widened() != to.widened() {
             return false;
         }
-        let want = to.members();
-        self.members()
-            .iter()
-            .all(|m| want.contains(m) || want.iter().any(|w| m.lit_within(*w)))
+        to.with_members(|want| {
+            self.with_members(|have| {
+                have.iter()
+                    .all(|m| want.contains(m) || want.iter().any(|w| m.lit_within(*w)))
+            })
+        })
     }
 
     /// Whether this is a literal type.
     pub fn is_literal(self) -> bool {
-        matches!(self.kind(), TyKind::Literal(..))
+        matches!(self.kind_ref(), TyKind::Literal(..))
     }
 
     /// The union of `members` (flattened and deduplicated; literal types
@@ -444,7 +457,7 @@ impl Ty {
     pub fn union(members: impl IntoIterator<Item = Ty>) -> Ty {
         let mut flat: Vec<Ty> = Vec::new();
         for m in members {
-            match m.kind() {
+            match m.kind_ref() {
                 // (An empty union is a recursive alias not defined yet,
                 // which stays a member.)
                 TyKind::Union(inner) if !inner.is_empty() => flat.extend(inner),
@@ -491,9 +504,17 @@ impl Ty {
 
     /// The members of a union, or the type itself.
     pub fn members(self) -> Vec<Ty> {
-        match self.kind() {
-            TyKind::Union(m) => m,
+        match self.kind_ref() {
+            TyKind::Union(m) => m.clone(),
             _ => vec![self],
+        }
+    }
+
+    /// Whether `m` is one of [`Ty::members`].
+    pub fn has_member(self, m: Ty) -> bool {
+        match self.kind_ref() {
+            TyKind::Union(ms) => ms.contains(&m),
+            _ => self == m,
         }
     }
 
@@ -501,25 +522,27 @@ impl Ty {
     /// members spread in (`M | null` built while `M` was being defined, in
     /// `type M = ... | { sub?: (M | null)[] }`); other types as they are.
     pub fn flat(self) -> Ty {
-        match self.kind() {
+        match self.kind_ref() {
             TyKind::Union(ms)
                 if ms
                     .iter()
-                    .any(|m| matches!(m.kind(), TyKind::Union(inner) if !inner.is_empty())) =>
+                    .any(|m| matches!(m.kind_ref(), TyKind::Union(inner) if !inner.is_empty())) =>
             {
-                Ty::union(ms)
+                Ty::union(ms.iter().copied())
             }
             _ => self,
         }
     }
 
     pub fn is_union(self) -> bool {
-        matches!(self.kind(), TyKind::Union(_))
+        matches!(self.kind_ref(), TyKind::Union(_))
     }
 
     /// Whether `null` or `undefined` is a value of this type.
     pub fn is_nullable(self) -> bool {
-        self == Ty::Unknown || self == Ty::Any || self.members().iter().any(|t| t.is_nullish())
+        self == Ty::Unknown
+            || self == Ty::Any
+            || self.with_members(|m| m.iter().any(|t| t.is_nullish()))
     }
 
     /// Whether this is `null` or `undefined`.
@@ -532,7 +555,16 @@ impl Ty {
         if self.is_dynamic() {
             return self;
         }
-        Ty::union(self.members().into_iter().filter(|t| !t.is_nullish()))
+        // (Without them, and with no recursive alias among its members to
+        // spread in, it is the union it already is.)
+        let as_is = self.with_members(|m| {
+            !m.iter()
+                .any(|t| t.is_nullish() || matches!(t.kind_ref(), TyKind::Union(_)))
+        });
+        if as_is && !matches!(self.kind_ref(), TyKind::Union(m) if m.is_empty()) {
+            return self;
+        }
+        self.with_members(|m| Ty::union(m.iter().copied().filter(|t| !t.is_nullish())))
     }
 
     /// The nullish members of this type (`never` when there are none).
@@ -553,8 +585,8 @@ impl Ty {
 
     /// The value type of a dictionary type.
     pub fn dict_value(self) -> Option<Ty> {
-        match self.kind() {
-            TyKind::Dict(v) => Some(v),
+        match self.kind_ref() {
+            TyKind::Dict(v) => Some(*v),
             _ => None,
         }
     }
@@ -576,8 +608,8 @@ impl Ty {
 
     /// Parameters and return type of a function type.
     pub fn signature(self) -> Option<(Vec<Ty>, Ty)> {
-        match self.kind() {
-            TyKind::Func(p, r, _) => Some((p, r)),
+        match self.kind_ref() {
+            TyKind::Func(p, r, _) => Some((p.clone(), *r)),
             _ => None,
         }
     }
@@ -585,28 +617,41 @@ impl Ty {
     /// Whether compatibility with this type is structural (interfaces and
     /// object types).
     pub fn is_structural(self) -> bool {
-        matches!(self.kind(), TyKind::Interface(_) | TyKind::Object(_))
+        matches!(self.kind_ref(), TyKind::Interface(_) | TyKind::Object(_))
     }
 
     /// The class of a class type.
     pub fn class(self) -> Option<ClassUid> {
-        match self.kind() {
-            TyKind::Class(c) => Some(c),
+        match self.kind_ref() {
+            TyKind::Class(c) => Some(*c),
             TyKind::Ext(base, _) => base.class(),
             _ => None,
         }
     }
 
     pub fn kind(self) -> TyKind {
-        interner().read().expect("type interner").kinds[self.0 as usize].clone()
+        self.kind_ref().clone()
+    }
+
+    /// The structure of this type, without copying it.
+    pub fn kind_ref(self) -> &'static TyKind {
+        interner().read().expect("type interner").kinds[self.0 as usize]
+    }
+
+    /// The members of a union, or the type itself, without copying them.
+    fn with_members<R>(self, f: impl FnOnce(&[Ty]) -> R) -> R {
+        match self.kind_ref() {
+            TyKind::Union(m) => f(m),
+            _ => f(&[self]),
+        }
     }
 
     /// The element type of an array type.
     pub fn elem(self) -> Option<Ty> {
-        match self.kind() {
-            TyKind::Array(e) | TyKind::ReadonlyArray(e) => Some(e),
+        match self.kind_ref() {
+            TyKind::Array(e) | TyKind::ReadonlyArray(e) => Some(*e),
             TyKind::MatchArray(_) => Some(Ty::union([Ty::Str, Ty::Undefined])),
-            TyKind::MatchIndices(e) => Some(e),
+            TyKind::MatchIndices(e) => Some(*e),
             _ => None,
         }
     }
@@ -614,7 +659,7 @@ impl Ty {
     /// The element types of a tuple type `[A, B]` (an object type whose
     /// fields are exactly `"0"` .. `"n-1"`, `n > 0`).
     pub fn tuple_fields(self) -> Option<Vec<Ty>> {
-        let TyKind::Object(fields) = self.kind() else {
+        let TyKind::Object(fields) = self.kind_ref() else {
             return None;
         };
         let n = fields.len();
@@ -624,10 +669,10 @@ impl Ty {
         let mut out = vec![Ty::Error; n];
         for (name, t) in fields {
             let i: usize = name.parse().ok()?;
-            if i >= n || name != i.to_string() {
+            if i >= n || *name != i.to_string() {
                 return None;
             }
-            out[i] = t;
+            out[i] = *t;
         }
         Some(out)
     }
@@ -676,7 +721,7 @@ impl Ty {
             || self.is_nullish()
             || self.is_dynamic()
             || matches!(
-                self.kind(),
+                self.kind_ref(),
                 TyKind::Array(_)
                     | TyKind::ReadonlyArray(_)
                     | TyKind::MatchArray(_)
@@ -754,7 +799,7 @@ impl fmt::Display for Ty {
             TyKind::MatchArray(false) => f.write_str("RegExpMatchArray"),
             TyKind::MatchIndices(_) => f.write_str("RegExpIndicesArray"),
             TyKind::Array(e) | TyKind::ReadonlyArray(e) => {
-                let ro = if matches!(self.kind(), TyKind::ReadonlyArray(_)) {
+                let ro = if matches!(self.kind_ref(), TyKind::ReadonlyArray(_)) {
                     "readonly "
                 } else {
                     ""
@@ -814,7 +859,7 @@ impl fmt::Display for Ty {
                     if i > 0 {
                         f.write_str(" | ")?;
                     }
-                    if matches!(m.kind(), TyKind::Func(..)) {
+                    if matches!(m.kind_ref(), TyKind::Func(..)) {
                         write!(f, "({m})")?;
                     } else {
                         write!(f, "{m}")?;

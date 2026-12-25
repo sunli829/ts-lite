@@ -22,7 +22,7 @@
 //! the program is known non-null after it is assigned a known one.
 
 use crate::{
-    cfg, BlockId, Function, Inst, MTy, NullKey, NullOp, Program, Terminator, TypeTest, Var,
+    cfg, par, BlockId, Function, Inst, MTy, NullKey, NullOp, Program, Terminator, TypeTest, Var,
 };
 
 /// Completes the null checks of every function and removes redundant ones.
@@ -39,9 +39,9 @@ pub fn insert_null_checks(prog: &mut Program) {
     }
     let once: Vec<bool> = sets.iter().map(|&n| n == 1).collect();
     let init = prog.init.0 as usize;
-    for (i, f) in prog.funcs.iter_mut().enumerate() {
-        null_checks(f, if i == init { &once } else { &[] });
-    }
+    par::map_mut(&mut prog.funcs, |i, f| {
+        null_checks(f, if i == init { &once } else { &[] })
+    });
 }
 
 /// The references instruction `inst` dereferences (they must not be

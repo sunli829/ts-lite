@@ -9,7 +9,7 @@
 //! does not move objects, so the copies in machine registers stay valid
 //! and nothing is reloaded after a call.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use cranelift_codegen::ir::{
     self,
@@ -29,7 +29,7 @@ use tsl_runtime::{
     string, NULL, UNDEFINED,
 };
 
-use crate::{clif_ty, sig_code, Helpers};
+use crate::{clif_ty, sig_code, Callable, Helpers};
 
 const NO_ARGS: &[BlockArg] = &[];
 
@@ -85,7 +85,7 @@ struct Ctx<'a, 'b> {
     b: FunctionBuilder<'b>,
     m: &'a mut JITModule,
     h: &'a Helpers,
-    ids: &'a HashMap<u32, FuncId>,
+    ids: &'a Callable<'a>,
     f: &'a mir::Function,
     vars: Vec<Variable>,
     blocks: Vec<ir::Block>,
@@ -489,13 +489,18 @@ impl Ctx<'_, '_> {
     /// otherwise `u32::MAX`. `i` must be in bounds either way (it is
     /// computed from a clamped class index).
     fn table_func(&mut self, off: i32, i: Value, ok: Value) -> Value {
+        let func = self.table_entry(off, i);
+        let none = self.i32c(-1);
+        self.b.ins().select(ok, func, none)
+    }
+
+    /// Entry `i` of the `u32` table at `VmCtx` offset `off`.
+    fn table_entry(&mut self, off: i32, i: Value) -> Value {
         let table = self.b.ins().load(types::I64, mem(), self.ctx, off);
         let wide = self.b.ins().uextend(types::I64, i);
         let byte = self.b.ins().ishl_imm_u(wide, 2);
         let addr = self.b.ins().iadd(table, byte);
-        let func = self.b.ins().load(types::I32, mem(), addr, 0);
-        let none = self.i32c(-1);
-        self.b.ins().select(ok, func, none)
+        self.b.ins().load(types::I32, mem(), addr, 0)
     }
 
     /// Calls function `func` (`u32::MAX`: unknown unless `known_valid`) through
@@ -1081,7 +1086,7 @@ pub(crate) fn function(
     // The function's index (recorded in stack traces).
     index: u32,
     f: &mir::Function,
-    ids: &HashMap<u32, FuncId>,
+    ids: &Callable,
     helpers: &Helpers,
 ) {
     let mut b = FunctionBuilder::new(func, fctx);
@@ -1156,12 +1161,12 @@ pub(crate) fn function(
         vars,
         blocks,
         err: bail,
-        landings: HashMap::new(),
+        landings: HashMap::default(),
         ctx,
         roots,
         live_across: None,
-        known_const: HashMap::new(),
-        fresh_objs: HashSet::new(),
+        known_const: HashMap::default(),
+        fresh_objs: HashSet::default(),
         cur_block: 0,
         cur_loc: func_loc,
         hoisted_buf,
@@ -1578,12 +1583,12 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         }
         // A function not compiled yet: through the entry table once it is
         // (directly in its own calling convention), the runtime until then.
-        Inst::Call { dst, func, args } if !c.ids.contains_key(&func.0) => {
+        Inst::Call { dst, func, args } if !c.ids.contains(func.0) => {
             let k = c.i32c(func.0 as i64);
             c.call_dispatch(k, Helper::Call, &[k], args, *dst, true);
         }
         Inst::Call { dst, func, args } => {
-            let id = c.ids[&func.0];
+            let id = c.ids.get(func.0).expect("callable");
             let fref = c.m.declare_func_in_func(id, c.b.func);
             let mut vals = vec![ctx];
             for a in args {
@@ -2288,9 +2293,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 .then(|| c.h.iface_targets.get(&(*iface, *method)))
                 .flatten()
                 .filter(|targets| {
-                    targets.iter().all(|&(_, fid)| {
-                        c.ids.contains_key(&fid) && c.h.func_sigs[fid as usize] == code
-                    })
+                    targets
+                        .iter()
+                        .all(|&(_, fid)| c.ids.contains(fid) && c.h.func_sigs[fid as usize] == code)
                 });
             if let Some(targets) = guarded {
                 // Polymorphic guarded direct dispatch (1..=4 implementing
@@ -2317,7 +2322,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                     c.b.ins().brif(matches, hit, NO_ARGS, next, NO_ARGS);
 
                     c.b.switch_to_block(hit);
-                    let id = c.ids[&fid];
+                    let id = c.ids.get(fid).expect("callable");
                     let fref = c.m.declare_func_in_func(id, c.b.func);
                     let spilled = c.spill_roots();
                     let call = c.b.ins().call(fref, &vals);
@@ -2357,7 +2362,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                     c.set(*d, v);
                 }
             } else {
-                // itables[(class * n_ifaces + iface) * it_stride + method]
+                // itables[itables[class * n_ifaces + iface] + method]
                 let obj = c.get_raw(args[0]);
                 let (class, ok) = c.class_of(obj);
                 let row = if c.h.n_ifaces == 1 {
@@ -2370,15 +2375,11 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 } else {
                     c.b.ins().iadd_imm_s(row, *iface as i64)
                 };
-                let row = if c.h.it_stride == 1 {
-                    row
-                } else {
-                    c.b.ins().imul_imm_u(row, c.h.it_stride as i64)
-                };
+                let place = c.table_entry(ctx_offset::ITABLES, row);
                 let i = if *method == 0 {
-                    row
+                    place
                 } else {
-                    c.b.ins().iadd_imm_s(row, *method as i64)
+                    c.b.ins().iadd_imm_s(place, *method as i64)
                 };
                 let func = c.table_func(ctx_offset::ITABLES, i, ok);
                 let iv = c.i32c(*iface as i64);
@@ -2805,8 +2806,8 @@ fn plan_loop_buf_hoisting(
         }
     }
 
-    let mut hoist_at_pre: HashMap<usize, Vec<(mir::Var, Variable)>> = HashMap::new();
-    let mut hoisted_buf: HashMap<(usize, mir::Var), Variable> = HashMap::new();
+    let mut hoist_at_pre: HashMap<usize, Vec<(mir::Var, Variable)>> = HashMap::default();
+    let mut hoisted_buf: HashMap<(usize, mir::Var), Variable> = HashMap::default();
 
     for head in 0..n {
         if preds[head].len() != 2 {
@@ -2991,7 +2992,7 @@ fn new_object_skip_zero(
 fn rooted_vars(
     f: &mir::Function,
     live: &tsl_mir::live::Liveness,
-    ids: &HashMap<u32, FuncId>,
+    ids: &Callable,
     no_gc: &[bool],
 ) -> Vec<bool> {
     let mut rooted = vec![false; f.vars.len()];
@@ -3056,14 +3057,9 @@ pub(crate) fn compute_no_gc(prog: &mir::Program, limits: bool) -> Vec<bool> {
     no_gc
 }
 
-fn may_collect_inst(
-    f: &mir::Function,
-    inst: &Inst,
-    ids: &HashMap<u32, FuncId>,
-    no_gc: &[bool],
-) -> bool {
+fn may_collect_inst(f: &mir::Function, inst: &Inst, ids: &Callable, no_gc: &[bool]) -> bool {
     match inst {
-        Inst::Call { func, .. } if ids.contains_key(&func.0) && no_gc[func.0 as usize] => false,
+        Inst::Call { func, .. } if ids.contains(func.0) && no_gc[func.0 as usize] => false,
         _ => may_collect(f, inst),
     }
 }

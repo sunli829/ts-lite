@@ -631,7 +631,6 @@ impl Machine {
             n_classes: prog.classes.len() as u32,
             vt_stride: dispatch.2,
             n_ifaces: prog.n_ifaces,
-            it_stride: dispatch.3,
             array_types: heap.array_types_base(),
             direct: native.as_ref().map_or(std::ptr::null(), |n| n.direct_ptr()),
             alloc_runs: heap.runs_ptr(),
@@ -3016,31 +3015,45 @@ unsafe fn type_test(
     }
 }
 
-/// Flat method tables for native code: `(vtables, itables, vt_stride,
-/// it_stride)` (see [`VmCtx::vtables`] and [`VmCtx::itables`]). Never
-/// empty, so that clamped lookups stay in bounds. Only the rows of classes:
-/// native code dispatches on strings and arrays through the runtime.
-fn dispatch_tables(prog: &Program) -> (Box<[u32]>, Box<[u32]>, u32, u32) {
+/// Method tables for native code: `(vtables, itables, vt_stride)` (see
+/// [`VmCtx::vtables`] and [`VmCtx::itables`]). Never empty, so that clamped
+/// lookups stay in bounds. Only the rows of classes: native code dispatches
+/// on strings and arrays through the runtime.
+fn dispatch_tables(prog: &Program) -> (Box<[u32]>, Box<[u32]>, u32) {
     let vt_stride = tsl_mir::table_stride(prog.classes.iter().map(|c| c.vtable.len())) as usize;
     let mut vt = vec![u32::MAX; prog.classes.len().max(1) * vt_stride];
     for (c, class) in prog.classes.iter().enumerate() {
         vt[c * vt_stride..c * vt_stride + class.vtable.len()].copy_from_slice(&class.vtable);
     }
-    let it_stride = tsl_mir::table_stride(prog.itables.iter().map(|t| t.methods.len())) as usize;
-    // Native code clamps the class index to a class (0 when there is none).
+    // First the place of each class's methods of each interface, then the
+    // methods, itable after itable: a table of every method for every pair
+    // would take gigabytes in a program of thousands of classes and
+    // interfaces, few of which go together. The pairs without an itable
+    // share a row of `u32::MAX` as long as the longest.
+    // (Native code clamps the class index to a class, 0 when there is none.)
     let n_ifaces = prog.n_ifaces as usize;
     let class_rows = prog.classes.len() * n_ifaces;
-    let mut it = vec![u32::MAX; prog.classes.len().max(1) * n_ifaces.max(1) * it_stride];
+    let heads = prog.classes.len().max(1) * n_ifaces.max(1);
+    let longest = prog.itables.iter().map(|t| t.methods.len()).max();
+    let methods: usize = prog.itables.iter().map(|t| t.methods.len()).sum();
+    let none = heads as u32;
+    let mut it = Vec::with_capacity(heads + longest.unwrap_or(0).max(1) + methods);
+    it.resize(heads, none);
+    it.resize(heads + longest.unwrap_or(0).max(1), u32::MAX);
+    let mut places = Vec::with_capacity(prog.itables.len());
+    for t in &prog.itables {
+        places.push(it.len() as u32);
+        it.extend_from_slice(&t.methods);
+    }
     for (k, &i) in prog.itable_index.iter().enumerate().take(class_rows) {
-        if let Some(t) = prog.itables.get(i as usize) {
-            it[k * it_stride..k * it_stride + t.methods.len()].copy_from_slice(&t.methods);
+        if let Some(&place) = places.get(i as usize) {
+            it[k] = place;
         }
     }
     (
         vt.into_boxed_slice(),
         it.into_boxed_slice(),
         vt_stride as u32,
-        it_stride as u32,
     )
 }
 

@@ -17,14 +17,23 @@ impl fmt::Display for CodegenError {
 
 impl std::error::Error for CodegenError {}
 
+/// Functions whose registers are allocated before their code is generated
+/// (the allocations of a whole large program would take much memory).
+const REGALLOC_BATCH: usize = 8192;
+
 /// Generates bytecode for a whole program.
 pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     let mut consts = Consts::default();
-    let funcs = prog
-        .funcs
-        .iter()
-        .map(|f| gen_function(f, &mut consts))
-        .collect::<Result<_, _>>()?;
+    let mut funcs = Vec::with_capacity(prog.funcs.len());
+    // (Registers on several threads; the code in order, sharing constants.)
+    for batch in prog.funcs.chunks(REGALLOC_BATCH) {
+        let allocs = tsl_diagnostics::timing::part("bytecode: regalloc", || {
+            mir::par::map(batch, |_, f| crate::regalloc::allocate(f))
+        });
+        for (f, alloc) in batch.iter().zip(allocs) {
+            funcs.push(gen_function(f, alloc, &mut consts)?);
+        }
+    }
     let n_ifaces = prog.n_ifaces;
     // Rows of the classes, then of the built-in types.
     let rows = prog.classes.len() + mir::BUILTIN_ROWS as usize + prog.array_types.len();
@@ -114,20 +123,11 @@ fn fit<T: TryFrom<usize>>(f: &mir::Function, x: usize, what: &str) -> Result<T, 
     T::try_from(x).map_err(|_| CodegenError(format!("in `{}`: too many {what} ({x})", f.name)))
 }
 
-fn gen_function(f: &mir::Function, consts: &mut Consts) -> Result<Function, CodegenError> {
-    let started = std::time::Instant::now();
-    let alloc =
-        tsl_diagnostics::timing::part("bytecode: regalloc", || crate::regalloc::allocate(f));
-    if tsl_diagnostics::timing::enabled() && started.elapsed().as_millis() >= 100 {
-        eprintln!(
-            "timing   slow regalloc: {} ms, `{}`: {} vars, {} blocks, {} instructions",
-            started.elapsed().as_millis(),
-            f.name.chars().take(60).collect::<String>(),
-            f.vars.len(),
-            f.blocks.len(),
-            f.blocks.iter().map(|b| b.insts.len()).sum::<usize>()
-        );
-    }
+fn gen_function(
+    f: &mir::Function,
+    alloc: crate::regalloc::RegAlloc,
+    consts: &mut Consts,
+) -> Result<Function, CodegenError> {
     if alloc.n_regs >= NO_REG as u32 {
         return Err(CodegenError(format!(
             "function `{}` needs {} registers; the limit is {}",
@@ -1561,7 +1561,7 @@ fn is_bytes_store(op: mir::Intrinsic) -> bool {
 
 /// The variables of `f` defined once, by a boolean constant.
 fn single_const_bools(f: &mir::Function) -> HashMap<mir::Var, bool> {
-    let mut defs: HashMap<mir::Var, Option<bool>> = HashMap::new();
+    let mut defs: HashMap<mir::Var, Option<bool>> = HashMap::default();
     for p in &f.params {
         defs.insert(*p, None);
     }
@@ -1613,7 +1613,7 @@ fn field_offset(func: &str, offset: u32) -> Result<u16, CodegenError> {
 #[derive(Default)]
 struct Consts {
     list: Vec<u64>,
-    index: std::collections::HashMap<u64, u32>,
+    index: tsl_diagnostics::map::HashMap<u64, u32>,
 }
 
 fn const_k(consts: &mut Consts, d: Reg, bits: u64) -> Op {

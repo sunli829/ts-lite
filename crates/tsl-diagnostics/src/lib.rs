@@ -7,6 +7,7 @@
 
 use std::fmt::{self, Write as _};
 
+pub mod map;
 pub mod timing;
 
 /// Identifies a file inside a [`SourceMap`].

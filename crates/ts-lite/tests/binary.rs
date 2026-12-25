@@ -193,3 +193,25 @@ fn invalid_or_mismatched_tslc_binaries_are_rejected() {
     let f = vm_ok.get_func::<(), i32>("f").unwrap();
     assert_eq!(f.call(&mut vm_ok, ()).unwrap(), 7);
 }
+
+/// The passes of a large program run on several threads: what they compile
+/// is what one thread does.
+#[test]
+fn threads_do_not_change_the_program() {
+    let mut source = String::from("let total = 0;\n");
+    for i in 0..1500 {
+        source.push_str(&format!(
+            "function add{i}(a: number, b?: number): number {{\n  \
+               let s = a;\n  \
+               for (let i = 0; i < 3; i++) s += i * (b ?? {i});\n  \
+               return s;\n}}\n\
+             function twice{i}(xs: number[]): number {{\n  \
+               return add{i}(xs[0] ?? 1) + add{i}(xs.length, 2);\n}}\n\
+             total += twice{i}([{i}, 2]);\n"
+        ));
+    }
+    let compile = || Vm::new().compile("big.ts", &source).unwrap();
+    let threads = compile().to_bytes().unwrap();
+    let alone = tsl_mir::par::alone(compile).to_bytes().unwrap();
+    assert!(threads == alone);
+}

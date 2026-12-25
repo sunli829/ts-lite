@@ -7,9 +7,9 @@
 //! `typeof k === "string"` in a generic function instantiated for `string`:
 //! the function is then straight-line code the inliner accepts.
 
-use std::collections::HashMap;
+use tsl_diagnostics::map::HashMap;
 
-use crate::{BlockId, Const, Function, Inst, Program, Terminator, Var};
+use crate::{par, BlockId, Const, Function, Inst, Program, Terminator, Var};
 
 /// The predecessors of every block, each listed once. With
 /// `handlers`, a handler block is also entered from every block it guards
@@ -124,7 +124,7 @@ fn fold_branches(f: &mut Function) -> bool {
         let Terminator::Branch { cond, then, else_ } = block.term else {
             continue;
         };
-        let mut known: HashMap<Var, bool> = HashMap::new();
+        let mut known: HashMap<Var, bool> = HashMap::default();
         for inst in &block.insts {
             if let Some(d) = inst.def() {
                 match inst {
@@ -175,10 +175,10 @@ fn empty_unreachable(f: &mut Function) {
 /// into that predecessor. Inlining multi-block callees leaves such chains;
 /// the interpreter pays a dispatch for each jump.
 pub fn merge_blocks(prog: &mut Program) {
-    for f in &mut prog.funcs {
+    par::map_mut(&mut prog.funcs, |_, f| {
         thread_jumps(f);
         merge_straight(f);
-    }
+    });
 }
 
 /// The block an edge to `b` can go to directly, skipping empty blocks

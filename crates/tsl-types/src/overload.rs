@@ -1,7 +1,7 @@
 //! Overload resolution for functions, instance methods, static methods, and
 //! generic functions/methods.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Severity, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
@@ -699,7 +699,7 @@ impl Checker<'_> {
             .iter()
             .map(|p| p.name.name.clone())
             .collect();
-        let mut bindings: HashMap<String, Ty> = HashMap::new();
+        let mut bindings: HashMap<String, Ty> = HashMap::default();
         for (n, t) in ov_env {
             if vars.contains(n) {
                 bindings.insert(n.clone(), *t);

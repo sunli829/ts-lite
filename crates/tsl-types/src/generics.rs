@@ -3,7 +3,7 @@
 //! instance whose declaration is checked with the type parameters bound
 //! to the arguments. HIR never contains type parameters.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, Lit, Ty, TyKind};
@@ -322,7 +322,7 @@ impl Checker<'_> {
                 .iter()
                 .map(|p| p.name.name.clone())
                 .collect();
-            let mut bindings = HashMap::new();
+            let mut bindings = HashMap::default();
             self.with_ns(sig.ns.clone(), |this| {
                 this.unify_te(p0, ft, &vars, &mut bindings)
             });
@@ -356,7 +356,7 @@ impl Checker<'_> {
             .iter()
             .map(|p| p.name.name.clone())
             .collect();
-        let mut bindings = HashMap::new();
+        let mut bindings = HashMap::default();
         let vars: HashSet<String> = param_names.iter().cloned().collect();
         let offset = if let Some(ft) = first_ty {
             if let Some(p0) = self.arg_type_expr(sig.params, 0) {
@@ -439,7 +439,7 @@ impl Checker<'_> {
             .filter(|p| !fixed.contains_key(&p.name.name))
             .filter_map(|p| {
                 let c = p.constraint.as_ref()?;
-                if mentions_unbound(c, &vars, &HashMap::new()) {
+                if mentions_unbound(c, &vars, &HashMap::default()) {
                     return None;
                 }
                 let t = self.with_ns(sig.ns.clone(), |this| {
@@ -453,13 +453,13 @@ impl Checker<'_> {
             .collect();
         let lit_vars: HashSet<String> = constraints.keys().cloned().collect();
         if !lit_vars.is_empty() {
-            let mut found = HashMap::new();
+            let mut found = HashMap::default();
             for (i, a) in args.iter().enumerate() {
                 let Some(te) = self.arg_type_expr(sig.params, i + offset) else {
                     continue;
                 };
                 if matches!(a.kind, ast::ExprKind::Spread(_) | ast::ExprKind::Lambda(_))
-                    || !mentions_unbound(te, &lit_vars, &HashMap::new())
+                    || !mentions_unbound(te, &lit_vars, &HashMap::default())
                 {
                     continue;
                 }
@@ -529,13 +529,13 @@ impl Checker<'_> {
             ),
             ast::ExprKind::Object(_) => this
                 .arg_type_expr(sig.params, i + offset)
-                .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::new())),
+                .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::default())),
             // (An empty array: typed by the type parameters the others or
             // the expected type give, `Promise.resolve([])` for
             // `Promise<number[]>`; only with an expected type.)
             ast::ExprKind::Array(items) if items.is_empty() && expected.is_some() => this
                 .arg_type_expr(sig.params, i + offset)
-                .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::new())),
+                .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::default())),
             _ => false,
         };
         for (i, a) in args.iter().enumerate() {
@@ -599,7 +599,7 @@ impl Checker<'_> {
                         .iter()
                         .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
                     && elems.iter().all(|e| !matches!(e, ast::TupleElem::Rest(_)))
-                    && mentions_unbound(param_te.unwrap(), &vars, &HashMap::new())
+                    && mentions_unbound(param_te.unwrap(), &vars, &HashMap::default())
                 {
                     self.speculate(|c| {
                         for (item, el) in items.iter().zip(elems) {
@@ -620,7 +620,7 @@ impl Checker<'_> {
             // gives its arrays the tuple's shape, as TypeScript's contextual
             // typing does.
             if let Some(te) = param_te.filter(|te| {
-                mentions_unbound(te, &vars, &HashMap::new())
+                mentions_unbound(te, &vars, &HashMap::default())
                     && deep_tuple(te)
                     && matches!(a.kind, ast::ExprKind::Call { .. } | ast::ExprKind::Array(_))
             }) {
@@ -639,7 +639,7 @@ impl Checker<'_> {
             let e = match param_te {
                 // A parameter that does not use the type parameters is
                 // checked against its declared type, as usual.
-                Some(te) if !mentions_unbound(te, &vars, &HashMap::new()) => {
+                Some(te) if !mentions_unbound(te, &vars, &HashMap::default()) => {
                     let t = self.with_ns(sig.ns.clone(), |this| {
                         this.with_type_env(&sig.outer, |this| this.resolve_type(te))
                     });
@@ -676,7 +676,7 @@ impl Checker<'_> {
                             .iter()
                             .find(|p| p.name.name == id.name)
                             .and_then(|p| p.constraint.as_ref())
-                            .filter(|c| !mentions_unbound(c, &vars, &HashMap::new()))
+                            .filter(|c| !mentions_unbound(c, &vars, &HashMap::default()))
                             .map(|c| {
                                 self.with_ns(sig.ns.clone(), |this| {
                                     this.with_type_env(&sig.outer, |this| this.resolve_type(c))
@@ -799,13 +799,13 @@ impl Checker<'_> {
         // and return types still need, so that `const xs: Animal[] =
         // dogs.map((d) => d)` makes `U` `Animal` (each returned `Dog` is
         // converted; a `Dog[]` would not convert to `Animal[]`).
-        let mut contextual = HashMap::new();
+        let mut contextual = HashMap::default();
         // (The same from the expected type with its `null` / `undefined`:
         // a lambda's result in that context may be them, as `component(()
         // => render())` for a nullable `R` where `render` returns `T |
         // null`; without them the contextual check fails and the lambda is
         // checked twice more, each nested call again, exponentially.)
-        let mut contextual_full = HashMap::new();
+        let mut contextual_full = HashMap::default();
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
             // (With the type parameters of a generic method's class.)
             let outer = sig.outer.clone();
@@ -821,7 +821,8 @@ impl Checker<'_> {
         let mut retry = Vec::new();
         // The lambdas of `retry` as their trial checked them, when it
         // reported no error, with its warnings.
-        let mut tried: HashMap<usize, (hir::Expr, tsl_diagnostics::Diagnostics)> = HashMap::new();
+        let mut tried: HashMap<usize, (hir::Expr, tsl_diagnostics::Diagnostics)> =
+            HashMap::default();
         let mut obj_retry: Vec<usize> = Vec::new();
         // (The type parameters the lambdas' results give, below.)
         let bound_before: HashSet<String> = bindings.keys().cloned().collect();
@@ -1044,7 +1045,7 @@ impl Checker<'_> {
         // expected type of the call, matched against the return type.
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
             if param_names.iter().any(|n| !bindings.contains_key(n)) {
-                let mut from_ret = HashMap::new();
+                let mut from_ret = HashMap::default();
                 // (With the type parameters of a generic method's class.)
                 let outer = sig.outer.clone();
                 self.with_ns(sig.ns.clone(), |this| {
@@ -1346,7 +1347,7 @@ impl Checker<'_> {
                 .iter()
                 .map(|p| p.name.name.clone())
                 .collect();
-            let mut bindings = HashMap::new();
+            let mut bindings = HashMap::default();
             if let Some((ps, r)) = expected.and_then(|t| t.signature()) {
                 for (p, t) in decl.params.iter().zip(ps) {
                     if let Some(te) = &p.ty {
@@ -1503,7 +1504,7 @@ impl Checker<'_> {
                 let mut var_parts = Vec::new();
                 let mut concrete = Vec::new();
                 for p in parts {
-                    if mentions_unbound(p, vars, &HashMap::new()) {
+                    if mentions_unbound(p, vars, &HashMap::default()) {
                         var_parts.push(p);
                     } else {
                         concrete.push(self.resolve_type(p));
@@ -1713,7 +1714,7 @@ impl Checker<'_> {
                         if type_params.len() == args.len() && !type_params.is_empty() {
                             let inner_vars: HashSet<String> =
                                 type_params.iter().map(|p| p.name.name.clone()).collect();
-                            let mut inner = HashMap::new();
+                            let mut inner = HashMap::default();
                             self.unify_te(body, ty, &inner_vars, &mut inner);
                             for (p, a) in type_params.iter().zip(args) {
                                 if let Some(&t) = inner.get(&p.name.name) {
@@ -1805,7 +1806,7 @@ impl Checker<'_> {
             .collect();
         let sigs = info.sigs.clone();
         let ns = self.iface_ns(template);
-        let mut inner = HashMap::new();
+        let mut inner = HashMap::default();
         self.with_ns(ns, |this| {
             for sig in &sigs {
                 if let ast::MemberSig::Property {
@@ -1887,7 +1888,7 @@ impl Checker<'_> {
             fields: Vec::new(),
             methods: Vec::new(),
             vtable: Vec::new(),
-            statics: HashMap::new(),
+            statics: HashMap::default(),
             ctor: FuncId(u32::MAX),
             ctor_access: ast::Access::Public,
             is_abstract: decl.is_abstract,
@@ -1943,7 +1944,7 @@ impl Checker<'_> {
             .iter()
             .map(|p| p.name.name.clone())
             .collect();
-        let mut bindings = HashMap::new();
+        let mut bindings = HashMap::default();
         // When the constructor has overloads, prefer inferring from the first
         // overload matching the argument count before falling back to the
         // implementation parameters.

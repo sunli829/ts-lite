@@ -17,7 +17,7 @@
 //! The choice depends only on data flow (a parameter reaching an integer
 //! use inside a loop), never on names.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use crate::{
     BinOp, Block, BlockId, CmpOp, Const, ConvOp, FuncId, Function, Inst, MTy, Program, Terminator,
@@ -46,7 +46,7 @@ pub fn version_int_params(
     prog: &mut Program,
     fallbacks: &[HashSet<usize>],
 ) -> HashMap<FuncId, IntVersion> {
-    let mut versions = HashMap::new();
+    let mut versions = HashMap::default();
     for fi in 0..prog.funcs.len() {
         if versions.len() >= MAX_VERSIONED {
             break;
@@ -59,7 +59,7 @@ pub fn version_int_params(
         if size > MAX_FUNC_INSTS {
             continue;
         }
-        let none = HashSet::new();
+        let none = HashSet::default();
         let ps = candidates(f, fallbacks.get(fi).unwrap_or(&none));
         if ps.is_empty() {
             continue;
@@ -87,7 +87,7 @@ pub fn version_int_params(
 /// on entry).
 fn int_version(f: &Function, ps: &[Var]) -> Function {
     let mut g = f.clone();
-    let mut as_f64: HashMap<Var, Var> = HashMap::new();
+    let mut as_f64: HashMap<Var, Var> = HashMap::default();
     for &p in ps {
         let v = new_var(&mut g, MTy::F64);
         g.vars[p.0 as usize] = MTy::I32;
@@ -169,7 +169,7 @@ fn candidates(f: &Function, skip: &HashSet<usize>) -> Vec<Var> {
         if f.vars[p.0 as usize] != MTy::F64 {
             continue;
         }
-        let mut set = HashSet::from([p]);
+        let mut set = HashSet::from_iter([p]);
         loop {
             let before = set.len();
             for inst in f.blocks.iter().flat_map(|b| &b.insts) {

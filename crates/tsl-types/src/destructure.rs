@@ -1463,7 +1463,7 @@ impl Checker<'_> {
                 let everywhere = per.iter().all(|fs| fs.iter().any(|(n, _)| *n == f));
                 let optional = per.iter().any(|fs| {
                     fs.iter()
-                        .any(|(n, t)| *n == f && t.members().contains(&Ty::Undefined))
+                        .any(|(n, t)| *n == f && t.has_member(Ty::Undefined))
                 });
                 let read = if everywhere && !nullable {
                     member(&src, &f, sp)
@@ -1523,10 +1523,9 @@ impl Checker<'_> {
                 let read = match prior {
                     Some(i) if optional || !everywhere || nullable => {
                         let (_, p) = plain.remove(i);
-                        let has_null = per.iter().any(|fs| {
-                            fs.iter()
-                                .any(|(n, t)| *n == f && t.members().contains(&Ty::Null))
-                        });
+                        let has_null = per
+                            .iter()
+                            .any(|fs| fs.iter().any(|(n, t)| *n == f && t.has_member(Ty::Null)));
                         if has_null {
                             // (`null` is a value: only `undefined` keeps
                             // the earlier one.)

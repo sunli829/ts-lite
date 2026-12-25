@@ -17,7 +17,7 @@
 //!                                         }
 //! ```
 
-use std::collections::HashMap;
+use tsl_diagnostics::map::HashMap;
 
 use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, FuncId, LocalId, Ty};
@@ -198,7 +198,7 @@ impl Checker<'_> {
     /// strings, generators, classes and interfaces with the method), or
     /// with `for await...of`, satisfies it (as in TypeScript).
     pub(crate) fn protocol_elem(&mut self, b: Ty, span: Span) -> Option<(Protocol, Ty)> {
-        if !matches!(b.kind(), tsl_hir::TyKind::Interface(_)) {
+        if !matches!(b.kind_ref(), tsl_hir::TyKind::Interface(_)) {
             return None;
         }
         let m = self.members_of(b)?;
@@ -237,7 +237,7 @@ impl Checker<'_> {
         let ret = if let Some(c) = self.resolved_class_index(ty) {
             let f = self.classes[c].method("@@asyncIterator")?.func;
             self.method_ret(f, span)
-        } else if matches!(ty.kind(), tsl_hir::TyKind::Interface(_)) {
+        } else if matches!(ty.kind_ref(), tsl_hir::TyKind::Interface(_)) {
             let m = self.members_of(ty)?;
             m.methods.iter().find(|x| x.0 == "@@asyncIterator")?.2
         } else {
@@ -282,7 +282,7 @@ impl Checker<'_> {
         if let Some(c) = self.resolved_class_index(ty) {
             return self.classes[c].method(name).is_some();
         }
-        matches!(ty.kind(), tsl_hir::TyKind::Interface(_))
+        matches!(ty.kind_ref(), tsl_hir::TyKind::Interface(_))
             && self
                 .members_of(ty)
                 .is_some_and(|m| m.methods.iter().any(|x| x.0 == name))
@@ -304,7 +304,7 @@ impl Checker<'_> {
         if let Some(t) = self.generator_elem(ty) {
             return Some(t);
         }
-        if matches!(ty.kind(), tsl_hir::TyKind::Interface(_)) {
+        if matches!(ty.kind_ref(), tsl_hir::TyKind::Interface(_)) {
             // An interface: by the return types of its `[Symbol.iterator]()`
             // or `next()`.
             let m = self.members_of(ty)?;
@@ -821,7 +821,7 @@ impl Checker<'_> {
                     );
                 }
             }
-            ctx.scopes.push(HashMap::new());
+            ctx.scopes.push(HashMap::default());
             ctx.var_scope = ctx.scopes.len() - 1;
             self.begin_resumable(&mut ctx, mode, yield_ty, next_ty, declared);
             let mut body = Vec::new();
@@ -913,9 +913,8 @@ impl Checker<'_> {
         // (Resumed without a value: `undefined`, as in JavaScript, in the
         // representation of `TNext`; the extension types, which cannot hold
         // it, throw.)
-        let holds = next_ty.members().contains(&Ty::Undefined)
-            || next_ty.is_dynamic()
-            || next_ty == Ty::Unknown;
+        let holds =
+            next_ty.has_member(Ty::Undefined) || next_ty.is_dynamic() || next_ty == Ty::Unknown;
         if !holds && !next_ty.holds_missing() {
             let cond = e(
                 ast::ExprKind::Binary {
@@ -946,7 +945,7 @@ impl Checker<'_> {
             ));
         }
         let mut stmts = Vec::new();
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         self.check_stmts(ctx, &ast_stmts, &mut stmts);
         let mut val = self.check_expr(ctx, &name_expr(&nv, span), None);
         if !holds {
@@ -1006,7 +1005,7 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let mut stmts = Vec::new();
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let xs = self.bind_temp(ctx, x, &mut stmts);
         self.temps += 1;
         let r = format!("#yr{}", self.temps);
@@ -1177,7 +1176,7 @@ impl Checker<'_> {
                     }
                 }
                 let mut stmts = Vec::new();
-                ctx.scopes.push(HashMap::new());
+                ctx.scopes.push(HashMap::default());
                 let xs = self.bind_temp(ctx, x, &mut stmts);
                 self.temps += 1;
                 let y = ident(&format!("#y{}", self.temps), span);
@@ -1213,7 +1212,7 @@ impl Checker<'_> {
                 self.build_yield(ctx, r.mode, elem, next_ty, v, span)
             }
             (None, _) => {
-                if !elem.members().contains(&Ty::Undefined)
+                if !elem.has_member(Ty::Undefined)
                     && !elem.is_dynamic()
                     && elem != Ty::Unknown
                     && elem != Ty::Error

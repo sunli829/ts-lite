@@ -1,0 +1,6 @@
+console.log: undefined true undefined
+console.log: undefined false undefined
+console.log: undefined true l
+console.log: small false undefined
+console.log: undefined undefined x
+console.log: undefined undefined undefined

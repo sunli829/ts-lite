@@ -602,7 +602,7 @@ impl Checker<'_> {
             fields: Vec::new(),
             methods,
             vtable,
-            statics: std::collections::HashMap::new(),
+            statics: tsl_diagnostics::map::HashMap::default(),
             ctor: comp_ctor,
             ctor_access: Access::Public,
             is_abstract: false,

@@ -6,7 +6,7 @@
 //! join points; a branch that cannot complete (return, break, ...) does
 //! not contribute. Loops drop the facts about paths assigned in the loop.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind, TypeTest};
@@ -185,13 +185,13 @@ impl Checker<'_> {
             // declared members.)
             // (An object for a dictionary among them, its copy: the
             // dictionary.)
-            if matches!(m.kind(), tsl_hir::TyKind::Object(_)) {
+            if matches!(m.kind_ref(), tsl_hir::TyKind::Object(_)) {
                 if let Some(d) = Self::dict_member(declared) {
                     out.push(d);
                     continue;
                 }
             }
-            if m.is_structural() && matches!(m.kind(), tsl_hir::TyKind::Object(_)) {
+            if m.is_structural() && matches!(m.kind_ref(), tsl_hir::TyKind::Object(_)) {
                 let fits: Vec<Ty> = all
                     .iter()
                     .copied()
@@ -436,7 +436,7 @@ impl Checker<'_> {
         match (a, b) {
             (Some(a), None) => a,
             (None, Some(b)) => b,
-            (None, None) => HashMap::new(),
+            (None, None) => HashMap::default(),
             (Some(a), Some(b)) => {
                 let unassigned: Vec<(NKey, Ty)> = a
                     .iter()
@@ -1081,7 +1081,7 @@ impl Checker<'_> {
         }
         if let Some((_, extra)) = ty.ext_parts() {
             if let Some((_, t)) = extra.iter().find(|f| f.0 == prop) {
-                return if t.members().contains(&Ty::Undefined) {
+                return if t.has_member(Ty::Undefined) {
                     PropPresence::Maybe
                 } else {
                     PropPresence::Always
@@ -1162,7 +1162,7 @@ impl Checker<'_> {
             let name = p.name.clone();
             let mut found = None;
             self.probe(ctx, None, |this, ctx| {
-                ctx.scopes.push(HashMap::new());
+                ctx.scopes.push(HashMap::default());
                 let local = ctx.add_local(&name.name, pt);
                 this.declare_local(
                     ctx,
@@ -2020,8 +2020,8 @@ impl Checker<'_> {
 
 /// Names (locals) and field names assigned anywhere in `stmts`.
 pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<String>) {
-    let mut locals = HashSet::new();
-    let mut fields = HashSet::new();
+    let mut locals = HashSet::default();
+    let mut fields = HashSet::default();
     fn target(t: &ast::Expr, locals: &mut HashSet<String>, fields: &mut HashSet<String>) {
         match &t.kind {
             ast::ExprKind::Ident(id) => {

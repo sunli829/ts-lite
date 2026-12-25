@@ -1,6 +1,6 @@
 //! Classes: declaration resolution, constructors and member lookup.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, Place, Ty};
@@ -172,7 +172,7 @@ impl Checker<'_> {
             fields: Vec::new(),
             methods: Vec::new(),
             vtable: Vec::new(),
-            statics: HashMap::new(),
+            statics: HashMap::default(),
             ctor: FuncId(u32::MAX),
             ctor_access: Access::Public,
             is_abstract: c.is_abstract,
@@ -529,7 +529,7 @@ impl Checker<'_> {
                 param: None,
             });
         }
-        let mut seen: HashMap<String, Span> = HashMap::new();
+        let mut seen: HashMap<String, Span> = HashMap::default();
         let mut add_field = |this: &mut Self, f: FieldInfo, fields: &mut Vec<FieldInfo>| {
             // An inherited field declared again with its type (as tsc
             // allows): the inherited one.
@@ -635,7 +635,8 @@ impl Checker<'_> {
             let inherited = self.classes[p].statics.clone();
             self.classes[idx].statics.extend(inherited);
         }
-        let mut own_statics: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut own_statics: tsl_diagnostics::map::HashSet<String> =
+            tsl_diagnostics::map::HashSet::default();
 
         // Methods.
         self.resolve_methods(
@@ -780,12 +781,12 @@ impl Checker<'_> {
         idx: usize,
         decl: &ast::ClassDecl,
         seen: &HashMap<String, Span>,
-        own_statics: &mut std::collections::HashSet<String>,
+        own_statics: &mut tsl_diagnostics::map::HashSet<String>,
         generic_methods: &mut Vec<GenericMethod>,
         methods: &mut Vec<MethodInfo>,
         vtable: &mut Vec<FuncId>,
     ) {
-        let mut method_names: HashMap<String, Span> = HashMap::new();
+        let mut method_names: HashMap<String, Span> = HashMap::default();
         for (mi, m) in decl.methods.iter().enumerate() {
             if m.is_static {
                 if !own_statics.insert(m.name.name.clone()) {
@@ -959,7 +960,7 @@ impl Checker<'_> {
         &mut self,
         idx: usize,
         decl: &ast::ClassDecl,
-        own_statics: &mut std::collections::HashSet<String>,
+        own_statics: &mut tsl_diagnostics::map::HashSet<String>,
     ) {
         for f in decl.fields.iter().filter(|f| f.is_static) {
             let ty = f.ty.as_ref().map(|t| self.resolve_type(t));
@@ -1440,7 +1441,7 @@ impl Checker<'_> {
                 },
             );
         }
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         ctx.ctor_body_depth = ctx.scopes.len();
 
         // Field setup: parameter properties, then initializers.
@@ -1895,7 +1896,7 @@ fn top_level_this_assignments(ctor: Option<&ast::CtorDecl>) -> Vec<String> {
 /// The fields `this.x = ...` assigns on every path through `stmts` that
 /// completes (`None`: no path completes, as after `throw`).
 fn assigned_in(stmts: &[ast::Stmt]) -> Option<HashSet<String>> {
-    let mut set = HashSet::new();
+    let mut set = HashSet::default();
     for s in stmts {
         set.extend(assigned_by(s)?);
     }
@@ -1913,9 +1914,9 @@ fn assigned_by(s: &ast::Stmt) -> Option<HashSet<String>> {
             ast::ExprKind::Member {
                 object, property, ..
             } if matches!(object.kind, ast::ExprKind::This) => {
-                HashSet::from([property.name.clone()])
+                HashSet::from_iter([property.name.clone()])
             }
-            _ => HashSet::new(),
+            _ => HashSet::default(),
         }),
         ast::StmtKind::Block(b) => assigned_in(&b.stmts),
         ast::StmtKind::If {
@@ -1928,6 +1929,6 @@ fn assigned_by(s: &ast::Stmt) -> Option<HashSet<String>> {
             (None, None) => None,
         },
         ast::StmtKind::Throw(_) | ast::StmtKind::Return(_) => None,
-        _ => Some(HashSet::new()),
+        _ => Some(HashSet::default()),
     }
 }

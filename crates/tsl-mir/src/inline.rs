@@ -12,13 +12,13 @@
 //! the code generators from the final code, so allocations in inlined
 //! bodies need no special care.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::timing::part;
 
 use crate::{
-    Block, BlockId, Const, FuncId, Function, InlineLoc, Inst, MTy, Program, SourceLoc, Terminator,
-    TypeTest, Var,
+    par, Block, BlockId, Const, FuncId, Function, InlineLoc, Inst, MTy, Program, SourceLoc,
+    Terminator, TypeTest, Var,
 };
 
 /// Most instructions of a function body that is inlined.
@@ -54,22 +54,88 @@ impl Origins {
         Self { locs, index }
     }
 
+    /// Adds `origin`, once; its index.
+    fn add(&mut self, origin: InlineLoc) -> usize {
+        *self.index.entry(origin).or_insert_with(|| {
+            self.locs.push(origin);
+            self.locs.len() - 1
+        })
+    }
+
+    /// Adds the origins each function got in a round (`new`, by function),
+    /// whose locations then refer to them: as if the functions had been
+    /// changed one after another.
+    fn merge(&mut self, funcs: &mut [Function], new: Vec<Vec<InlineLoc>>) {
+        let base = self.locs.len();
+        for (f, new) in funcs.iter_mut().zip(new) {
+            if new.is_empty() {
+                continue;
+            }
+            // By place in `new`: the locations (origins refer to earlier
+            // ones).
+            let mut places: Vec<SourceLoc> = Vec::with_capacity(new.len());
+            let place = |places: &[SourceLoc], l: SourceLoc| match l.inlined_index() {
+                Some(i) if i >= base => places[i - base],
+                _ => l,
+            };
+            for o in new {
+                let call = place(&places, o.call);
+                let i = self.add(InlineLoc {
+                    func: o.func,
+                    loc: place(&places, o.loc),
+                    call,
+                });
+                places.push(inlined_at(i, call));
+            }
+            for b in &mut f.blocks {
+                for l in b.locs.iter_mut().chain([&mut b.term_loc]) {
+                    *l = place(&places, *l);
+                }
+            }
+        }
+    }
+}
+
+/// The location of origin `i`, or `call` when there are too many.
+fn inlined_at(i: usize, call: SourceLoc) -> SourceLoc {
+    match SourceLoc::inlined(i) {
+        SourceLoc::NONE => call,
+        l => l,
+    }
+}
+
+/// The origins of the locations inlined into one function in a round: those
+/// of the program so far, and new ones, numbered after them until
+/// [`Origins::merge`].
+struct NewOrigins<'a> {
+    known: &'a Origins,
+    locs: Vec<InlineLoc>,
+    index: HashMap<InlineLoc, usize>,
+}
+
+impl<'a> NewOrigins<'a> {
+    fn new(known: &'a Origins) -> Self {
+        Self {
+            known,
+            locs: Vec::new(),
+            index: HashMap::default(),
+        }
+    }
+
     /// The location of `loc` in `func`, inlined at `call`.
     fn at(&mut self, func: FuncId, loc: SourceLoc, call: SourceLoc) -> SourceLoc {
         let origin = InlineLoc { func, loc, call };
-        let i = match self.index.get(&origin) {
+        let i = match self.known.index.get(&origin) {
             Some(&i) => i,
             None => {
-                let i = self.locs.len();
-                self.locs.push(origin);
-                self.index.insert(origin, i);
-                i
+                self.known.locs.len()
+                    + *self.index.entry(origin).or_insert_with(|| {
+                        self.locs.push(origin);
+                        self.locs.len() - 1
+                    })
             }
         };
-        match SourceLoc::inlined(i) {
-            SourceLoc::NONE => call,
-            l => l,
-        }
+        inlined_at(i, call)
     }
 }
 
@@ -81,9 +147,7 @@ pub fn inline_small_functions(prog: &mut Program) {
     let mut origins = Origins::new(std::mem::take(&mut prog.inline_locs));
     for _ in 0..4 {
         let resolved = part("inline: resolve", || {
-            prog.funcs
-                .iter_mut()
-                .fold(false, |c, f| resolve_function(f) | c)
+            par::any_mut(&mut prog.funcs, resolve_function)
         });
         let inlined_seq = part("inline: round", || inline_round(prog, &mut origins));
         let inlined_const_undef = part("inline: undef guard round", || {
@@ -101,17 +165,14 @@ pub fn inline_small_functions(prog: &mut Program) {
 
 /// One round of inlining; returns whether any call was inlined.
 fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
-    let bodies: Vec<Option<Body>> = prog
-        .funcs
-        .iter()
-        .enumerate()
-        .map(|(i, f)| inlinable(FuncId(i as u32), f))
-        .collect();
+    let bodies: Vec<Option<Body>> = par::map(&prog.funcs, |i, f| inlinable(FuncId(i as u32), f));
     if bodies.iter().all(Option::is_none) {
         return false;
     }
-    let mut changed = false;
-    for f in &mut prog.funcs {
+    let known_origins = &*origins;
+    let done = par::map_mut(&mut prog.funcs, |_, f| {
+        let mut changed = false;
+        let origins = &mut NewOrigins::new(known_origins);
         // The closures known with all of `f`'s instructions: made when first
         // needed, kept as calls are inlined (each call's context is them
         // without it, see `Known::excluded`).
@@ -191,7 +252,11 @@ fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
             f.blocks[b].insts = out;
             f.blocks[b].locs = out_locs;
         }
-    }
+        (changed, std::mem::take(&mut origins.locs))
+    });
+    let changed = done.iter().any(|d| d.0);
+    let new = done.into_iter().map(|d| d.1).collect();
+    origins.merge(&mut prog.funcs, new);
     changed
 }
 
@@ -225,7 +290,7 @@ struct Known {
 
 impl Known {
     fn of<'i>(f: &Function, insts: impl Iterator<Item = &'i Inst> + Clone) -> Known {
-        let mut defs: HashMap<Var, u32> = HashMap::new();
+        let mut defs: HashMap<Var, u32> = HashMap::default();
         for p in &f.params {
             *defs.entry(*p).or_default() += 1;
         }
@@ -236,7 +301,7 @@ impl Known {
         }
         let mut k = Known {
             defs,
-            closures: HashMap::new(),
+            closures: HashMap::default(),
             excluded: None,
         };
         k.scan(insts);
@@ -370,7 +435,7 @@ fn speculate(
     bodies: &[Option<Body>],
     caller: &Known,
     (func, dst, args, loc): (FuncId, Option<Var>, &[Var], SourceLoc),
-    origins: &mut Origins,
+    origins: &mut NewOrigins,
 ) -> Option<(Vec<Inst>, Vec<SourceLoc>)> {
     let mark = f.vars.len();
     let mut region = Vec::new();
@@ -453,7 +518,7 @@ fn expand(
     dst: Option<Var>,
     args: &[Var],
     call: SourceLoc,
-    origins: &mut Origins,
+    origins: &mut NewOrigins,
 ) {
     let base = f.vars.len() as u32;
     f.vars.extend_from_slice(&body.vars);
@@ -849,19 +914,15 @@ fn inlinable_cfg(f: &Function, fi: usize, leaves: &[bool]) -> Option<CfgBody> {
 /// Inlines direct calls to small acyclic non-failing multi-block functions.
 fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
     let leaves = compute_leaves(prog);
-    let bodies: Vec<Option<CfgBody>> = prog
-        .funcs
-        .iter()
-        .enumerate()
-        .map(|(fi, f)| inlinable_cfg(f, fi, &leaves))
-        .collect();
+    let bodies: Vec<Option<CfgBody>> = par::map(&prog.funcs, |fi, f| inlinable_cfg(f, fi, &leaves));
     if bodies.iter().all(Option::is_none) {
         return false;
     }
 
-    let classes = prog.classes.clone();
-    let mut changed = false;
-    for (fi, f) in prog.funcs.iter_mut().enumerate() {
+    let classes = &prog.classes;
+    let known_origins = &*origins;
+    let done = par::map_mut(&mut prog.funcs, |fi, f| {
+        let origins = &mut NewOrigins::new(known_origins);
         // Calls on error paths are not worth inlining.
         let mut cold = cold_blocks(f);
         let mut changed_here = false;
@@ -984,11 +1045,14 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
             // Unions boxed for the inlined body, and branches on what it
             // tests of them, go away, so that the function may be inlined
             // in turn.
-            crate::escape::scalar_replace_function(f, &classes);
+            crate::escape::scalar_replace_function(f, classes);
             crate::cfg::simplify_function(f);
-            changed = true;
         }
-    }
+        (changed_here, std::mem::take(&mut origins.locs))
+    });
+    let changed = done.iter().any(|d| d.0);
+    let new = done.into_iter().map(|d| d.1).collect();
+    origins.merge(&mut prog.funcs, new);
     changed
 }
 
@@ -1012,8 +1076,8 @@ fn inlinable_undef_guard(func: FuncId, f: &Function) -> Option<UndefGuardBody> {
     };
     // Look for `cond = TypeTest(Undefined, param)` or `!TypeTest(Undefined,
     // param)` (or `Compare(Eq/Ne, param, Const::Undefined)`) in block 0.
-    let mut undef_vars: HashSet<Var> = HashSet::new();
-    let mut is_undef_test: HashMap<Var, (usize, bool)> = HashMap::new(); // var -> (param_idx, true_when_undef)
+    let mut undef_vars: HashSet<Var> = HashSet::default();
+    let mut is_undef_test: HashMap<Var, (usize, bool)> = HashMap::default(); // var -> (param_idx, true_when_undef)
     for inst in &b0.insts {
         if !local(inst) {
             return None;
@@ -1139,17 +1203,16 @@ fn inlinable_undef_guard(func: FuncId, f: &Function) -> Option<UndefGuardBody> {
 /// Specializes calls passing a known `Const::Undefined` to a callee whose entry
 /// branches on that parameter and returns via a safe straight-line path.
 fn inline_undef_guard_round(prog: &mut Program, origins: &mut Origins) -> bool {
-    let guards: Vec<Option<UndefGuardBody>> = prog
-        .funcs
-        .iter()
-        .enumerate()
-        .map(|(i, f)| inlinable_undef_guard(FuncId(i as u32), f))
-        .collect();
+    let guards: Vec<Option<UndefGuardBody>> = par::map(&prog.funcs, |i, f| {
+        inlinable_undef_guard(FuncId(i as u32), f)
+    });
     if guards.iter().all(Option::is_none) {
         return false;
     }
-    let mut changed = false;
-    for f in &mut prog.funcs {
+    let known_origins = &*origins;
+    let done = par::map_mut(&mut prog.funcs, |_, f| {
+        let mut changed = false;
+        let origins = &mut NewOrigins::new(known_origins);
         for bi in 0..f.blocks.len() {
             let has_candidate = f.blocks[bi].insts.iter().any(|inst| {
                 matches!(
@@ -1164,7 +1227,7 @@ fn inline_undef_guard_round(prog: &mut Program, origins: &mut Origins) -> bool {
             let old_locs = std::mem::take(&mut f.blocks[bi].locs);
             let mut out = Vec::with_capacity(insts.len());
             let mut out_locs = Vec::with_capacity(old_locs.len());
-            let mut undef_vars: HashSet<Var> = HashSet::new();
+            let mut undef_vars: HashSet<Var> = HashSet::default();
             for (i, inst) in insts.into_iter().enumerate() {
                 let loc = old_locs.get(i).copied().unwrap_or(SourceLoc::NONE);
                 if let Inst::Call {
@@ -1214,7 +1277,11 @@ fn inline_undef_guard_round(prog: &mut Program, origins: &mut Origins) -> bool {
             f.blocks[bi].insts = out;
             f.blocks[bi].locs = out_locs;
         }
-    }
+        (changed, std::mem::take(&mut origins.locs))
+    });
+    let changed = done.iter().any(|d| d.0);
+    let new = done.into_iter().map(|d| d.1).collect();
+    origins.merge(&mut prog.funcs, new);
     changed
 }
 
@@ -1231,7 +1298,7 @@ const MAX_SPECIALIZE_SIZE: usize = 512;
 /// the loops of the copy. Copies are shared by all calls passing closures
 /// of the same function.
 fn specialize_closure_args(prog: &mut Program) {
-    let mut memo: HashMap<(FuncId, usize, FuncId), FuncId> = HashMap::new();
+    let mut memo: HashMap<(FuncId, usize, FuncId), FuncId> = HashMap::default();
     let mut made = 0;
     // New copies are visited too: they may pass other known closures on.
     let mut fi = 0;

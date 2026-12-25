@@ -70,12 +70,12 @@ impl Checker<'_> {
             return None;
         }
         // The type arguments from the receiver (parameter `this`).
-        let vars: std::collections::HashSet<String> = decl
+        let vars: tsl_diagnostics::map::HashSet<String> = decl
             .type_params
             .iter()
             .map(|p| p.name.name.clone())
             .collect();
-        let mut bindings = std::collections::HashMap::new();
+        let mut bindings = tsl_diagnostics::map::HashMap::default();
         let this = self.arg_type_expr(&decl.params, 0)?;
         let ns = self.item_ns(item);
         self.with_ns(ns, |c| c.unify_te(this, recv, &vars, &mut bindings));

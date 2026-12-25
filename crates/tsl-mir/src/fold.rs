@@ -12,165 +12,168 @@
 //! `x` is `x`, `x | 0` on `i32` is `x`, and `x / 2^k` is `x * 2^-k` (the
 //! same result: both are exact scalings).
 
-use std::collections::HashMap;
+use tsl_diagnostics::map::HashMap;
 
-use crate::{cfg, BinOp, Const, ConvOp, Inst, MTy, MathOp, Program, UnOp, Var};
+use crate::{cfg, par, BinOp, Const, ConvOp, Function, Inst, MTy, MathOp, Program, UnOp, Var};
 
 /// Replaces conversions and copies of known constants by constants.
 pub fn fold_constants(prog: &mut Program) {
-    for f in &mut prog.funcs {
-        // Variables assigned once, to a constant: (value, block, index).
-        let defs = cfg::def_counts(f);
-        let mut single: HashMap<Var, (Const, usize)> = HashMap::new();
-        for (bi, block) in f.blocks.iter().enumerate() {
-            for inst in &block.insts {
-                if let Inst::Const { dst, value } = *inst {
-                    if defs[dst.0 as usize] == 1
-                        && !matches!(value, Const::Str(_))
-                        && !f.params.contains(&dst)
-                    {
-                        single.insert(dst, (value, bi));
+    par::map_mut(&mut prog.funcs, |_, f| fold_function(f));
+}
+
+/// [`fold_constants`] for one function.
+fn fold_function(f: &mut Function) {
+    // Variables assigned once, to a constant: (value, block, index).
+    let defs = cfg::def_counts(f);
+    let mut single: HashMap<Var, (Const, usize)> = HashMap::default();
+    for (bi, block) in f.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Inst::Const { dst, value } = *inst {
+                if defs[dst.0 as usize] == 1
+                    && !matches!(value, Const::Str(_))
+                    && !f.params.contains(&dst)
+                {
+                    single.insert(dst, (value, bi));
+                }
+            }
+        }
+        if let Some((_, c)) = block.handler {
+            single.remove(&c);
+        }
+    }
+    let dom = if single.is_empty() {
+        Vec::new()
+    } else {
+        let preds = cfg::preds(f, false);
+        cfg::dominators(f.blocks.len(), &preds)
+    };
+    let mut next_var = f.vars.len() as u32;
+    for (bi, block) in f.blocks.iter_mut().enumerate() {
+        let mut known: HashMap<Var, Const> = single
+            .iter()
+            .filter(|(_, &(_, db))| db != bi && cfg::dominates(&dom, db, bi))
+            .map(|(&v, &(c, _))| (v, c))
+            .collect();
+        // `dst = f64(src)` of an `i32` `src` still holding that value.
+        let mut from_i32: HashMap<Var, Var> = HashMap::default();
+        let mut i = 0;
+        while i < block.insts.len() {
+            if let Inst::Binary {
+                dst,
+                op: BinOp::Div,
+                ty: MTy::F64,
+                lhs,
+                rhs,
+            } = block.insts[i]
+            {
+                if let Some(&Const::F64(c)) = known.get(&rhs) {
+                    if let Some(r) = exact_reciprocal(c) {
+                        let k = Var(next_var);
+                        next_var += 1;
+                        block.insts[i] = Inst::Binary {
+                            dst,
+                            op: BinOp::Mul,
+                            ty: MTy::F64,
+                            lhs,
+                            rhs: k,
+                        };
+                        block.insts.insert(
+                            i,
+                            Inst::Const {
+                                dst: k,
+                                value: Const::F64(r),
+                            },
+                        );
+                        if !block.locs.is_empty() {
+                            let loc = block.loc_at(i);
+                            block.locs.insert(i, loc);
+                        }
                     }
                 }
             }
-            if let Some((_, c)) = block.handler {
-                single.remove(&c);
-            }
-        }
-        let dom = if single.is_empty() {
-            Vec::new()
-        } else {
-            let preds = cfg::preds(f, false);
-            cfg::dominators(f.blocks.len(), &preds)
-        };
-        let mut next_var = f.vars.len() as u32;
-        for (bi, block) in f.blocks.iter_mut().enumerate() {
-            let mut known: HashMap<Var, Const> = single
-                .iter()
-                .filter(|(_, &(_, db))| db != bi && cfg::dominates(&dom, db, bi))
-                .map(|(&v, &(c, _))| (v, c))
-                .collect();
-            // `dst = f64(src)` of an `i32` `src` still holding that value.
-            let mut from_i32: HashMap<Var, Var> = HashMap::new();
-            let mut i = 0;
-            while i < block.insts.len() {
-                if let Inst::Binary {
+            let inst = &mut block.insts[i];
+            i += 1;
+            match *inst {
+                Inst::Convert {
                     dst,
-                    op: BinOp::Div,
-                    ty: MTy::F64,
+                    op: ConvOp::F64ToI32,
+                    src,
+                } => {
+                    if let Some(&x) = from_i32.get(&src) {
+                        *inst = Inst::Copy { dst, src: x };
+                    }
+                }
+                Inst::Binary {
+                    dst,
+                    op: BinOp::Or,
+                    ty: MTy::I32,
                     lhs,
                     rhs,
-                } = block.insts[i]
-                {
-                    if let Some(&Const::F64(c)) = known.get(&rhs) {
-                        if let Some(r) = exact_reciprocal(c) {
-                            let k = Var(next_var);
-                            next_var += 1;
-                            block.insts[i] = Inst::Binary {
-                                dst,
-                                op: BinOp::Mul,
-                                ty: MTy::F64,
-                                lhs,
-                                rhs: k,
-                            };
-                            block.insts.insert(
-                                i,
-                                Inst::Const {
-                                    dst: k,
-                                    value: Const::F64(r),
-                                },
-                            );
-                            if !block.locs.is_empty() {
-                                let loc = block.loc_at(i);
-                                block.locs.insert(i, loc);
-                            }
-                        }
+                } => {
+                    if matches!(known.get(&rhs), Some(Const::I32(0))) {
+                        *inst = Inst::Copy { dst, src: lhs };
+                    } else if matches!(known.get(&lhs), Some(Const::I32(0))) {
+                        *inst = Inst::Copy { dst, src: rhs };
                     }
                 }
-                let inst = &mut block.insts[i];
-                i += 1;
-                match *inst {
-                    Inst::Convert {
-                        dst,
-                        op: ConvOp::F64ToI32,
-                        src,
-                    } => {
-                        if let Some(&x) = from_i32.get(&src) {
-                            *inst = Inst::Copy { dst, src: x };
-                        }
-                    }
-                    Inst::Binary {
-                        dst,
-                        op: BinOp::Or,
-                        ty: MTy::I32,
-                        lhs,
-                        rhs,
-                    } => {
-                        if matches!(known.get(&rhs), Some(Const::I32(0))) {
-                            *inst = Inst::Copy { dst, src: lhs };
-                        } else if matches!(known.get(&lhs), Some(Const::I32(0))) {
-                            *inst = Inst::Copy { dst, src: rhs };
-                        }
-                    }
-                    _ => {}
-                }
-                let folded = match inst {
-                    Inst::Convert { dst, op, src } => known
-                        .get(src)
-                        .and_then(|c| convert(*op, *c))
-                        .map(|c| (*dst, c)),
-                    Inst::Copy { dst, src } => known.get(src).map(|c| (*dst, *c)),
-                    Inst::Unary {
-                        dst,
-                        op: UnOp::Neg,
-                        ty: MTy::F64,
-                        src,
-                    } => match known.get(src) {
-                        Some(Const::F64(x)) => Some((*dst, Const::F64(-x))),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some((dst, value)) = folded {
-                    *inst = Inst::Const { dst, value };
-                }
-                if let Inst::Math { dst, op, a, b } = *inst {
-                    if let Some(src) = math_identity(op, known.get(&a), known.get(&b), a, b) {
-                        *inst = match known.get(&src) {
-                            Some(&value) => Inst::Const { dst, value },
-                            None => Inst::Copy { dst, src },
-                        };
-                    }
-                }
-                if let Some(d) = inst.def() {
-                    from_i32.remove(&d);
-                    from_i32.retain(|_, x| *x != d);
-                }
-                match &*inst {
-                    Inst::Const { dst, value } if !matches!(value, Const::Str(_)) => {
-                        known.insert(*dst, *value);
-                    }
-                    other => {
-                        if let Some(d) = other.def() {
-                            known.remove(&d);
-                        }
-                    }
-                }
-                if let Inst::Convert {
+                _ => {}
+            }
+            let folded = match inst {
+                Inst::Convert { dst, op, src } => known
+                    .get(src)
+                    .and_then(|c| convert(*op, *c))
+                    .map(|c| (*dst, c)),
+                Inst::Copy { dst, src } => known.get(src).map(|c| (*dst, *c)),
+                Inst::Unary {
                     dst,
-                    op: ConvOp::I32ToF64,
+                    op: UnOp::Neg,
+                    ty: MTy::F64,
                     src,
-                } = *inst
-                {
-                    if dst != src {
-                        from_i32.insert(dst, src);
+                } => match known.get(src) {
+                    Some(Const::F64(x)) => Some((*dst, Const::F64(-x))),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((dst, value)) = folded {
+                *inst = Inst::Const { dst, value };
+            }
+            if let Inst::Math { dst, op, a, b } = *inst {
+                if let Some(src) = math_identity(op, known.get(&a), known.get(&b), a, b) {
+                    *inst = match known.get(&src) {
+                        Some(&value) => Inst::Const { dst, value },
+                        None => Inst::Copy { dst, src },
+                    };
+                }
+            }
+            if let Some(d) = inst.def() {
+                from_i32.remove(&d);
+                from_i32.retain(|_, x| *x != d);
+            }
+            match &*inst {
+                Inst::Const { dst, value } if !matches!(value, Const::Str(_)) => {
+                    known.insert(*dst, *value);
+                }
+                other => {
+                    if let Some(d) = other.def() {
+                        known.remove(&d);
                     }
                 }
             }
+            if let Inst::Convert {
+                dst,
+                op: ConvOp::I32ToF64,
+                src,
+            } = *inst
+            {
+                if dst != src {
+                    from_i32.insert(dst, src);
+                }
+            }
         }
-        while f.vars.len() < next_var as usize {
-            f.vars.push(MTy::F64);
-        }
+    }
+    while f.vars.len() < next_var as usize {
+        f.vars.push(MTy::F64);
     }
 }
 

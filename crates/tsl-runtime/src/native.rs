@@ -59,7 +59,7 @@ pub struct VmCtx {
     /// `vtables[class * vt_stride + slot]`: the function of a method slot
     /// (`u32::MAX` past the end of a class's vtable).
     pub vtables: *const u32,
-    /// `itables[(class * n_ifaces + iface) * it_stride + method]`: the
+    /// `itables[itables[class * n_ifaces + iface] + method]`: the
     /// function implementing an interface method (`u32::MAX` if none).
     pub itables: *const u32,
     /// GC type id of class 0 (class `i` has id `first_class + i`).
@@ -67,7 +67,7 @@ pub struct VmCtx {
     pub n_classes: u32,
     pub vt_stride: u32,
     pub n_ifaces: u32,
-    pub it_stride: u32,
+    pub _pad3: u32,
     /// GC type id of array type 0 ([`crate::Heap::array_type_id`]), for
     /// inline array store checks.
     pub array_types: u32,
@@ -132,7 +132,7 @@ impl Default for VmCtx {
             n_classes: 0,
             vt_stride: 0,
             n_ifaces: 0,
-            it_stride: 0,
+            _pad3: 0,
             array_types: 0,
             direct: std::ptr::null(),
             alloc_runs: std::ptr::null_mut(),
@@ -171,7 +171,6 @@ pub mod ctx_offset {
     pub const N_CLASSES: i32 = 116;
     pub const VT_STRIDE: i32 = 120;
     pub const N_IFACES: i32 = 124;
-    pub const IT_STRIDE: i32 = 128;
     pub const ARRAY_TYPES: i32 = 132;
     pub const DIRECT: i32 = 136;
     pub const ALLOC_RUNS: i32 = 144;
@@ -206,7 +205,6 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, n_classes) == N_CLASSES as usize);
         assert!(offset_of!(VmCtx, vt_stride) == VT_STRIDE as usize);
         assert!(offset_of!(VmCtx, n_ifaces) == N_IFACES as usize);
-        assert!(offset_of!(VmCtx, it_stride) == IT_STRIDE as usize);
         assert!(offset_of!(VmCtx, array_types) == ARRAY_TYPES as usize);
         assert!(offset_of!(VmCtx, direct) == DIRECT as usize);
         assert!(offset_of!(VmCtx, alloc_runs) == ALLOC_RUNS as usize);

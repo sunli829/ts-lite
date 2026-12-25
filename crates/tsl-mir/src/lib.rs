@@ -20,6 +20,7 @@ pub mod live;
 mod localize;
 mod lower;
 mod nullcheck;
+pub mod par;
 mod param_version;
 mod reach;
 

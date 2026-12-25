@@ -1027,7 +1027,8 @@ impl Checker<'_> {
                 self.resolve_type(else_)
             };
         }
-        let mut bindings: std::collections::HashMap<String, Ty> = std::collections::HashMap::new();
+        let mut bindings: tsl_diagnostics::map::HashMap<String, Ty> =
+            tsl_diagnostics::map::HashMap::default();
         let matched = self.match_infer(extends, checked, &mut bindings);
         if matched && infer_decls.iter().all(|(n, _)| bindings.contains_key(n)) {
             let env: Vec<(String, Ty)> = infer_decls
@@ -1058,7 +1059,7 @@ impl Checker<'_> {
         &mut self,
         pattern: &ast::TypeExpr,
         ty: Ty,
-        bindings: &mut std::collections::HashMap<String, Ty>,
+        bindings: &mut tsl_diagnostics::map::HashMap<String, Ty>,
     ) -> bool {
         match pattern {
             ast::TypeExpr::Infer { name, .. } => {

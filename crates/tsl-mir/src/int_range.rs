@@ -12,18 +12,19 @@
 //! `ToIndex(i)` and `F64ToI32(i)` into zero-cost `Copy` instructions and
 //! unlocking downstream bounds-check elimination and fused `i32` loop opcodes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use crate::{
-    cfg, live, BinOp, Block, BlockId, CmpOp, Const, ConvOp, Function, Inst, MTy, MathOp, Program,
-    SourceLoc, Terminator, Var,
+    cfg, live, par, BinOp, Block, BlockId, CmpOp, Const, ConvOp, Function, Inst, MTy, MathOp,
+    Program, SourceLoc, Terminator, Var,
 };
 
 /// Narrows provably `i32`-safe `F64` loop induction variables across `prog`.
 /// Returns whether any loop was rewritten.
 pub fn narrow_int_loops(prog: &mut Program) -> bool {
-    let mut changed = false;
-    for f in &mut prog.funcs {
+    par::any_mut(&mut prog.funcs, |f| {
+        let mut changed = false;
         // Loop to allow narrowing nested loops one after another.
         for _ in 0..8 {
             if !narrow_one_loop(f) {
@@ -31,8 +32,8 @@ pub fn narrow_int_loops(prog: &mut Program) -> bool {
             }
             changed = true;
         }
-    }
-    changed
+        changed
+    })
 }
 
 enum InitKind {
@@ -408,8 +409,8 @@ fn narrow_one_loop(f: &mut Function) -> bool {
 
     let defs = cfg::def_counts(f);
     let mut uses = vec![0u32; n_vars];
-    let mut single_def_const: HashMap<Var, f64> = HashMap::new();
-    let mut single_def_i32_conv: HashMap<Var, Var> = HashMap::new();
+    let mut single_def_const: HashMap<Var, f64> = HashMap::default();
+    let mut single_def_i32_conv: HashMap<Var, Var> = HashMap::default();
 
     for block in &f.blocks {
         for inst in &block.insts {
@@ -650,7 +651,7 @@ fn init_narrowed(f: &mut Function, pre: usize, i_i32: Var, init_kind: InitKind) 
 /// The blocks of the natural loop of back edge `latch -> head` (backward BFS
 /// from `latch` to `head`).
 fn natural_loop(preds: &[Vec<usize>], head: usize, latch: usize) -> HashSet<usize> {
-    let mut loop_blocks = HashSet::new();
+    let mut loop_blocks = HashSet::default();
     loop_blocks.insert(head);
     let mut queue = VecDeque::new();
     if loop_blocks.insert(latch) {
@@ -705,7 +706,7 @@ fn loop_live_exits(
     loop_blocks: &HashSet<usize>,
     idx: Var,
 ) -> Option<HashSet<usize>> {
-    let mut live_exits = HashSet::new();
+    let mut live_exits = HashSet::default();
     let mut exits_ok = true;
     for &bi in loop_blocks {
         let succs: Vec<usize> = match f.blocks[bi].term {
@@ -975,11 +976,10 @@ fn replace_var_in_term(term: &mut Terminator, from: Var, to: Var) {
 /// Returns whether anything changed and, by function, the blocks of the
 /// fallback copies.
 pub fn version_int_loops(prog: &mut Program) -> (bool, Vec<HashSet<usize>>) {
-    let mut changed = false;
-    let mut out = Vec::with_capacity(prog.funcs.len());
-    for f in &mut prog.funcs {
+    let versioned = par::map_mut(&mut prog.funcs, |_, f| {
+        let mut changed = false;
         // Blocks of fallback copies: their loops are not versioned again.
-        let mut cold = HashSet::new();
+        let mut cold = HashSet::default();
         let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
         if size <= MAX_VERSIONED_FUNC_INSTS {
             for _ in 0..8 {
@@ -989,9 +989,10 @@ pub fn version_int_loops(prog: &mut Program) -> (bool, Vec<HashSet<usize>>) {
                 changed = true;
             }
         }
-        out.push(cold);
-    }
-    (changed, out)
+        (changed, cold)
+    });
+    let changed = versioned.iter().any(|v| v.0);
+    (changed, versioned.into_iter().map(|v| v.1).collect())
 }
 
 /// Functions larger than this are not versioned (code size).
@@ -1243,8 +1244,8 @@ fn version_one_loop(f: &mut Function, cold: &mut HashSet<usize>) -> bool {
     let liv = live::liveness(f);
     let defs = cfg::def_counts(f);
     let mut uses = vec![0u32; n_vars];
-    let mut single_def_const: HashMap<Var, f64> = HashMap::new();
-    let mut single_def_i32_conv: HashMap<Var, Var> = HashMap::new();
+    let mut single_def_const: HashMap<Var, f64> = HashMap::default();
+    let mut single_def_i32_conv: HashMap<Var, Var> = HashMap::default();
     for block in &f.blocks {
         for inst in &block.insts {
             if let Some(d) = inst.def() {
@@ -1578,7 +1579,7 @@ fn apply_versioning(f: &mut Function, cold: &mut HashSet<usize>, l: VLoop, liv: 
 
     // Fallback: an unchanged copy of the loop.
     let has_guard = steps.iter().any(|(_, c)| c.0 != u32::MAX);
-    let mut map: HashMap<usize, usize> = HashMap::new();
+    let mut map: HashMap<usize, usize> = HashMap::default();
     if has_guard {
         let base = f.blocks.len();
         for (k, &bi) in sorted_loop.iter().enumerate() {

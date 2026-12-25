@@ -8,25 +8,21 @@
 //! allowing functions whose only potential allocations were `ArraySet` to
 //! qualify as leaf functions) and lets the interpreter use unchecked array ops.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
-use crate::{BinOp, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, Terminator, Var};
+use crate::{par, BinOp, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, Terminator, Var};
 
 /// Eliminates provably redundant array bounds checks across `prog` (dataflow
 /// only, without cloning/versioning counted loops — safe to run before
 /// inlining).
 pub fn eliminate_bounds_checks_dataflow(prog: &mut Program) {
-    for f in &mut prog.funcs {
-        eliminate_in_func(f, false);
-    }
+    par::map_mut(&mut prog.funcs, |_, f| eliminate_in_func(f, false));
 }
 
 /// Eliminates provably redundant array bounds checks across `prog`, including
 /// preheader bounds-check versioning for counted `i32` loops.
 pub fn eliminate_bounds_checks(prog: &mut Program) {
-    for f in &mut prog.funcs {
-        eliminate_in_func(f, true);
-    }
+    par::map_mut(&mut prog.funcs, |_, f| eliminate_in_func(f, true));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -174,7 +170,7 @@ impl Facts {
         self.le_len.retain(|p| other.le_len.contains(p));
         changed |= self.le_len.len() != before;
 
-        let mut new_len_of: HashMap<Var, Vec<Var>> = HashMap::new();
+        let mut new_len_of: HashMap<Var, Vec<Var>> = HashMap::default();
         for (k, arrs) in &self.len_of {
             if let Some(o_arrs) = other.len_of.get(k) {
                 let kept: Vec<Var> = arrs
@@ -517,7 +513,7 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
     // Inductive fixpoint: start assuming every `ArraySet` stays in bounds
     // (does not resize), run dataflow, and drop any `ArraySet` not proven
     // in-bounds until every assumed `ArraySet` is verified.
-    let mut assumed_sets: HashSet<(usize, usize)> = HashSet::new();
+    let mut assumed_sets: HashSet<(usize, usize)> = HashSet::default();
     for (bi, b) in f.blocks.iter().enumerate() {
         for (ii, inst) in b.insts.iter().enumerate() {
             if matches!(inst, Inst::ArraySet { .. }) {
@@ -609,7 +605,7 @@ fn version_counted_loops(f: &mut Function) {
     let preds = crate::cfg::preds(f, false);
 
     let mut candidates = Vec::new();
-    let mut claimed_blocks: HashSet<usize> = HashSet::new();
+    let mut claimed_blocks: HashSet<usize> = HashSet::default();
 
     for head in 0..n_orig {
         let Some(cand) = find_counted_loop(f, &preds, head, &claimed_blocks) else {
@@ -1028,7 +1024,7 @@ fn parse_head_cmp(insts: &[Inst], cond: Var) -> Option<(Var, Var, bool)> {
 fn parse_cont_step(insts: &[Inst], idx: Var) -> Option<(Option<Var>, Option<i32>)> {
     // Match `tmp = Add(I32, idx, step); idx = Copy(tmp)` or `idx = Add(I32,
     // idx, step)` (with optional `step = Const(I32(k))` where `k > 0`).
-    let mut local_consts: HashMap<Var, i32> = HashMap::new();
+    let mut local_consts: HashMap<Var, i32> = HashMap::default();
     let mut add_dst: Option<Var> = None;
     let mut step_v: Option<Var> = None;
     let mut updated = false;

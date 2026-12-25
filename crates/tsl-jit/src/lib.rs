@@ -15,7 +15,7 @@
 
 mod translate;
 
-use std::collections::HashMap;
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use cranelift_codegen::{
     ir::{types, AbiParam, Signature},
@@ -68,7 +68,6 @@ pub(crate) struct Helpers {
     pub n_classes: u32,
     pub vt_stride: u32,
     pub n_ifaces: u32,
-    pub it_stride: u32,
     /// Whether function `i` is a leaf function that can never fail (set
     /// `VmCtx::pending`).
     pub no_fail: Vec<bool>,
@@ -256,6 +255,23 @@ fn has_loop(f: &mir::Function) -> bool {
 /// and source location table.
 type Defined = (u32, FuncId, usize, Vec<StackMap>, Vec<(u32, u32)>);
 
+/// The native functions generated code calls directly (see
+/// [`Jit::callable`]), by MIR function.
+pub(crate) struct Callable<'a> {
+    ids: &'a [FuncId],
+    callable: &'a [bool],
+}
+
+impl Callable<'_> {
+    pub fn get(&self, func: u32) -> Option<FuncId> {
+        self.contains(func).then(|| self.ids[func as usize])
+    }
+
+    pub fn contains(&self, func: u32) -> bool {
+        self.callable[func as usize]
+    }
+}
+
 /// The code generator of one program.
 pub struct Jit {
     prog: mir::Program,
@@ -266,6 +282,9 @@ pub struct Jit {
     ids: Vec<FuncId>,
     selected: Vec<bool>,
     compiled: Vec<bool>,
+    /// The functions compiled code calls directly: the compiled ones and
+    /// those of the batch being compiled.
+    callable: Vec<bool>,
     /// A batch also compiles the functions its roots call directly
     /// (transitively). Off with tiered compilation: callees are compiled
     /// when they become hot themselves.
@@ -322,7 +341,6 @@ impl Jit {
         let n_classes = prog.classes.len() as u32;
         let vt_stride = mir::table_stride(prog.classes.iter().map(|c| c.vtable.len()));
         let n_ifaces = prog.n_ifaces;
-        let it_stride = mir::table_stride(prog.itables.iter().map(|t| t.methods.len()));
         let no_fail: Vec<bool> = prog
             .funcs
             .iter()
@@ -341,7 +359,7 @@ impl Jit {
                 sig_code(&params, f.ret.map(clif_ty))
             })
             .collect();
-        let mut iface_targets: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+        let mut iface_targets: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::default();
         // (Built-in types have no class id to compare: they take the
         // runtime lookup.)
         for t in prog
@@ -382,7 +400,6 @@ impl Jit {
             n_classes,
             vt_stride,
             n_ifaces,
-            it_stride,
             no_fail,
             no_gc,
             func_sigs,
@@ -446,6 +463,7 @@ impl Jit {
             ids,
             selected,
             compiled: vec![false; n],
+            callable: vec![false; n],
             with_callees: true,
             broken: false,
             ctx,
@@ -456,16 +474,14 @@ impl Jit {
     /// Compiles `roots` and the not yet compiled functions they call
     /// directly (transitively); returns the trampolines of the new ones.
     pub fn compile_batch(&mut self, roots: &[u32]) -> Result<Vec<Compiled>, JitError> {
-        let n = self.prog.funcs.len();
-        let mut in_batch = vec![false; n];
+        let mut in_batch = HashSet::default();
         let mut batch = Vec::new();
         let mut stack = roots.to_vec();
         while let Some(f) = stack.pop() {
             let i = f as usize;
-            if self.compiled[i] || in_batch[i] || !self.selected[i] {
+            if self.compiled[i] || !self.selected[i] || !in_batch.insert(f) {
                 continue;
             }
-            in_batch[i] = true;
             batch.push(f);
             if !self.with_callees {
                 continue;
@@ -488,13 +504,12 @@ impl Jit {
             return Ok(Vec::new());
         }
         batch.sort_unstable();
-        let ok: Vec<bool> = (0..n).map(|i| self.compiled[i] || in_batch[i]).collect();
-
-        let ids: HashMap<u32, FuncId> = (0..n)
-            .filter(|i| ok[*i])
-            .map(|i| (i as u32, self.ids[i]))
-            .collect();
-        let result = self.define_batch(&batch, &ids);
+        // (The batch's functions call each other and the compiled ones
+        // directly.)
+        for &f in &batch {
+            self.callable[f as usize] = true;
+        }
+        let result = self.define_batch(&batch);
         if result.is_err() {
             self.broken = true;
         }
@@ -528,11 +543,11 @@ impl Jit {
         Ok(ready)
     }
 
-    fn define_batch(
-        &mut self,
-        batch: &[u32],
-        ids: &HashMap<u32, FuncId>,
-    ) -> Result<Vec<Defined>, JitError> {
+    fn define_batch(&mut self, batch: &[u32]) -> Result<Vec<Defined>, JitError> {
+        let ids = &Callable {
+            ids: &self.ids,
+            callable: &self.callable,
+        };
         let module = self.module.as_mut().expect("module");
         let ctx = &mut self.ctx;
         let fctx = &mut self.fctx;

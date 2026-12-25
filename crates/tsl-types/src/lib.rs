@@ -34,7 +34,7 @@ mod resumable;
 mod stdlib;
 mod typeops;
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use class::ClassInfo;
 use iface::IfaceInfo;
@@ -140,7 +140,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
     let mut diags = Diagnostics::new();
     let mut sigs = Vec::new();
     // Class types first, so that signatures can mention any class.
-    let mut classes = Classes::new();
+    let mut classes = Classes::default();
     for d in decls {
         if let ast::Declared::Class(c) = d {
             classes.insert(
@@ -227,8 +227,33 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
     (sigs, diags)
 }
 
+/// When an object literal constant notes the layout it would need for what
+/// it is used as (`note_literal_layout`), for the next check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoteLayouts {
+    Never,
+    /// When it does not convert.
+    Failing,
+    /// Also when it would convert only by having its properties read by
+    /// name, which is slower: left unconverted.
+    ByName,
+}
+
+/// Modules with more items are checked again for literal layouts only when
+/// constants do not convert without them, not to make reads faster: the
+/// second check takes as long as the first.
+const LARGE_MODULE: usize = 2_000;
+
 pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnostics) {
-    let (program, diags, found) = check_with(module, hosts, HashMap::new(), true);
+    let note = if module.items.len() > LARGE_MODULE {
+        NoteLayouts::Failing
+    } else {
+        NoteLayouts::ByName
+    };
+    if timing_on() {
+        eprintln!("timing   check: {} items", module.items.len());
+    }
+    let (program, diags, found) = check_with(module, hosts, HashMap::default(), note);
     // Object literal constants used as an interface they do not convert to
     // (`const o = { width: 1 }; open(o)` for `width?: number | null`): checked
     // again created in the layout of that interface, when that removes
@@ -260,7 +285,8 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     // (The constants without a layout then read by name what they lack,
     // the first check having left that to the layouts.)
     if hints.is_empty() {
-        let (program4, diags4, _) = check_with(module, hosts, HashMap::new(), false);
+        let (program4, diags4, _) =
+            check_with(module, hosts, HashMap::default(), NoteLayouts::Never);
         if layouts_help(&diags, &diags4) {
             chosen(4);
             return (finish(program4), diags4);
@@ -268,7 +294,7 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
         chosen(1);
         return (finish(program), diags);
     }
-    let (program2, diags2, _) = check_with(module, hosts, hints.clone(), false);
+    let (program2, diags2, _) = check_with(module, hosts, hints.clone(), NoteLayouts::Never);
     if layouts_help(&diags, &diags2) {
         chosen(2);
         return (finish(program2), diags2);
@@ -277,9 +303,9 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     // Then the layouts of the files where they removed errors without
     // adding any (one constant's layout adding errors does not keep another
     // file's from removing some).
-    use std::collections::{HashMap as Map, HashSet};
+    use tsl_diagnostics::map::{HashMap as Map, HashSet};
     let errors = |d: &Diagnostics| {
-        let mut per: Map<tsl_diagnostics::FileId, usize> = Map::new();
+        let mut per: Map<tsl_diagnostics::FileId, usize> = Map::default();
         for x in d
             .iter()
             .filter(|x| x.severity == tsl_diagnostics::Severity::Error)
@@ -321,14 +347,14 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
         .map(|(s, n)| (*s, n.clone()))
         .collect();
     if !kept.is_empty() && kept.len() < hints.len() {
-        let (program3, diags3, _) = check_with(module, hosts, kept, false);
+        let (program3, diags3, _) = check_with(module, hosts, kept, NoteLayouts::Never);
         if layouts_help(&diags, &diags3) {
             chosen(3);
             return (finish(program3), diags3);
         }
     }
     // Then none: the constants read by name what they lack.
-    let (program4, diags4, _) = check_with(module, hosts, HashMap::new(), false);
+    let (program4, diags4, _) = check_with(module, hosts, HashMap::default(), NoteLayouts::Never);
     if layouts_help(&diags, &diags4) {
         chosen(4);
         return (finish(program4), diags4);
@@ -342,7 +368,8 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
 fn layouts_help(before: &Diagnostics, after: &Diagnostics) -> bool {
     // (By code and place: the same problem may read differently, the
     // members of union types being listed in the order created.)
-    let places: std::collections::HashSet<_> = before.iter().map(|d| (d.code, d.span)).collect();
+    let places: tsl_diagnostics::map::HashSet<_> =
+        before.iter().map(|d| (d.code, d.span)).collect();
     let errors = |d: &Diagnostics| {
         d.iter()
             .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
@@ -362,7 +389,7 @@ const EXT_LAYOUT: &str = "\u{1}ext:";
 /// The layout of each object literal constant from what it was used as:
 /// one interface (constants used as several are left as they are).
 fn literal_layouts(found: Vec<(Span, String)>) -> HashMap<Span, String> {
-    let mut out: HashMap<Span, Option<String>> = HashMap::new();
+    let mut out: HashMap<Span, Option<String>> = HashMap::default();
     for (span, name) in found {
         match out.get_mut(&span) {
             None => {
@@ -388,7 +415,7 @@ fn check_with<'a>(
     module: &'a ast::Module,
     hosts: &[HostSig],
     hints: HashMap<Span, String>,
-    note_layouts: bool,
+    note_layouts: NoteLayouts,
 ) -> (Checker<'a>, Diagnostics, Vec<(Span, String)>) {
     // (`TSL_TIMINGS`: how long the phases and the slowest functions took.)
     let timing = std::env::var_os("TSL_TIMINGS").is_some();
@@ -447,10 +474,10 @@ fn check_with<'a>(
         }
         // The functions by name without type arguments: what instances of
         // generics make most of them.
-        let mut by_base: HashMap<&str, (usize, usize)> = HashMap::new();
-        let mut lambda_spans: HashMap<Span, usize> = HashMap::new();
+        let mut by_base: HashMap<&str, (usize, usize)> = HashMap::default();
+        let mut lambda_spans: HashMap<Span, usize> = HashMap::default();
         type Sig = (Vec<Ty>, Option<Ty>);
-        let mut lambda_sigs: HashMap<Span, HashSet<Sig>> = HashMap::new();
+        let mut lambda_sigs: HashMap<Span, HashSet<Sig>> = HashMap::default();
         for f in &c.funcs {
             let base = match f.name.find('<') {
                 Some(0) => f.name.find('>').map_or(&f.name[..], |e| &f.name[..=e]),
@@ -728,10 +755,8 @@ struct Checker<'a> {
     /// used as (see `literal_layouts`): the statement's span and the
     /// interface's qualified name.
     layout_hints: HashMap<Span, String>,
-    /// Whether object literal constants that do not convert note the layout
-    /// they would need (`note_literal_layout`), left unconverted for the
-    /// next check (the first check).
-    note_layouts: bool,
+    /// Which object literal constants note the layout they would need.
+    note_layouts: NoteLayouts,
     /// The pairs of types `open_fit` is checking (assumed to fit inside).
     open_fit_assumed: Vec<(Ty, Ty)>,
     /// The constants an object literal constant (by its declaration's
@@ -920,7 +945,12 @@ struct Checker<'a> {
     /// by real class methods or omitted (`undefined`).
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
     /// By class, the names of its fields and methods (see `itable_classes`).
-    class_name_sets: HashMap<usize, std::collections::HashSet<String>>,
+    class_member_names: HashMap<usize, Vec<String>>,
+    /// Whether class fields' types fit interface members' (`field_type_fits`),
+    /// kept once the program is checked.
+    field_fits: Option<HashMap<(Ty, Ty, iface::FieldUse), bool>>,
+    /// Whether mismatches with interfaces are found without their message.
+    quiet_mismatch: bool,
     /// The function types [`Checker::fn_field_converts`] is trying (a
     /// signature naming the interface being matched stops there).
     fn_field_trials: Vec<(Ty, Ty)>,
@@ -1127,7 +1157,7 @@ impl FnCtx {
     fn new(ret: RetMode, is_init: bool, n_globals: usize) -> Self {
         Self {
             locals: Vec::new(),
-            scopes: vec![HashMap::new()],
+            scopes: vec![HashMap::default()],
             ret,
             labels: Vec::new(),
             pending_labels: Vec::new(),
@@ -1143,31 +1173,31 @@ impl FnCtx {
             lexical_this: false,
             inherits_fields: false,
             captures: Vec::new(),
-            boxed_names: HashSet::new(),
-            closure_assigned: HashSet::new(),
+            boxed_names: HashSet::default(),
+            closure_assigned: HashSet::default(),
             self_name: None,
             self_used: false,
-            narrow: HashMap::new(),
+            narrow: HashMap::default(),
             effects: 0,
-            fresh: HashMap::new(),
+            fresh: HashMap::default(),
             var_scope: 0,
-            var_locals: HashSet::new(),
+            var_locals: HashSet::default(),
             yield_ty: None,
             resumable: None,
             probing: false,
             evolving: Vec::new(),
             evolve_uses: Vec::new(),
-            evolved: HashMap::new(),
+            evolved: HashMap::default(),
             ret_widened: false,
             ret_empty_array: None,
-            local_predicates: HashMap::new(),
-            forward: HashMap::new(),
-            local_overloads: HashMap::new(),
-            const_locals: HashMap::new(),
-            cond_aliases: HashMap::new(),
+            local_predicates: HashMap::default(),
+            forward: HashMap::default(),
+            local_overloads: HashMap::default(),
+            const_locals: HashMap::default(),
+            cond_aliases: HashMap::default(),
             assigned_names: None,
             void_from_context: false,
-            literal_locals: HashMap::new(),
+            literal_locals: HashMap::default(),
             rest_spec: None,
         }
     }
@@ -1217,20 +1247,20 @@ impl<'a> Checker<'a> {
             class_fields: Default::default(),
             iface_ids: Default::default(),
             ifaces: Vec::new(),
-            aliases: HashMap::new(),
+            aliases: HashMap::default(),
             resolving_aliases: Vec::new(),
-            recursive_aliases: HashMap::new(),
-            recursive_unions: HashMap::new(),
-            anon_iface_ns: HashMap::new(),
-            type_scope: HashMap::new(),
+            recursive_aliases: HashMap::default(),
+            recursive_unions: HashMap::default(),
+            anon_iface_ns: HashMap::default(),
+            type_scope: HashMap::default(),
             type_lookup: std::cell::Cell::new(false),
-            layout_hints: HashMap::new(),
-            note_layouts: true,
+            layout_hints: HashMap::default(),
+            note_layouts: NoteLayouts::ByName,
             open_fit_assumed: Vec::new(),
-            literal_spreads: HashMap::new(),
+            literal_spreads: HashMap::default(),
             found_layouts: Vec::new(),
-            literal_globals: HashMap::new(),
-            pattern_globals: HashMap::new(),
+            literal_globals: HashMap::default(),
+            pattern_globals: HashMap::default(),
             missing_ok: false,
             index_missing_ok: false,
             ident_missing_ok: false,
@@ -1239,88 +1269,90 @@ impl<'a> Checker<'a> {
             tuple_ret_hint: None,
             infer_literals: false,
             match_missing_ok: false,
-            recursive_generic_unions: HashMap::new(),
+            recursive_generic_unions: HashMap::default(),
             used_ifaces: Vec::new(),
-            used_iface_ids: HashMap::new(),
+            used_iface_ids: HashMap::default(),
             opened_ifaces: Vec::new(),
-            sticky_opened: HashSet::new(),
-            shape_classes: HashMap::new(),
+            sticky_opened: HashSet::default(),
+            shape_classes: HashMap::default(),
             types: Vec::new(),
-            type_descs: HashMap::new(),
-            ctor_ifaces: HashMap::new(),
-            class_typeofs: HashMap::new(),
-            class_values: HashMap::new(),
-            overloads: HashMap::new(),
-            generic_overloads: HashMap::new(),
-            predicates: HashMap::new(),
-            global_predicates: HashMap::new(),
-            rec_guess: HashSet::new(),
+            type_descs: HashMap::default(),
+            ctor_ifaces: HashMap::default(),
+            class_typeofs: HashMap::default(),
+            class_values: HashMap::default(),
+            overloads: HashMap::default(),
+            generic_overloads: HashMap::default(),
+            predicates: HashMap::default(),
+            global_predicates: HashMap::default(),
+            rec_guess: HashSet::default(),
             spec_depth: 0,
-            contextual_void: HashSet::new(),
+            contextual_void: HashSet::default(),
             body_diags: Vec::new(),
             typeof_waits: None,
             typeof_later: false,
             late_sigs: Vec::new(),
-            rest_specs: HashMap::new(),
-            any_casts: HashMap::new(),
-            rest_arity: HashMap::new(),
+            rest_specs: HashMap::default(),
+            any_casts: HashMap::default(),
+            rest_arity: HashMap::default(),
             native_imports: Vec::new(),
-            proto_methods: HashMap::new(),
+            proto_methods: HashMap::default(),
             builtin_impls: Vec::new(),
             array_upcasts: Vec::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
-            adapters: HashMap::new(),
+            adapters: HashMap::default(),
             type_env: Vec::new(),
             call_expected: None,
-            inst_sites: HashMap::new(),
+            inst_sites: HashMap::default(),
             site: None,
             inst_depth: 0,
-            func_inst_depth: HashMap::new(),
-            class_inst_depth: HashMap::new(),
+            func_inst_depth: HashMap::default(),
+            class_inst_depth: HashMap::default(),
             resolving_generic_aliases: Vec::new(),
-            typeof_locals: HashMap::new(),
-            typeof_pending: HashSet::new(),
-            on_demand_types: HashMap::new(),
-            fn_instances: HashMap::new(),
-            default_fillers: HashMap::new(),
-            maybe_fillers: HashMap::new(),
+            typeof_locals: HashMap::default(),
+            typeof_pending: HashSet::default(),
+            on_demand_types: HashMap::default(),
+            fn_instances: HashMap::default(),
+            default_fillers: HashMap::default(),
+            maybe_fillers: HashMap::default(),
             temps: 0,
-            accessor_names: HashSet::new(),
-            field_accessor_thunks: HashMap::new(),
-            length_thunks: HashMap::new(),
-            fewer_params_thunks: HashMap::new(),
+            accessor_names: HashSet::default(),
+            field_accessor_thunks: HashMap::default(),
+            length_thunks: HashMap::default(),
+            fewer_params_thunks: HashMap::default(),
             override_thunks: Vec::new(),
-            opt_method_thunks: HashMap::new(),
-            class_name_sets: HashMap::new(),
+            opt_method_thunks: HashMap::default(),
+            class_member_names: HashMap::default(),
+            field_fits: None,
+            quiet_mismatch: false,
             fn_field_trials: Vec::new(),
             enums: Vec::new(),
             ns: String::new(),
             local_types: Vec::new(),
-            class_captures: HashMap::new(),
-            discriminants: HashMap::new(),
-            const_globals: HashMap::new(),
+            class_captures: HashMap::default(),
+            discriminants: HashMap::default(),
+            const_globals: HashMap::default(),
             mapped_keys: Vec::new(),
             ts_imports: Vec::new(),
             ts_exports: Vec::new(),
-            linked_imports: HashSet::new(),
+            linked_imports: HashSet::default(),
             host_namespaces: Vec::new(),
-            module_exports: HashMap::new(),
-            imported_locals: HashSet::new(),
-            failed_imports: HashSet::new(),
+            module_exports: HashMap::default(),
+            imported_locals: HashSet::default(),
+            failed_imports: HashSet::default(),
             error_args: 0,
-            bound_methods: HashMap::new(),
-            method_instances: HashMap::new(),
-            class_instances: HashMap::new(),
-            iface_instances: HashMap::new(),
-            alias_instances: HashMap::new(),
+            bound_methods: HashMap::default(),
+            method_instances: HashMap::default(),
+            class_instances: HashMap::default(),
+            iface_instances: HashMap::default(),
+            alias_instances: HashMap::default(),
             globals: Vec::new(),
-            let_globals: HashMap::new(),
-            var_globals: HashSet::new(),
-            module_scope: HashMap::new(),
-            prelude_names: HashSet::new(),
-            prelude_ifaces: HashSet::new(),
-            global_file_ifaces: HashSet::new(),
+            let_globals: HashMap::default(),
+            var_globals: HashSet::default(),
+            module_scope: HashMap::default(),
+            prelude_names: HashSet::default(),
+            prelude_ifaces: HashSet::default(),
+            global_file_ifaces: HashSet::default(),
             no_implicit_open: false,
             absent_ok: false,
             by_name_stack: Vec::new(),
@@ -1874,7 +1906,7 @@ impl<'a> Checker<'a> {
 
     /// The `HostKind::Class` entry of a host class type.
     pub(crate) fn host_class_of(&self, ty: Ty) -> Option<u32> {
-        if !matches!(ty.kind(), hir::TyKind::Class(_)) {
+        if !matches!(ty.kind_ref(), hir::TyKind::Class(_)) {
             return None;
         }
         self.hosts
@@ -2214,7 +2246,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for item in &module.items {
             match item {
                 ast::Item::Class(c) => scan_class(c, &mut names),
@@ -3049,7 +3081,7 @@ impl<'a> Checker<'a> {
     /// a declared type) their bodies use.
     fn late_sig_ready(&self, waits: &[FuncId]) -> usize {
         let module = self.module;
-        let mut used = HashSet::new();
+        let mut used = HashSet::default();
         for &w in waits {
             if let FuncSource::Function(i) = self.funcs[w.0 as usize].source {
                 if let ast::Item::Function(f) = &module.items[i] {
@@ -3141,7 +3173,7 @@ impl<'a> Checker<'a> {
                 let name = name.clone();
                 let mut ty = None;
                 self.probe(ctx, Some(init.span), |this, ctx| {
-                    ctx.scopes.push(HashMap::new());
+                    ctx.scopes.push(HashMap::default());
                     let local = ctx.add_local(&name.name, guess);
                     this.declare_local(
                         ctx,
@@ -3606,7 +3638,7 @@ impl<'a> Checker<'a> {
             is_loop: false,
             is_switch: true,
         });
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let mut body = Vec::new();
         let d = self.check_expr(ctx, disc, None);
         let d_local = ctx.add_local("#switch", d.ty);
@@ -4141,7 +4173,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let mut body = Vec::new();
-            ctx.scopes.push(HashMap::new());
+            ctx.scopes.push(HashMap::default());
             ctx.var_scope = ctx.scopes.len() - 1;
             self.param_defaults(&mut ctx, fparams, &inner_defaults, &mut body);
             self.param_patterns(&mut ctx, fparams, &mut body);
@@ -4235,7 +4267,7 @@ impl<'a> Checker<'a> {
     /// The local variables `typeof x` may name in a function body (of this
     /// function or an enclosing one), with their types.
     pub(crate) fn typeof_locals_of(&self, ctx: &FnCtx) -> HashMap<String, Ty> {
-        let mut locals = HashMap::new();
+        let mut locals = HashMap::default();
         for c in self.outer.iter().chain([ctx]) {
             for scope in &c.scopes {
                 for (name, b) in scope {
@@ -4338,7 +4370,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_block(&mut self, ctx: &mut FnCtx, stmts: &[ast::Stmt]) -> Vec<hir::Stmt> {
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let mut out = Vec::new();
         self.check_stmts(ctx, stmts, &mut out);
         ctx.scopes.pop();
@@ -4605,7 +4637,7 @@ impl<'a> Checker<'a> {
             }
             // (A type with `undefined` starts as `undefined`, as in
             // TypeScript: `let x: string | undefined; x ?? d`.)
-            if !t.members().contains(&Ty::Undefined) && !definite {
+            if !t.has_member(Ty::Undefined) && !definite {
                 ctx.narrow
                     .insert(narrow::NKey::Unassigned(local), Ty::Never);
             }
@@ -4769,7 +4801,7 @@ impl<'a> Checker<'a> {
         let ast::ExprKind::Ident(id) = &e.kind else {
             return;
         };
-        if !self.note_layouts {
+        if self.note_layouts == NoteLayouts::Never {
             return;
         }
         let Some((own, span)) = self.literal_const(ctx, &id.name) else {
@@ -4909,7 +4941,7 @@ impl<'a> Checker<'a> {
                     || m.is_nullish()
                     || m.is_literal()
                     || m.elem().is_some_and(simple)
-                    || matches!(m.kind(), hir::TyKind::Object(fs) if fs.iter().all(|(_, f)| simple(*f)))
+                    || matches!(m.kind_ref(), hir::TyKind::Object(fs) if fs.iter().all(|(_, f)| simple(*f)))
             })
         }
         let hir::TyKind::Object(fields) = own.kind() else {
@@ -5040,7 +5072,7 @@ impl<'a> Checker<'a> {
         labels: Vec<String>,
         out: &mut Vec<hir::Stmt>,
     ) {
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let mut stmts = Vec::new();
         match init.as_deref() {
             // Several declarations (`let i = 0, j = 1`).
@@ -5185,7 +5217,7 @@ impl<'a> Checker<'a> {
             if labels.is_empty() && !contains_jump(body) {
                 let mut stmts = Vec::new();
                 for k in keys {
-                    ctx.scopes.push(HashMap::new());
+                    ctx.scopes.push(HashMap::default());
                     let bind = ast::Stmt {
                         kind: ast::StmtKind::Let {
                             kind: ast::LetKind::Const,
@@ -5739,7 +5771,7 @@ impl<'a> Checker<'a> {
         let catch = catch
             .as_ref()
             .map(|ast::CatchClause { param, body: block }| {
-                ctx.scopes.push(HashMap::new());
+                ctx.scopes.push(HashMap::default());
                 let local = param.as_ref().map(|(name, ty)| {
                     let err_ty = self
                         .error_class()
@@ -5884,7 +5916,7 @@ impl<'a> Checker<'a> {
             Ty::I32,
         );
         let label = self.push_loop(ctx, labels);
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let var = ctx.add_local(&name.name, elem_ty);
         self.declare_local(
             ctx,
@@ -6116,7 +6148,7 @@ impl<'a> Checker<'a> {
             });
         }
         if open {
-            if ret == Ty::Unknown || ret == Ty::Any || ret.members().contains(&Ty::Undefined) {
+            if ret == Ty::Unknown || ret == Ty::Any || ret.has_member(Ty::Undefined) {
                 let u = hir::Expr {
                     kind: ExprKind::Const(hir::Const::Undefined),
                     ty: Ty::Undefined,
@@ -6197,7 +6229,7 @@ impl<'a> Checker<'a> {
             // (`return;` gives `undefined`, which `unknown` and `any` take,
             // as in TypeScript: a callback typed `(k) => unknown`.)
             (RetMode::Known(t), None)
-                if t.members().contains(&Ty::Undefined) || matches!(*t, Ty::Unknown | Ty::Any) =>
+                if t.has_member(Ty::Undefined) || matches!(*t, Ty::Unknown | Ty::Any) =>
             {
                 let t = *t;
                 let u = hir::Expr {
@@ -6299,7 +6331,7 @@ impl<'a> Checker<'a> {
         let (ifaces, itables) = prof("finish: interfaces", || self.finish_ifaces());
         let mut funcs: Vec<hir::Function> = Vec::new();
         let mut exports = Vec::new();
-        let mut exported_names: HashSet<String> = HashSet::new();
+        let mut exported_names: HashSet<String> = HashSet::default();
         for (i, info) in self.funcs.iter_mut().enumerate() {
             if info.exported {
                 let name = if info.name == "#default" {
@@ -6556,8 +6588,7 @@ fn other_literal(v: &ast::Expr, t: Ty) -> bool {
                 .iter()
                 .any(|(k, _)| !fields.iter().any(|f| f.0 == k.name))
                 || fields.iter().any(|(n, ft)| {
-                    !ft.members().contains(&Ty::Undefined)
-                        && !props.iter().any(|(k, _)| k.name == *n)
+                    !ft.has_member(Ty::Undefined) && !props.iter().any(|(k, _)| k.name == *n)
                 })
         }
         _ => false,

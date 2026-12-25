@@ -275,7 +275,7 @@ impl Checker<'_> {
                     }
                     None => None,
                 };
-                if ty.is_some_and(|t| t.is_nullable() && t.members().contains(&Ty::Undefined)) {
+                if ty.is_some_and(|t| t.is_nullable() && t.has_member(Ty::Undefined)) {
                     let wide = Ty::union([pt, Ty::Undefined]);
                     let e = match checked[i].take() {
                         Some(e) => self.coerce(e, wide),

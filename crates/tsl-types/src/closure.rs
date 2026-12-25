@@ -7,7 +7,7 @@
 //! into the closure when it is created. Which names are boxed is decided
 //! by a conservative syntactic analysis of the function body.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty};
@@ -107,7 +107,7 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
         return None;
     }
     // Where each variable, class and function of the block is declared.
-    let mut decl_of: HashMap<String, usize> = HashMap::new();
+    let mut decl_of: HashMap<String, usize> = HashMap::default();
     for (i, s) in stmts.iter().enumerate() {
         match &s.kind {
             ast::StmtKind::Let { name, .. }
@@ -265,7 +265,7 @@ impl ForwardRefs {
 pub(crate) fn forward_refs(stmts: &[ast::Stmt]) -> ForwardRefs {
     let mut refs: Vec<HashSet<String>> = Vec::with_capacity(stmts.len());
     let mut first = Vec::new();
-    let mut decls = HashMap::new();
+    let mut decls = HashMap::default();
     for (j, s) in stmts.iter().enumerate() {
         let name = match &s.kind {
             ast::StmtKind::Let {
@@ -352,7 +352,7 @@ impl Walker {
     fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
         let nested = self.depth > 0;
         if nested {
-            self.scopes.push(HashSet::new());
+            self.scopes.push(HashSet::default());
         }
         f(self);
         if nested {
@@ -363,7 +363,7 @@ impl Walker {
     /// A nested function with parameters `params`.
     fn function(&mut self, params: &[ast::Param], f: impl FnOnce(&mut Self)) {
         self.depth += 1;
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for p in params {
             names.insert(p.name.name.clone());
             if let Some(pat) = &p.pattern {
@@ -386,7 +386,7 @@ impl Walker {
     fn stmts(&mut self, stmts: &[ast::Stmt]) {
         // (In the order they are checked in, hoisted functions first.)
         let order: Vec<usize> = hoist_order(stmts).unwrap_or_else(|| (0..stmts.len()).collect());
-        self.earlier.push(HashSet::new());
+        self.earlier.push(HashSet::default());
         for i in order {
             let outer = std::mem::take(&mut self.nested);
             self.stmt(&stmts[i]);
@@ -1303,7 +1303,7 @@ impl Checker<'_> {
                     },
                 );
             }
-            child.scopes.push(HashMap::new());
+            child.scopes.push(HashMap::default());
             child.var_scope = child.scopes.len() - 1;
 
             let parent = std::mem::replace(ctx, child);

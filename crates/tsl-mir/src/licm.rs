@@ -21,18 +21,18 @@
 //! variable leave the loop, and the bound can then narrow the loop
 //! counter to `i32` ([`crate::narrow_int_loops`]).
 
-use std::collections::HashSet;
+use tsl_diagnostics::map::HashSet;
 
 use crate::{
     cfg::{def_counts, dominates, dominators, preds},
-    BinOp, ConvOp, Function, Inst, MTy, Program, Terminator, Var, NULL_SAFE_BYTES,
+    par, BinOp, ConvOp, Function, Inst, MTy, Program, Terminator, Var, NULL_SAFE_BYTES,
 };
 
 /// Moves loop-invariant instructions to loop preheaders; whether anything
 /// moved.
 pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
-    let mut changed = false;
-    for f in &mut prog.funcs {
+    par::any_mut(&mut prog.funcs, |f| {
+        let mut changed = false;
         // Rounds: what moved out of an inner loop may move out of the
         // outer one.
         for _ in 0..4 {
@@ -41,8 +41,8 @@ pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
             }
             changed = true;
         }
-    }
-    changed
+        changed
+    })
 }
 
 fn hoist_in_func(f: &mut Function) -> bool {
@@ -85,7 +85,7 @@ fn hoist_in_func(f: &mut Function) -> bool {
 /// The blocks of the loop with header `header` and back edges from
 /// `latches`: those that reach a latch without passing the header.
 fn loop_body(header: usize, latches: &[usize], preds: &[Vec<usize>]) -> HashSet<usize> {
-    let mut body = HashSet::from([header]);
+    let mut body = HashSet::from_iter([header]);
     let mut work: Vec<usize> = latches.to_vec();
     while let Some(b) = work.pop() {
         if body.insert(b) {
@@ -99,9 +99,9 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
     let mut blocks: Vec<usize> = body.iter().copied().collect();
     blocks.sort_unstable();
     let mut calls = false;
-    let mut field_sets = HashSet::new();
-    let mut global_sets = HashSet::new();
-    let mut in_loop: HashSet<Var> = HashSet::new();
+    let mut field_sets = HashSet::default();
+    let mut global_sets = HashSet::default();
+    let mut in_loop: HashSet<Var> = HashSet::default();
     for &b in &blocks {
         if let Some((h, v)) = f.blocks[b].handler {
             if body.contains(&(h.0 as usize)) {
@@ -126,7 +126,8 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
     }
     let mut moved = false;
     // The `NullSafeAddr` of each object whose reads moved, in `pre`.
-    let mut addrs: std::collections::HashMap<Var, Var> = std::collections::HashMap::new();
+    let mut addrs: tsl_diagnostics::map::HashMap<Var, Var> =
+        tsl_diagnostics::map::HashMap::default();
     loop {
         let mut progress = false;
         for &b in &blocks {

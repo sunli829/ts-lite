@@ -1,6 +1,6 @@
 //! Lowering from typed HIR to MIR.
 
-use std::collections::HashMap;
+use tsl_diagnostics::map::HashMap;
 
 use tsl_diagnostics::{FileId, SourceMap, Span};
 use tsl_hir::{self as hir, ExprKind, LabelId, Place, Ty};
@@ -33,7 +33,7 @@ fn untyped_array_rows(
     array_types: &[crate::ArrayType],
 ) -> Vec<ITable> {
     let first = n_classes + crate::BUILTIN_ROWS;
-    let mut rows: HashMap<(u32, u32), Option<usize>> = HashMap::new();
+    let mut rows: HashMap<(u32, u32), Option<usize>> = HashMap::default();
     for (i, t) in itables.iter().enumerate() {
         let Some(k) = t.class.checked_sub(first) else {
             continue;
@@ -956,7 +956,7 @@ impl<'a> FnBuilder<'a> {
             non_null: Vec::new(),
             boxed: f.locals.iter().map(|l| l.boxed).collect(),
             boxed_params: Vec::new(),
-            jumps: HashMap::new(),
+            jumps: HashMap::default(),
             handlers: Vec::new(),
             finallies: Vec::new(),
             sources,

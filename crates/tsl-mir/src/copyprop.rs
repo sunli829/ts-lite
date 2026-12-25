@@ -12,29 +12,27 @@
 //! 3. `t = op(...); v = t` where `t` is written and read only there becomes `v
 //!    = op(...)`.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
-use crate::{Block, Function, Inst, Program, Var};
+use crate::{par, Block, Function, Inst, Program, Var};
 
 /// Propagates copies in every function.
 pub fn propagate_copies(prog: &mut Program) {
-    for f in &mut prog.funcs {
-        loop {
-            forward(f);
-            let removed = remove_dead(f);
-            let coalesced = coalesce(f);
-            if !removed && !coalesced {
-                break;
-            }
+    par::map_mut(&mut prog.funcs, |_, f| loop {
+        forward(f);
+        let removed = remove_dead(f);
+        let coalesced = coalesce(f);
+        if !removed && !coalesced {
+            break;
         }
-    }
+    });
 }
 
 /// Step 1.
 fn forward(f: &mut Function) {
     let vars = &f.vars;
     for block in &mut f.blocks {
-        let mut alias: HashMap<Var, Var> = HashMap::new();
+        let mut alias: HashMap<Var, Var> = HashMap::default();
         for inst in &mut block.insts {
             if !alias.is_empty() {
                 inst.uses_mut(|v| {
@@ -127,7 +125,7 @@ fn coalesce(f: &mut Function) -> bool {
     let vars = &f.vars;
     let mut changed = false;
     for block in &mut f.blocks {
-        let mut gone: HashSet<usize> = HashSet::new();
+        let mut gone: HashSet<usize> = HashSet::default();
         for i in 1..block.insts.len() {
             let Inst::Copy { dst: v, src: t } = block.insts[i] else {
                 continue;

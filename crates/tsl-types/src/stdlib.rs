@@ -431,12 +431,10 @@ impl Checker<'_> {
                     t if t.is_numeric() => self.literal(0.0, true, Some(t), span),
                     Ty::Unknown => mk(ExprKind::Const(Const::Undefined), Ty::Unknown, span),
                     // Elements that may be `undefined` (or `null`): that value.
-                    t if t.members().contains(&Ty::Undefined) => {
+                    t if t.has_member(Ty::Undefined) => {
                         mk(ExprKind::Const(Const::Undefined), t, span)
                     }
-                    t if t.members().contains(&Ty::Null) => {
-                        mk(ExprKind::Const(Const::Null), t, span)
-                    }
+                    t if t.has_member(Ty::Null) => mk(ExprKind::Const(Const::Null), t, span),
                     // References (`string[]`, objects): slots not assigned yet
                     // (read with a check, see `checked_elem`).
                     t if t.is_reference() && !t.is_dynamic() => {

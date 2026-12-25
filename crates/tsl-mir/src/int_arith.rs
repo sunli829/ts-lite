@@ -24,9 +24,11 @@
 //! integer version ([`crate::version_int_params`]) are known `i32` integers
 //! calls that version.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
-use crate::{BinOp, Const, ConvOp, FuncId, Function, Inst, IntVersion, MTy, Program, UnOp, Var};
+use crate::{
+    par, BinOp, Const, ConvOp, FuncId, Function, Inst, IntVersion, MTy, Program, UnOp, Var,
+};
 
 /// Largest valid array index (lengths are `i32`).
 const MAX_INDEX: f64 = (i32::MAX - 1) as f64;
@@ -66,11 +68,7 @@ impl Range {
 /// Rewrites integral `F64` arithmetic to `I64` in every function. Returns
 /// whether anything changed.
 pub fn integer_arithmetic(prog: &mut Program, versions: &HashMap<FuncId, IntVersion>) -> bool {
-    let mut changed = false;
-    for f in &mut prog.funcs {
-        changed |= function(f, versions);
-    }
-    changed
+    par::any_mut(&mut prog.funcs, |f| function(f, versions))
 }
 
 /// The range of the value an instruction assigns, given the ranges of the
@@ -175,8 +173,8 @@ fn put(s: &mut Set, d: usize) {
 impl Defs {
     fn new(f: &Function) -> Option<(Defs, Set)> {
         let mut var = Vec::new();
-        let mut at = HashMap::new();
-        let mut of_var: HashMap<Var, Vec<usize>> = HashMap::new();
+        let mut at = HashMap::default();
+        let mut of_var: HashMap<Var, Vec<usize>> = HashMap::default();
         for (v, ty) in f.vars.iter().enumerate() {
             if *ty == MTy::F64 {
                 of_var.entry(Var(v as u32)).or_default().push(var.len());
@@ -184,10 +182,10 @@ impl Defs {
             }
         }
         let n_entry = var.len();
-        let mut refine = HashMap::new();
+        let mut refine = HashMap::default();
         for (bi, b) in f.blocks.iter().enumerate() {
             // `ToIndex` results of this block -> their sources.
-            let mut index_of: HashMap<Var, Var> = HashMap::new();
+            let mut index_of: HashMap<Var, Var> = HashMap::default();
             for (ii, inst) in b.insts.iter().enumerate() {
                 let def = inst.def();
                 if let Some(d) = def {
@@ -378,7 +376,7 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
     // Rewrite, walking the blocks with the reaching definitions again.
     let range_of = |s: &Set, v: Var| defs.range(s, v, &ranges);
     let is_int = |s: &Set, v: Var| matches!(range_of(s, v), Range::Int(..));
-    let mut shadow: HashMap<Var, Var> = HashMap::new();
+    let mut shadow: HashMap<Var, Var> = HashMap::default();
     for (d, r) in ranges.iter().enumerate() {
         if matches!(r, Range::Int(..)) && !shadow.contains_key(&defs.var[d]) {
             let s = Var(f.vars.len() as u32);
@@ -466,8 +464,8 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
     // Variables of the integer computation (read by integer uses, or by
     // tracked definitions of such variables), and variables read somewhere
     // without a tracked value.
-    let mut needed: HashSet<Var> = HashSet::new();
-    let mut untracked_read: HashSet<Var> = HashSet::new();
+    let mut needed: HashSet<Var> = HashSet::default();
+    let mut untracked_read: HashSet<Var> = HashSet::default();
     for (bi, b) in f.blocks.iter().enumerate() {
         let mut s = ins[bi].clone();
         for (ii, inst) in b.insts.iter().enumerate() {

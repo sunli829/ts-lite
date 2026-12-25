@@ -1,7 +1,7 @@
 //! Devirtualization of interface and virtual calls (M5.8, plus exact-class
 //! tracking for `NewObject`).
 
-use std::collections::HashMap;
+use tsl_diagnostics::map::HashMap;
 
 use crate::{ElemKind, Function, Inst, MTy, Program, Var};
 
@@ -14,7 +14,8 @@ use crate::{ElemKind, Function, Inst, MTy, Program, Var};
 pub fn devirtualize_interfaces(prog: &mut Program) -> bool {
     let mut only: Vec<Option<usize>> = vec![None; prog.n_ifaces as usize];
     let mut count = vec![0u32; prog.n_ifaces as usize];
-    let mut itable_map: HashMap<(u32, u32), usize> = HashMap::with_capacity(prog.itables.len());
+    let mut itable_map: HashMap<(u32, u32), usize> =
+        HashMap::with_capacity_and_hasher(prog.itables.len(), Default::default());
     for (i, t) in prog.itables.iter().enumerate() {
         count[t.iface as usize] += 1;
         only[t.iface as usize] = Some(i);
@@ -149,7 +150,7 @@ fn exact_classes(f: &Function) -> HashMap<Var, u32> {
             }
         }
     }
-    let mut known: HashMap<Var, u32> = HashMap::new();
+    let mut known: HashMap<Var, u32> = HashMap::default();
     let mut copies: Vec<(Var, Var)> = Vec::new();
     for block in &f.blocks {
         for inst in &block.insts {

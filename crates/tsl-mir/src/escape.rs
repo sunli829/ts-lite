@@ -16,12 +16,12 @@
 //! wrapper object) exposes inner allocations (e.g. a captured `BoxNew` or
 //! nested `NewObject`) in the next round.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use crate::{
     devirt::elem_matches_mty,
     live::{self, VarSet},
-    ClassLayout, Const, ConvOp, ElemKind, Function, Inst, MTy, PrimKind, Program, SourceLoc,
+    par, ClassLayout, Const, ConvOp, ElemKind, Function, Inst, MTy, PrimKind, Program, SourceLoc,
     TypeTest, Var,
 };
 
@@ -32,12 +32,8 @@ const MAX_ROUNDS: usize = 6;
 /// Scalar-replaces non-escaping allocations across all functions in `prog`.
 /// Returns whether any allocation was eliminated.
 pub fn scalar_replace_aggregates(prog: &mut Program) -> bool {
-    let classes = prog.classes.clone();
-    let mut any_changed = false;
-    for f in &mut prog.funcs {
-        any_changed |= scalar_replace_function(f, &classes);
-    }
-    any_changed
+    let classes = &prog.classes;
+    par::any_mut(&mut prog.funcs, |f| scalar_replace_function(f, classes))
 }
 
 /// [`scalar_replace_aggregates`] for one function.
@@ -139,12 +135,12 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
     // 1. Collect single-definition allocation candidates.
     let mut cands: Vec<Candidate> = Vec::new();
     let mut owner: Vec<Option<usize>> = vec![None; n_vars];
-    let mut alloc_at: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut alloc_at: HashMap<(usize, usize), usize> = HashMap::default();
     let mut copies: Vec<(Var, Var)> = Vec::new();
 
     collect_candidates(f, &defs, &mut cands, &mut owner, &mut alloc_at, &mut copies);
     // Constant `i32` variables (array indices).
-    let mut consts: HashMap<u32, i32> = HashMap::new();
+    let mut consts: HashMap<u32, i32> = HashMap::default();
     for block in &f.blocks {
         for inst in &block.insts {
             if let Inst::Const {
@@ -254,11 +250,11 @@ fn collect_candidates(
                     kind,
                     aliases: vec![dst],
                     escaped: false,
-                    read_fields: HashMap::new(),
-                    read_prim_offsets: HashSet::new(),
-                    def_init_offsets: HashSet::new(),
+                    read_fields: HashMap::default(),
+                    read_prim_offsets: HashSet::default(),
+                    def_init_offsets: HashSet::default(),
                     box_def_init: false,
-                    read_captures: HashSet::new(),
+                    read_captures: HashSet::default(),
                     box_read: false,
                     box_ty: None,
                     prim_read: false,
@@ -307,7 +303,7 @@ fn reject_live_before_alloc(
     cands: &mut [Candidate],
 ) {
     let liv = live::liveness(f);
-    let mut blocks_with_cands: HashSet<usize> = HashSet::new();
+    let mut blocks_with_cands: HashSet<usize> = HashSet::default();
     for c in cands.iter() {
         if !c.escaped {
             blocks_with_cands.insert(c.block);
@@ -373,8 +369,8 @@ fn definite_init(f: &Function, owner: &[Option<usize>], cands: &mut [Candidate])
         let i_alloc = cand.inst_idx;
         match cand.kind {
             AllocKind::Object { .. } if !cand.read_fields.is_empty() => {
-                let mut written: HashSet<u32> = HashSet::new();
-                let mut read_before_write: HashSet<u32> = HashSet::new();
+                let mut written: HashSet<u32> = HashSet::default();
+                let mut read_before_write: HashSet<u32> = HashSet::default();
                 for inst in &f.blocks[b_alloc].insts[i_alloc + 1..] {
                     match inst {
                         Inst::FieldSet { object, offset, .. }
@@ -470,7 +466,8 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
             AllocKind::Object { class } => {
                 let mut offsets: Vec<u32> = c.read_fields.keys().copied().collect();
                 offsets.sort_unstable();
-                let mut fields = HashMap::with_capacity(offsets.len());
+                let mut fields =
+                    HashMap::with_capacity_and_hasher(offsets.len(), Default::default());
                 let mut init_order = Vec::with_capacity(offsets.len());
                 for off in offsets {
                     let (elem, mty) = c.read_fields[&off];
@@ -489,7 +486,7 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
             AllocKind::Array { items, elem } => {
                 let mut idxs: Vec<u32> = c.read_captures.iter().copied().collect();
                 idxs.sort_unstable();
-                let mut elems = HashMap::with_capacity(idxs.len());
+                let mut elems = HashMap::with_capacity_and_hasher(idxs.len(), Default::default());
                 let mut init_order = Vec::with_capacity(idxs.len());
                 for idx in idxs {
                     let src = items[idx as usize];
@@ -507,7 +504,7 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
             AllocKind::Closure { captures } => {
                 let mut idxs: Vec<u32> = c.read_captures.iter().copied().collect();
                 idxs.sort_unstable();
-                let mut caps = HashMap::with_capacity(idxs.len());
+                let mut caps = HashMap::with_capacity_and_hasher(idxs.len(), Default::default());
                 let mut init_order = Vec::with_capacity(idxs.len());
                 for idx in idxs {
                     let src = captures[idx as usize];

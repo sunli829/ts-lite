@@ -110,7 +110,9 @@ impl Checker<'_> {
         // An object literal constant that does not fit `target` is created
         // in `target`'s layout instead (`note_literal_layout`), before its
         // missing properties are read by name (`implicit_open`).
-        if matches!(e.kind, ast::ExprKind::Ident(_)) {
+        if self.note_layouts == crate::NoteLayouts::ByName
+            && matches!(e.kind, ast::ExprKind::Ident(_))
+        {
             let opened = self.opened_ifaces.len();
             let (_, diags) = self.speculate(|c| {
                 c.no_implicit_open = true;
@@ -278,7 +280,7 @@ impl Checker<'_> {
             || x.ty.is_nullable()
             || x.ty.is_union()
             || x.ty.is_dynamic()
-            || matches!(x.ty.kind(), TyKind::Object(_))
+            || matches!(x.ty.kind_ref(), TyKind::Object(_))
             || fields
                 .iter()
                 .any(|(_, t)| t.non_null().signature().is_none())
@@ -356,9 +358,7 @@ impl Checker<'_> {
         };
         if !target.is_union()
             || crate::typeops::tuple_elems(x.ty).is_some()
-            || !have
-                .iter()
-                .any(|(_, t)| t.members().contains(&Ty::Undefined))
+            || !have.iter().any(|(_, t)| t.has_member(Ty::Undefined))
             || self.can_coerce_to(x.ty, target)
         {
             return Err(x);
@@ -381,7 +381,7 @@ impl Checker<'_> {
             }
             let mut props = Vec::new();
             let fits = want.iter().all(|(n, t)| {
-                let required = !t.members().contains(&Ty::Undefined);
+                let required = !t.has_member(Ty::Undefined);
                 match have.iter().find(|h| h.0 == *n) {
                     Some((_, h)) => {
                         let inner = if required { h.non_null() } else { *h };
@@ -900,7 +900,7 @@ impl Checker<'_> {
         e: &ast::Expr,
         target: Ty,
     ) -> hir::Expr {
-        if target.members().contains(&Ty::Undefined) || target.is_dynamic() {
+        if target.has_member(Ty::Undefined) || target.is_dynamic() {
             self.check_maybe_missing(ctx, e, Some(target))
         } else {
             self.check_expr(ctx, e, Some(target))
@@ -1382,7 +1382,7 @@ impl Checker<'_> {
         // `Record<string, string> | null`): a copy (TypeScript's implicit
         // index signature of object types).
         if let Some(d) = Self::dict_member(target) {
-            if matches!(e.ty.kind(), hir::TyKind::Object(_)) {
+            if matches!(e.ty.kind_ref(), hir::TyKind::Object(_)) {
                 if let Some(x) = self.dict_copy(&e, d) {
                     return self.coerce(x, target);
                 }
@@ -1423,7 +1423,7 @@ impl Checker<'_> {
         // A `void` result where `undefined` is expected (e.g.
         // `Promise<void>` holds `undefined`, so `T | Promise<T>` of it is
         // `undefined | Promise<undefined>`): evaluated, then `undefined`.
-        if e.ty == Ty::Void && target.members().contains(&Ty::Undefined) {
+        if e.ty == Ty::Void && target.has_member(Ty::Undefined) {
             let span = e.span;
             let undef = mk(
                 ExprKind::Seq {
@@ -2000,7 +2000,7 @@ impl Checker<'_> {
         // `resolve` of a `Promise<void>` passed to `setTimeout`).
         let extra_ok = have[n..]
             .iter()
-            .all(|t| *t == Ty::Void || t.members().contains(&Ty::Undefined));
+            .all(|t| *t == Ty::Void || t.has_member(Ty::Undefined));
         if have.len() == want.len() || have[..n] != want[..n] || !extra_ok {
             return x;
         }
@@ -4098,7 +4098,7 @@ impl Checker<'_> {
                         if ft.is_some_and(|f| f != *t) {
                             return None;
                         }
-                        required |= !t.members().contains(&Ty::Undefined);
+                        required |= !t.has_member(Ty::Undefined);
                         ft = Some(*t);
                     }
                     computed.push((k, v, ft?));
@@ -4351,7 +4351,7 @@ impl Checker<'_> {
                     // part throws a `TypeError`, as an index out of bounds
                     // does), or `string | undefined` where that is expected
                     // (`m[2] ?? ""`, `if (m[2])`).
-                    t if matches!(t.kind(), tsl_hir::TyKind::MatchArray(_)) => {
+                    t if matches!(t.kind_ref(), tsl_hir::TyKind::MatchArray(_)) => {
                         let read = mk(
                             ExprKind::Load(Place::Elem {
                                 array: Box::new(obj),
@@ -5704,7 +5704,7 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let got = self.dict_get(dict, key, value, span);
-        if missing_ok || value.members().contains(&Ty::Undefined) {
+        if missing_ok || value.has_member(Ty::Undefined) {
             return got;
         }
         let ty = got.ty;
@@ -5778,7 +5778,7 @@ impl Checker<'_> {
             return None;
         }
         let void = hr == Ty::Void || hr == Ty::Undefined;
-        if void && !wr.members().contains(&Ty::Undefined) && !matches!(wr, Ty::Unknown | Ty::Any) {
+        if void && !wr.has_member(Ty::Undefined) && !matches!(wr, Ty::Unknown | Ty::Any) {
             return None;
         }
         let span = x.span;
@@ -6881,7 +6881,7 @@ impl Checker<'_> {
             match have.fields.iter().find(|f| f.0 == *n) {
                 Some(f) => pairs.push((*u, f.1)),
                 // (Lacking an optional one: read as `undefined`.)
-                None if u.members().contains(&Ty::Undefined) && self.castable(*u) => {}
+                None if u.has_member(Ty::Undefined) && self.castable(*u) => {}
                 None => return None,
             }
         }
@@ -7016,7 +7016,7 @@ impl Checker<'_> {
         // A property of an object type for a dictionary (`nodes: { a:
         // string }` for `nodes?: Record<string, string> | null`): read by
         // name, so copied into a dictionary when read.
-        if depth > 0 && matches!(from.kind(), hir::TyKind::Object(_)) {
+        if depth > 0 && matches!(from.kind_ref(), hir::TyKind::Object(_)) {
             if let Some(v) = Self::dict_member(target).and_then(|d| d.dict_value()) {
                 let methods = self.members_of(from).map(|m| m.methods.clone());
                 // (Accessor pairs too: a name used for an accessor anywhere is
@@ -7146,14 +7146,14 @@ impl Checker<'_> {
                 && want.methods.iter().all(|m| {
                     m.0.starts_with("set#")
                         || (m.0.starts_with("get#")
-                            && m.2.members().contains(&Ty::Undefined)
+                            && m.2.has_member(Ty::Undefined)
                             && self.castable(m.2))
                 })
                 && want
                     .fields
                     .clone()
                     .iter()
-                    .all(|f| f.1.members().contains(&Ty::Undefined) && self.castable(f.1));
+                    .all(|f| f.1.has_member(Ty::Undefined) && self.castable(f.1));
             if !fits {
                 return false;
             }
@@ -7171,11 +7171,11 @@ impl Checker<'_> {
             let optional = want
                 .fields
                 .iter()
-                .all(|f| f.1.members().contains(&Ty::Undefined) && self.castable(f.1))
+                .all(|f| f.1.has_member(Ty::Undefined) && self.castable(f.1))
                 && want.methods.iter().all(|m| {
                     m.0.starts_with("set#")
                         || (m.0.starts_with("get#")
-                            && m.2.members().contains(&Ty::Undefined)
+                            && m.2.has_member(Ty::Undefined)
                             && self.castable(m.2))
                 });
             if !optional || want.fields.is_empty() {
@@ -7293,9 +7293,7 @@ impl Checker<'_> {
                 }
                 // (`unknown` / `any` hold `undefined` too: `dragValue?:
                 // unknown`.)
-                None if u.members().contains(&Ty::Undefined)
-                    || matches!(*u, Ty::Unknown | Ty::Any) =>
-                {
+                None if u.has_member(Ty::Undefined) || matches!(*u, Ty::Unknown | Ty::Any) => {
                     lacks.push(n.clone())
                 }
                 None => return false,
@@ -7338,7 +7336,7 @@ impl Checker<'_> {
                 }
                 continue;
             }
-            if !want_ty.members().contains(&Ty::Undefined) {
+            if !want_ty.has_member(Ty::Undefined) {
                 return false;
             }
             if !lacks.iter().any(|l| l == prop) {
@@ -7381,16 +7379,22 @@ impl Checker<'_> {
         };
         // (A property `from` lacks reads as `undefined` whatever its type:
         // a value of a type that cannot be checked found there at run time
-        // is an error.)
+        // is an error. One that is a function or another value, `boolean |
+        // (() => boolean)`, is adapted whatever `from` holds.)
         let lacked = |n: &str| lacks.iter().any(|l| l == n);
         let readable = want.fields.iter().all(|f| {
             self.castable(f.1)
                 || fn_ok(self, &f.0, f.1)
                 || lacked(&f.0)
+                || self.value_or_fn(f.1)
                 || fn_converts(self, &f.0, f.1)
         }) && want.methods.iter().all(|m| match m.0.strip_prefix("get#") {
             Some(p) => {
-                self.castable(m.2) || fn_ok(self, p, m.2) || lacked(p) || fn_converts(self, p, m.2)
+                self.castable(m.2)
+                    || fn_ok(self, p, m.2)
+                    || lacked(p)
+                    || self.value_or_fn(m.2)
+                    || fn_converts(self, p, m.2)
             }
             None => true,
         });
@@ -7431,7 +7435,7 @@ impl Checker<'_> {
     fn open_conversion(&mut self, from: Ty, target: Ty) -> Option<Vec<String>> {
         // An object type whose properties the target has (`{} as T`): the
         // target's other properties, required ones included.
-        if matches!(from.kind(), tsl_hir::TyKind::Object(_)) && target.is_structural() {
+        if matches!(from.kind_ref(), tsl_hir::TyKind::Object(_)) && target.is_structural() {
             let have = self.members_of(from)?;
             let want = self.members_of(target)?;
             let fits = have.fields.iter().all(|(n, t, _)| {
@@ -7485,8 +7489,7 @@ impl Checker<'_> {
                     .is_some()
         };
         rest.fields.retain(|(n, t, _)| {
-            let optional =
-                t.members().contains(&Ty::Undefined) || matches!(*t, Ty::Unknown | Ty::Any);
+            let optional = t.has_member(Ty::Undefined) || matches!(*t, Ty::Unknown | Ty::Any);
             if declares(self, n) || !optional {
                 return true;
             }
@@ -7497,7 +7500,7 @@ impl Checker<'_> {
             let Some(prop) = n.strip_prefix("get#").or_else(|| n.strip_prefix("set#")) else {
                 return true;
             };
-            if declares(self, prop) || !r.members().contains(&Ty::Undefined) {
+            if declares(self, prop) || !r.has_member(Ty::Undefined) {
                 return true;
             }
             if n.starts_with("get#") && r.non_null().signature().is_none() {
@@ -10368,7 +10371,7 @@ impl Checker<'_> {
             .into_iter()
             .filter(|&t| {
                 t != from
-                    && matches!(t.kind(), TyKind::Array(_) | TyKind::ReadonlyArray(_))
+                    && matches!(t.kind_ref(), TyKind::Array(_) | TyKind::ReadonlyArray(_))
                     && (!union_of_arrays || t.is_readonly_array())
             })
             .collect();
@@ -10514,7 +10517,7 @@ impl Checker<'_> {
         te.is_reference()
             && !te.is_nullish()
             && !matches!(
-                te.kind(),
+                te.kind_ref(),
                 TyKind::Array(_)
                     | TyKind::ReadonlyArray(_)
                     | TyKind::MatchArray(_)
@@ -10546,9 +10549,8 @@ impl Checker<'_> {
             return true;
         };
         let have = from.ext_parts().map(|p| p.1).unwrap_or_default();
-        want.iter().all(|(n, t)| {
-            have.iter().any(|(m, u)| m == n && u == t) || t.members().contains(&Ty::Undefined)
-        })
+        want.iter()
+            .all(|(n, t)| have.iter().any(|(m, u)| m == n && u == t) || t.has_member(Ty::Undefined))
     }
 
     /// Whether every value of `from` is a value of `to` with the same
@@ -10581,7 +10583,7 @@ impl Checker<'_> {
                         // `object` as `{}`: the same reference.)
                         || (t == Ty::AnyObject
                             && matches!(
-                                m.kind(),
+                                m.kind_ref(),
                                 hir::TyKind::Object(_)
                                     | hir::TyKind::Array(_)
                                     | hir::TyKind::Dict(_)
@@ -10589,7 +10591,7 @@ impl Checker<'_> {
                                     | hir::TyKind::Func(..)
                             ))
                         || (m == Ty::AnyObject
-                            && matches!(t.kind(), hir::TyKind::Object(fs) if fs.is_empty()))
+                            && matches!(t.kind_ref(), hir::TyKind::Object(fs) if fs.is_empty()))
                 })
         })
     }
