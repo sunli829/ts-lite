@@ -578,9 +578,64 @@ impl TypeExpr {
     }
 }
 
+/// The statements of a block, shared by the clones of what they are in (the
+/// checker clones a generic class or function for each instance): changing
+/// them copies them first.
+#[derive(Clone, PartialEq, Default)]
+pub struct Stmts(std::sync::Arc<Vec<Stmt>>);
+
+impl std::fmt::Debug for Stmts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<Vec<Stmt>> for Stmts {
+    fn from(stmts: Vec<Stmt>) -> Self {
+        Self(stmts.into())
+    }
+}
+
+impl std::ops::Deref for Stmts {
+    type Target = Vec<Stmt>;
+    fn deref(&self) -> &Vec<Stmt> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Stmts {
+    fn deref_mut(&mut self) -> &mut Vec<Stmt> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl IntoIterator for Stmts {
+    type Item = Stmt;
+    type IntoIter = std::vec::IntoIter<Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Stmts {
+    type Item = &'a Stmt;
+    type IntoIter = std::slice::Iter<'a, Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Stmts {
+    type Item = &'a mut Stmt;
+    type IntoIter = std::slice::IterMut<'a, Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
-    pub stmts: Vec<Stmt>,
+    pub stmts: Stmts,
     pub span: Span,
 }
 

@@ -122,6 +122,9 @@ fn run_modes(path: &Path, compat: bool) -> CaseResult {
                 gc_stress,
                 jit_lazy,
                 jit_select,
+                // The lazy modes go over to native code in the middle of
+                // loops: at once with `gc_stress`, else after some rounds.
+                jit_loop_rounds: if gc_stress { 1 } else { 16 },
                 gc: ts_lite::GcConfig {
                     gc_percent: 25,
                     min_heap: 16 << 10,

@@ -43,12 +43,22 @@ impl VarSet {
 
     /// The members, in increasing order.
     pub fn iter(&self) -> impl Iterator<Item = Var> + '_ {
-        self.0.iter().enumerate().flat_map(|(w, &bits)| {
-            (0..64)
-                .filter(move |b| bits >> b & 1 != 0)
-                .map(move |b| Var((w * 64 + b) as u32))
-        })
+        bits(&self.0)
     }
+}
+
+/// The variables of a set given as bits, in increasing order.
+pub fn bits(words: &[u64]) -> impl Iterator<Item = Var> + '_ {
+    words.iter().enumerate().flat_map(|(w, &bits)| {
+        let mut left = bits;
+        std::iter::from_fn(move || {
+            (left != 0).then(|| {
+                let b = left.trailing_zeros();
+                left &= left - 1;
+                Var((w * 64) as u32 + b)
+            })
+        })
+    })
 }
 
 impl Inst {
@@ -431,12 +441,15 @@ impl Terminator {
     }
 
     /// The blocks control may continue in.
-    pub fn successors(&self) -> Vec<usize> {
-        match self {
-            Terminator::Jump(b) => vec![b.0 as usize],
-            Terminator::Branch { then, else_, .. } => vec![then.0 as usize, else_.0 as usize],
-            _ => Vec::new(),
-        }
+    pub fn successors(&self) -> impl Iterator<Item = usize> + use<> {
+        let (a, b) = match self {
+            Terminator::Jump(b) => (Some(b.0 as usize), None),
+            Terminator::Branch { then, else_, .. } => {
+                (Some(then.0 as usize), Some(else_.0 as usize))
+            }
+            _ => (None, None),
+        };
+        a.into_iter().chain(b)
     }
 }
 
@@ -456,23 +469,47 @@ pub fn liveness(f: &Function) -> Liveness {
     let nb = f.blocks.len();
     let mut live_in = vec![VarSet::new(n); nb];
     let mut live_out = vec![VarSet::new(n); nb];
+    // What each block reads before it writes it, and what it writes.
+    let mut writes = vec![VarSet::new(n); nb];
+    for (b, block) in f.blocks.iter().enumerate() {
+        let (reads, writes) = (&mut live_in[b], &mut writes[b]);
+        block.term.uses(|v| reads.insert(v));
+        for inst in block.insts.iter().rev() {
+            if let Some(d) = inst.def() {
+                reads.remove(d);
+                writes.insert(d);
+            }
+            inst.uses(|v| reads.insert(v));
+        }
+    }
+    // (Blocks mostly come after those that jump to them: without a jump
+    // back one round, the last block first, finds it all.)
+    let again = crate::cfg::goes_back(f);
+    let mut handler = VarSet::new(n);
     loop {
         let mut changed = false;
         for b in (0..nb).rev() {
             let block = &f.blocks[b];
-            let mut out = VarSet::new(n);
             for s in block.term.successors() {
-                out.union(&live_in[s]);
+                live_out[b].union(&live_in[s]);
             }
-            if let Some(h) = handler_set(block, &live_in, n) {
-                out.union(&h);
+            if let Some((h, catch)) = block.handler {
+                handler.0.copy_from_slice(&live_in[h.0 as usize].0);
+                handler.remove(catch);
+                live_out[b].union(&handler);
+                // (Any instruction may throw, before it writes too.)
+                if !block.insts.is_empty() {
+                    changed |= live_in[b].union(&handler);
+                }
             }
-            let mut live = out.clone();
-            transfer_block(block, &mut live, &live_in, n);
-            live_out[b] = out;
-            changed |= live_in[b].union(&live);
+            let out = live_out[b].0.iter().zip(&writes[b].0);
+            for (x, (out, w)) in live_in[b].0.iter_mut().zip(out) {
+                let new = *x | (out & !w);
+                changed |= new != *x;
+                *x = new;
+            }
         }
-        if !changed {
+        if !changed || !again {
             break;
         }
     }
@@ -495,21 +532,6 @@ fn handler_set(block: &Block, live_in: &[VarSet], n: usize) -> Option<VarSet> {
     s.union(&live_in[h.0 as usize]);
     s.remove(catch);
     Some(s)
-}
-
-/// Applies the block backward to `live` (its live-out on entry).
-fn transfer_block(block: &Block, live: &mut VarSet, live_in: &[VarSet], n: usize) {
-    block.term.uses(|v| live.insert(v));
-    let handler = handler_set(block, live_in, n);
-    for inst in block.insts.iter().rev() {
-        if let Some(d) = inst.def() {
-            live.remove(d);
-        }
-        inst.uses(|v| live.insert(v));
-        if let Some(h) = &handler {
-            live.union(h);
-        }
-    }
 }
 
 /// For each instruction of `block`, the variables live right after it.

@@ -29,6 +29,8 @@ pub(crate) struct ClassFields {
     by_member: HashMap<String, Vec<usize>>,
     /// Those without members (`{}`).
     empty: Vec<usize>,
+    /// Those that extend another.
+    derived: Vec<usize>,
     /// The classes seen but not resolved yet.
     pending: Vec<usize>,
 }
@@ -145,15 +147,17 @@ impl ClassInfo {
     }
 }
 
-impl Checker<'_> {
-    pub(crate) fn class_decl(&self, class: usize) -> &ast::ClassDecl {
+impl<'a> Checker<'a> {
+    pub(crate) fn class_decl(&self, class: usize) -> &'a ast::ClassDecl {
         let module = self.module;
         match &module.items[self.classes[class].item] {
             ast::Item::Class(c) => c,
             _ => unreachable!("class item"),
         }
     }
+}
 
+impl Checker<'_> {
     /// First pass: one skeleton per class so that type names resolve.
     pub(crate) fn declare_class(&mut self, item: usize, c: &ast::ClassDecl) {
         let idx = self.classes.len();
@@ -233,7 +237,7 @@ impl Checker<'_> {
             return;
         }
         self.classes[idx].state = ResolveState::Done;
-        let decl = self.class_decl(idx).clone();
+        let decl = self.class_decl(idx);
         for (mi, m) in decl.methods.iter().enumerate().filter(|(_, m)| m.is_static) {
             if self.classes[idx].statics.contains_key(&m.name.name) {
                 self.error(
@@ -370,6 +374,23 @@ impl Checker<'_> {
         self.indexed_classes(|f| f.by_name.get(name).cloned().unwrap_or_default())
     }
 
+    /// Classes among which are all with members named `names` (as
+    /// [`Checker::classes_with_member_or_empty`] counts them): those with
+    /// the one the fewest have. `None` without names.
+    pub(crate) fn classes_with_all(&self, names: &[&str]) -> Option<Vec<usize>> {
+        if names.is_empty() {
+            return None;
+        }
+        Some(self.indexed_classes(|f| {
+            let with = names.iter().map(|n| f.by_member.get(*n));
+            // (None has a name the index does not know.)
+            with.min_by_key(|c| c.map_or(0, Vec::len))
+                .flatten()
+                .cloned()
+                .unwrap_or_default()
+        }))
+    }
+
     /// The classes that may have a member named one of `names` (a field,
     /// a method, an accessor's property), or none at all, in order (with
     /// those not resolved yet).
@@ -392,6 +413,7 @@ impl Checker<'_> {
             by_name,
             by_member,
             empty,
+            derived,
             pending,
         } = &mut *index;
         pending.extend(*indexed..self.classes.len());
@@ -417,6 +439,9 @@ impl Checker<'_> {
             }
             if class.fields.is_empty() && class.methods.is_empty() {
                 empty.push(c);
+            }
+            if class.parent.is_some() {
+                derived.push(c);
             }
             false
         });
@@ -507,10 +532,10 @@ impl Checker<'_> {
             ResolveState::Pending => {}
         }
         self.classes[idx].state = ResolveState::InProgress;
-        let decl = self.class_decl(idx).clone();
+        let decl = self.class_decl(idx);
 
         // Parent.
-        self.resolve_parent(idx, &decl);
+        self.resolve_parent(idx, decl);
 
         let parent = self.classes[idx].parent;
         let (mut generic_methods, mut fields, mut methods, mut vtable) =
@@ -641,7 +666,7 @@ impl Checker<'_> {
         // Methods.
         self.resolve_methods(
             idx,
-            &decl,
+            decl,
             &seen,
             &mut own_statics,
             &mut generic_methods,
@@ -650,10 +675,10 @@ impl Checker<'_> {
         );
 
         // Static fields become module globals.
-        self.resolve_static_fields(idx, &decl, &mut own_statics);
+        self.resolve_static_fields(idx, decl, &mut own_statics);
 
         // Constructor function.
-        let ctor = self.declare_ctor_func(idx, &decl, ctor_params);
+        let ctor = self.declare_ctor_func(idx, decl, ctor_params);
 
         // If this class declares a plain field (or parameter property) whose
         // name matches an inherited abstract property (`get#<name>` /
@@ -673,7 +698,7 @@ impl Checker<'_> {
                 );
             }
         }
-        let operators = self.class_operators(idx, &decl, &methods);
+        let operators = self.class_operators(idx, decl, &methods);
         let c = &mut self.classes[idx];
         c.operators = operators;
         c.fields = fields;
@@ -1158,7 +1183,7 @@ impl Checker<'_> {
         args: Vec<Ty>,
         span: Span,
     ) -> Option<FuncId> {
-        let decl = self.class_decl(owner).clone();
+        let decl = self.class_decl(owner);
         let m = &decl.methods[mi];
         let class_env = self.classes[owner].type_args.clone();
         let args = self.with_defaults(&m.type_params, args, &class_env);
@@ -1363,7 +1388,7 @@ impl Checker<'_> {
 
     fn check_class_initializers_inner(&mut self, idx: usize) {
         {
-            let decl = self.class_decl(idx).clone();
+            let decl = self.class_decl(idx);
             for f in decl.fields.iter().filter(|f| !f.is_static) {
                 let Some(init) = &f.init else {
                     continue;
@@ -1409,7 +1434,7 @@ impl Checker<'_> {
     /// Builds a constructor: parameter properties and field initializers
     /// run first (after `super(...)` in derived classes), then the body.
     pub(crate) fn check_ctor(&mut self, func: FuncId, class: usize) -> hir::Function {
-        let decl = self.class_decl(class).clone();
+        let decl = self.class_decl(class);
         let mut ctx = self.method_ctx(Some(class), Some(class), RetMode::Known(Ty::Void));
         ctx.in_ctor = true;
         if let Some(c) = &decl.ctor {
@@ -1618,8 +1643,15 @@ impl Checker<'_> {
     }
 
     fn sole_impl_(&self, class: usize, slot: u32) -> Option<FuncId> {
+        // (Itself, and the classes that extend one.)
+        let classes = self.indexed_classes(|f| {
+            let mut out = f.derived.clone();
+            out.push(class);
+            out
+        });
         let mut found = None;
-        for (k, c) in self.classes.iter().enumerate() {
+        for &k in &classes {
+            let c = &self.classes[k];
             if c.state != ResolveState::Done
                 || c.is_abstract
                 || !c.type_params.is_empty()
@@ -1640,7 +1672,8 @@ impl Checker<'_> {
         // No concrete receiver yet: the method itself, unless abstract or
         // overridden.
         let f = self.classes[class].vtable[slot as usize];
-        let overridden = self.classes.iter().enumerate().any(|(k, c)| {
+        let overridden = classes.iter().any(|&k| {
+            let c = &self.classes[k];
             c.state == ResolveState::Done
                 && self.is_subclass(k, class)
                 && c.vtable.get(slot as usize).is_some_and(|&g| g != f)

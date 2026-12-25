@@ -10,7 +10,7 @@ name = "tsl"
 path = "src/main.rs"
 
 [dependencies]
-ts-lite.workspace = true
+ts-lite = { workspace = true, features = ["js"] }
 tsl-doc.workspace = true
 tsl-hir.workspace = true
 tsl-std-path = { path = "../tsl-std-path", optional = true }

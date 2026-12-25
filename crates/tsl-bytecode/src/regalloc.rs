@@ -12,7 +12,7 @@
 
 use tsl_mir::{
     self as mir,
-    live::{liveness, Liveness, VarSet},
+    live::{liveness, Liveness},
     Inst,
 };
 
@@ -57,11 +57,12 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
     }
 
     let is_ref: Vec<bool> = f.vars.iter().map(|t| t.is_ref()).collect();
-    let mut interf: Vec<VarSet> = vec![VarSet::new(n); n];
+    let words = n.div_ceil(64);
+    let mut interf = vec![0u64; n * words];
     let mut add_edge = |u: usize, v: usize| {
         if u != v {
-            interf[u].insert(mir::Var(v as u32));
-            interf[v].insert(mir::Var(u as u32));
+            interf[u * words + v / 64] |= 1 << (v % 64);
+            interf[v * words + u / 64] |= 1 << (u % 64);
         }
     };
 
@@ -152,7 +153,7 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
     // copies).
     let mut prefs: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (a, b) in copies {
-        if !interf[a].contains(mir::Var(b as u32)) {
+        if interf[a * words + b / 64] >> (b % 64) & 1 == 0 {
             prefs[a].push(b);
             prefs[b].push(a);
         }
@@ -169,7 +170,7 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
     let mut used = Vec::new();
     for v in n_params..n {
         used.clear();
-        for nb in interf[v].iter() {
+        for nb in tsl_mir::live::bits(&interf[v * words..][..words]) {
             if let Some(r) = map[nb.0 as usize] {
                 let r = r as usize;
                 if r >= used.len() {
@@ -289,6 +290,7 @@ mod tests {
                 params: Vec::new(),
                 ret: mir::DynRet::Void,
                 rest: false,
+                types: Vec::new(),
             },
             source: mir::SourceLoc::NONE,
         };

@@ -364,3 +364,25 @@ pub(crate) fn visit_stmt_mut(s: &mut hir::Stmt, f: &mut dyn FnMut(&mut hir::Expr
         visit_stmt_mut(st, f);
     }
 }
+
+/// Calls `f` on every expression of `s` (pre-order, with those of nested
+/// statements).
+pub(crate) fn visit_stmt(s: &hir::Stmt, f: &mut dyn FnMut(&hir::Expr)) {
+    let (stmts, exprs) = stmt_parts(s);
+    for x in exprs {
+        visit_expr(x, f);
+    }
+    for st in stmts {
+        visit_stmt(st, f);
+    }
+}
+
+fn visit_expr(e: &hir::Expr, f: &mut dyn FnMut(&hir::Expr)) {
+    f(e);
+    for s in seq_stmts(e) {
+        visit_stmt(s, f);
+    }
+    for c in children(e) {
+        visit_expr(c, f);
+    }
+}

@@ -11,6 +11,7 @@ use ts_lite::{generate_rust_bindings, CompiledModule, Error, Type, Vm};
 const USAGE: &str = "\
 usage: tsl run [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--tsconfig <tsconfig.json>] [--jit-report] [--time] [--gc-stw] [--gc-verify] [--heap-dump] [file.ts|file.tslc] [args...]
        tsl build [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] [file.ts]
+       tsl build --target js [--jsx <module>] [--tsconfig <tsconfig.json>] [-o <dir>] [file.ts]
        tsl check [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--tsconfig <tsconfig.json>] [--perf-report] [--perf-verbose] [file.ts]
        tsl bindgen [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--name <StructName>] [-o <out.rs>] [file.ts]
        tsl dts [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]...
@@ -54,6 +55,8 @@ struct Cli {
     ext_dirs: Vec<String>,
     name: Option<String>,
     out: Option<String>,
+    target: Option<String>,
+    jsx: Option<String>,
     file: Option<String>,
     script_args: Vec<String>,
 }
@@ -93,6 +96,8 @@ impl Cli {
                     "--ext" => cli.exts.push(value(&arg)?),
                     "--ext-dir" => cli.ext_dirs.push(value(&arg)?),
                     "--name" => cli.name = Some(value(&arg)?),
+                    "--target" => cli.target = Some(value(&arg)?),
+                    "--jsx" => cli.jsx = Some(value(&arg)?),
                     "-o" | "--out" => cli.out = Some(value(&arg)?),
                     _ => return Err(format!("unknown option `{arg}`")),
                 }
@@ -239,8 +244,13 @@ fn real_main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match cli.cmd.as_str() {
-        "build" => {
+    match (cli.cmd.as_str(), cli.target.as_deref()) {
+        ("build", Some("js")) => build_js(path, &source, &settings, &cli),
+        (_, Some(target)) => {
+            eprintln!("error: unknown target `{target}` (`tsl build --target js`)");
+            usage()
+        }
+        ("build", _) => {
             let dest = cli.out.clone().unwrap_or_else(|| {
                 std::path::Path::new(path)
                     .with_extension("tslc")
@@ -249,7 +259,7 @@ fn real_main() -> ExitCode {
             });
             build(path, &source, &dest, &settings)
         }
-        "bindgen" => {
+        ("bindgen", _) => {
             let struct_name = cli
                 .name
                 .clone()
@@ -424,6 +434,51 @@ fn build(path: &str, source: &str, dest: &str, settings: &Settings) -> ExitCode 
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// `tsl build --target js`: the program's modules as JavaScript files, in
+/// the directory `-o` names (`js` next to the file).
+fn build_js(path: &str, source: &str, settings: &Settings, cli: &Cli) -> ExitCode {
+    let out = match &cli.out {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => std::path::Path::new(path).with_file_name("js"),
+    };
+    let options = ts_lite::JsOptions {
+        jsx: match &cli.jsx {
+            Some(module) => ts_lite::Jsx::Automatic(module.clone()),
+            None => ts_lite::Jsx::Preserve,
+        },
+        runtime: "ts-lite-runtime.js".into(),
+        files: true,
+        ..ts_lite::JsOptions::default()
+    };
+    let built = settings.vm(false, Vec::new()).and_then(|mut vm| {
+        if let Some(config) = &cli.tsconfig {
+            let project = tsconfig::load(config).map_err(Error::State)?;
+            vm.set_project(project);
+        }
+        vm.compile_js(path, source, &options)
+    });
+    match built {
+        Ok(program) => match program.write(&out) {
+            Ok(main) => {
+                println!("{}", main.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: cannot write to `{}`: {e}", out.display());
+                ExitCode::FAILURE
+            }
+        },
+        Err(Error::Compile { rendered, .. }) => {
+            eprint!("{rendered}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run(path: &str, input: &[u8], settings: &Settings, cli: &Cli) -> ExitCode {

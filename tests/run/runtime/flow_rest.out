@@ -1,0 +1,10 @@
+console.log: 1 3 10
+console.log: 0: 1:A 3:A,B,C
+console.log:  number,string,object,undefined,object
+console.log: p p1,2
+console.log: a,b,c c,b,a true
+console.log: undefined
+console.log: 5 2
+console.log: extra! undefined
+console.log: false
+console.log: then 1

@@ -277,7 +277,7 @@ impl RuntimeError {
                 format!("Cannot set properties of {what} (setting '{k}')")
             }
             (null_use::WRITE, None) => format!("Cannot set properties of {what}"),
-            (null_use::CALL, Some(k)) => format!("{k} is not a function"),
+            (null_use::CALL, k) => format!("{} is not a function", k.unwrap_or(what)),
             _ => format!("Cannot read properties of {what}"),
         };
         Self::new(ErrorKind::TypeError, message)
@@ -325,7 +325,7 @@ mod regex;
 mod strfns;
 pub mod string;
 pub use strfns::{parse_int_raw, Console};
-pub use string::{str_cmp, str_eq, str_len, str_ref, StrBuilder, Units};
+pub use string::{str_cmp, str_eq, str_len, str_ref, with_units, StrBuilder, Units};
 pub use tsl_gc::{
     Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId, TypeUsage,
 };

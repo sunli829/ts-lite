@@ -12,6 +12,10 @@ license = "MIT OR Apache-2.0"
 oxc_allocator = "0.162"
 oxc_ast = "0.162"
 oxc_ast_visit = "0.162"
+oxc_codegen = "0.162"
+oxc_semantic = "0.162"
+oxc_sourcemap = "11"
+oxc_transformer = "0.162"
 oxc_diagnostics = "0.162"
 oxc_parser = "0.162"
 oxc_span = "0.162"
@@ -28,6 +32,7 @@ tsl-regex = { path = "crates/tsl-regex", default-features = false }
 tsl-gc = { path = "crates/tsl-gc" }
 tsl-interp = { path = "crates/tsl-interp" }
 tsl-driver = { path = "crates/tsl-driver" }
+tsl-js = { path = "crates/tsl-js" }
 tsl-doc = { path = "crates/tsl-doc" }
 ts-lite = { path = "crates/ts-lite" }
 tsl-jit = { path = "crates/tsl-jit" }

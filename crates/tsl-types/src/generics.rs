@@ -35,6 +35,38 @@ pub(crate) fn type_list(tys: &[Ty]) -> String {
         .join(", ")
 }
 
+/// `name`, of a class or function, as its functions and stack traces show
+/// it: long types in brackets are left out (`Promise<…>`): an object type
+/// of a hundred properties would be in the name of each of its functions.
+pub(crate) fn shown_name(name: String) -> String {
+    const LONG: usize = 80;
+    if name.len() <= LONG {
+        return name;
+    }
+    let mut out = String::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut before = '\0';
+    for c in name.chars() {
+        let arrow = before == '=' && c == '>';
+        before = c;
+        out.push(c);
+        match c {
+            '{' | '<' | '(' | '[' => open.push(out.len()),
+            '}' | '>' | ')' | ']' if !arrow => {
+                if let Some(from) = open.pop() {
+                    if open.is_empty() && out.len() - from > LONG / 2 {
+                        out.truncate(from);
+                        out.push('…');
+                        out.push(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 impl Checker<'_> {
     /// Looks up a type parameter binding.
     pub(crate) fn type_param(&self, name: &str) -> Option<Ty> {
@@ -233,11 +265,11 @@ impl Checker<'_> {
             self.predicates.insert(id, p);
         }
         self.funcs.push(FuncInfo {
-            name: format!(
+            name: shown_name(format!(
                 "{}<{}>",
                 self.funcs[template.0 as usize].name,
                 type_list(&args)
-            ),
+            )),
             source: FuncSource::Function(item),
             params,
             ret,
@@ -807,6 +839,7 @@ impl Checker<'_> {
         // checked twice more, each nested call again, exponentially.)
         let mut contextual_full = HashMap::default();
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
+            let expected = self.expected_like(ret, expected);
             // (With the type parameters of a generic method's class.)
             let outer = sig.outer.clone();
             self.with_ns(sig.ns.clone(), |this| {
@@ -1044,6 +1077,7 @@ impl Checker<'_> {
         // Type parameters not inferred from the arguments: from the
         // expected type of the call, matched against the return type.
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
+            let expected = self.expected_like(ret, expected);
             if param_names.iter().any(|n| !bindings.contains_key(n)) {
                 let mut from_ret = HashMap::default();
                 // (With the type parameters of a generic method's class.)
@@ -1421,6 +1455,34 @@ impl Checker<'_> {
             Some(self.with_type_env(&env, |this| this.resolve_type(ret)))
         };
         Some((ps, r))
+    }
+
+    /// What the expected type of a call, `expected`, says of its return type
+    /// `ret`: the members of a union that are of its shape (`T[] |
+    /// Promise<T[]>` for a call that gives a `U[]`: `T[]`).
+    fn expected_like(&mut self, ret: &ast::TypeExpr, expected: Ty) -> Ty {
+        if !expected.is_union() {
+            return expected;
+        }
+        let promise = |name: &str| name.strip_prefix(ast::PRELUDE_REF).unwrap_or(name) == "Promise";
+        let like: Vec<Ty> = match ret {
+            ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..) => (expected.members())
+                .into_iter()
+                .filter(|m| m.elem().is_some() || crate::typeops::tuple_elems(*m).is_some())
+                .collect(),
+            ast::TypeExpr::Generic { name, args, .. } if args.len() == 1 && promise(&name.name) => {
+                (expected.members())
+                    .into_iter()
+                    .filter(|m| self.promise_elem(*m).is_some())
+                    .collect()
+            }
+            _ => return expected,
+        };
+        if like.is_empty() {
+            expected
+        } else {
+            Ty::union(like)
+        }
     }
 
     /// Binds type variables of `te` by matching it against `ty`.
@@ -1869,7 +1931,7 @@ impl Checker<'_> {
         args: Vec<Ty>,
         span: Span,
     ) -> Option<usize> {
-        let decl = self.class_decl(template).clone();
+        let decl = self.class_decl(template);
         let args = void_as_undefined(self.with_defaults(&decl.type_params, args, &[]));
         if let Some(&c) = self.class_instances.get(&(template, args.clone())) {
             return Some(c);
@@ -1881,8 +1943,8 @@ impl Checker<'_> {
         let name = format!("{}<{}>", decl.name.name, type_list(&args));
         let idx = self.classes.len();
         self.classes.push(ClassInfo {
-            name: name.clone(),
             ty: Ty::new_class(&name),
+            name: shown_name(name),
             item: self.classes[template].item,
             parent: None,
             fields: Vec::new(),
@@ -1924,7 +1986,7 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Vec<Ty>> {
-        let decl = self.class_decl(template).clone();
+        let decl = self.class_decl(template);
         let Some(ctor) = &decl.ctor else {
             self.diags.push(
                 Diagnostic::error(

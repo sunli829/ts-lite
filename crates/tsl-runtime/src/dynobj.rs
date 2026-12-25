@@ -44,10 +44,22 @@ pub enum DynProp {
     Accessor { get: Option<u32>, set: Option<u32> },
 }
 
-#[derive(Debug, Default)]
-struct Shape {
+/// The names of the slots of shapes that extend one another.
+#[derive(Debug, Clone, Default)]
+struct Names {
     keys: Vec<String>,
     index: HashMap<String, u32>,
+}
+
+#[derive(Debug, Default)]
+struct Shape {
+    /// Its names: the first `len` of these ([`Shapes::names`]).
+    names: u32,
+    len: u32,
+    /// The shape it adds a property to.
+    parent: u32,
+    /// Whether its slots are all data properties that are enumerable.
+    plain: bool,
     /// Shape after adding a property.
     next: HashMap<String, u32>,
 }
@@ -56,12 +68,19 @@ struct Shape {
 #[derive(Debug)]
 pub struct Shapes {
     list: Vec<Shape>,
+    /// A shape that is the first to extend another shares its names, so an
+    /// object of `n` properties made one by one costs `n`, not `n` squared.
+    names: Vec<Names>,
 }
 
 impl Default for Shapes {
     fn default() -> Self {
         Self {
-            list: vec![Shape::default()],
+            list: vec![Shape {
+                plain: true,
+                ..Shape::default()
+            }],
+            names: vec![Names::default()],
         }
     }
 }
@@ -69,20 +88,37 @@ impl Default for Shapes {
 impl Shapes {
     /// The shape after adding `key` to `from`.
     pub fn add(&mut self, from: u32, key: &str) -> u32 {
-        if let Some(&s) = self.list[from as usize].next.get(key) {
+        let shape = &self.list[from as usize];
+        if let Some(&s) = shape.next.get(key) {
             return s;
         }
-        let mut keys = self.list[from as usize].keys.clone();
-        keys.push(key.to_string());
-        let index = keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| (k.clone(), i as u32))
-            .collect();
+        let len = shape.len;
+        let plain = shape.plain
+            && ![GETTER_KEY, SETTER_KEY, HIDDEN_KEY]
+                .iter()
+                .any(|p| key.starts_with(p));
+        let mut names = shape.names;
+        let own = &self.names[names as usize];
+        if own.keys.len() > len as usize {
+            // Another shape extended it.
+            let keys = own.keys[..len as usize].to_vec();
+            let index = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), i as u32))
+                .collect();
+            names = self.names.len() as u32;
+            self.names.push(Names { keys, index });
+        }
+        let own = &mut self.names[names as usize];
+        own.keys.push(key.to_string());
+        own.index.insert(key.to_string(), len);
         let id = self.list.len() as u32;
         self.list.push(Shape {
-            keys,
-            index,
+            names,
+            len: len + 1,
+            parent: from,
+            plain,
             next: HashMap::new(),
         });
         self.list[from as usize].next.insert(key.to_string(), id);
@@ -91,18 +127,32 @@ impl Shapes {
 
     /// The slot of `key` in `shape`.
     pub fn slot(&self, shape: u32, key: &str) -> Option<u32> {
-        self.list[shape as usize].index.get(key).copied()
+        let shape = &self.list[shape as usize];
+        let slot = *self.names[shape.names as usize].index.get(key)?;
+        (slot < shape.len).then_some(slot)
     }
 
     /// The property names of `shape`, in slot order.
     pub fn keys(&self, shape: u32) -> &[String] {
-        &self.list[shape as usize].keys
+        let shape = &self.list[shape as usize];
+        &self.names[shape.names as usize].keys[..shape.len as usize]
+    }
+
+    /// The shape of the first `len` properties of `shape`.
+    fn first(&self, mut shape: u32, len: u32) -> u32 {
+        while self.list[shape as usize].len > len {
+            shape = self.list[shape as usize].parent;
+        }
+        shape
     }
 
     /// Property `key` of objects of `shape`.
     pub fn prop(&self, shape: u32, key: &str) -> Option<DynProp> {
         if let Some(slot) = self.slot(shape, key) {
             return Some(DynProp::Data(slot));
+        }
+        if self.list[shape as usize].plain {
+            return None;
         }
         let get = self.slot(shape, &format!("{GETTER_KEY}{key}"));
         let set = self.slot(shape, &format!("{SETTER_KEY}{key}"));
@@ -113,7 +163,12 @@ impl Shapes {
     /// (with `hidden`, also those that are not enumerable).
     pub fn props(&self, shape: u32, hidden: bool) -> Vec<(String, DynProp)> {
         let mut out: Vec<(String, DynProp)> = Vec::new();
-        for k in self.keys(shape) {
+        let keys = self.keys(shape);
+        if self.list[shape as usize].plain {
+            let slots = (0..).map(DynProp::Data);
+            return keys.iter().cloned().zip(slots).collect();
+        }
+        for (slot, k) in keys.iter().enumerate() {
             if k.starts_with(HIDDEN_KEY) {
                 continue;
             }
@@ -121,14 +176,15 @@ impl Shapes {
                 .strip_prefix(GETTER_KEY)
                 .or_else(|| k.strip_prefix(SETTER_KEY))
                 .unwrap_or(k);
-            if out.iter().any(|(n, _)| n == name) {
-                continue;
-            }
             if !hidden && self.slot(shape, &format!("{HIDDEN_KEY}{name}")).is_some() {
                 continue;
             }
-            if let Some(p) = self.prop(shape, name) {
-                out.push((name.to_string(), p));
+            match self.prop(shape, name) {
+                // (An accessor is where its first function is.)
+                Some(DynProp::Accessor { get, set })
+                    if get.into_iter().chain(set).min() != Some(slot as u32) => {}
+                Some(p) => out.push((name.to_string(), p)),
+                None => {}
             }
         }
         out
@@ -192,6 +248,16 @@ pub unsafe fn dyn_slots(obj: Raw) -> Raw {
 }
 
 impl Heap {
+    /// The keys of dynamic object `obj`, by slot (as `Shapes::keys`).
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object.
+    pub unsafe fn dyn_keys(&self, obj: Raw) -> &[String] {
+        // SAFETY: guaranteed by the caller.
+        self.shapes.keys(unsafe { dyn_shape(obj) })
+    }
+
     /// The properties of dynamic object `obj` in the order they were added
     /// (with `hidden`, also those that are not enumerable).
     ///
@@ -258,21 +324,28 @@ impl Heap {
         // SAFETY: guaranteed by the caller.
         unsafe {
             let shape = dyn_shape(obj);
-            let gone = [
-                key.to_string(),
-                format!("{GETTER_KEY}{key}"),
-                format!("{SETTER_KEY}{key}"),
-                format!("{HIDDEN_KEY}{key}"),
-            ];
-            let keys = self.shapes.keys(shape).to_vec();
-            if !keys.iter().any(|k| gone.contains(k)) {
+            let gone: Vec<u32> = if self.shapes.list[shape as usize].plain {
+                self.shapes.slot(shape, key).into_iter().collect()
+            } else {
+                let names = [
+                    key.to_string(),
+                    format!("{GETTER_KEY}{key}"),
+                    format!("{SETTER_KEY}{key}"),
+                    format!("{HIDDEN_KEY}{key}"),
+                ];
+                let slots = names.iter().filter_map(|k| self.shapes.slot(shape, k));
+                slots.collect()
+            };
+            let Some(&first) = gone.iter().min() else {
                 return false;
-            }
+            };
+            // (The properties before it stay where they are.)
+            let keys = self.shapes.keys(shape)[first as usize..].to_vec();
             let slots = dyn_slots(obj);
-            let mut next = 0;
-            let mut kept = 0u32;
-            for (i, k) in keys.iter().enumerate() {
-                if gone.contains(k) {
+            let mut next = self.shapes.first(shape, first);
+            let mut kept = first;
+            for (i, k) in (first..).zip(&keys) {
+                if gone.contains(&i) {
                     continue;
                 }
                 next = self.shapes.add(next, k);

@@ -2159,7 +2159,7 @@ impl Checker<'_> {
         fields.sort_by_key(|(n, _)| order.iter().position(|o| o == n).unwrap_or(usize::MAX));
         let idx = self.classes.len();
         self.classes.push(ClassInfo {
-            name: shape.to_string(),
+            name: crate::generics::shown_name(shape.to_string()),
             ty: Ty::new_class(&shape.to_string()),
             item: usize::MAX,
             parent: None,
@@ -2274,6 +2274,9 @@ impl Checker<'_> {
             this_class: Some(class),
             class_scope: Some(class),
         });
+        if fty.has_rest() {
+            self.rest_methods.push(func);
+        }
         let c = &mut self.classes[class];
         let slot = c.vtable.len() as u32;
         c.vtable.push(func);
@@ -2951,7 +2954,7 @@ impl Checker<'_> {
 
     fn check_class_implements_inner(&mut self, idx: usize) {
         {
-            let decl = self.class_decl(idx).clone();
+            let decl = self.class_decl(idx);
             let env = self.classes[idx].type_args.clone();
             for (i, args) in &decl.implements {
                 let ty = match self.module_get(&i.name) {
@@ -3107,10 +3110,24 @@ impl Checker<'_> {
         members: &Members,
         index: &MemberIndex,
     ) -> Vec<(usize, Vec<Slot>)> {
-        // (A class matches only with every field it must have: those with
-        // the first.)
-        let candidates: Vec<usize> = match members.fields.iter().find(|f| !optional_field(f.1)) {
-            Some((name, _, _)) => self.classes_with_field(name),
+        // (A class matches only with every member it must have: those with
+        // the one the fewest classes have. An accessor's may be a field or a
+        // method of its property's name, a method's a field.)
+        let required: Vec<&str> = index
+            .required
+            .iter()
+            .map(|&slot| match slot {
+                Slot::Field(i) => members.fields[i].0.as_str(),
+                Slot::Method(i) => {
+                    let name = members.methods[i].0.as_str();
+                    let accessor = name.strip_prefix("get#").or(name.strip_prefix("set#"));
+                    accessor.unwrap_or(name)
+                }
+            })
+            .filter(|n| *n != "#new")
+            .collect();
+        let candidates: Vec<usize> = match self.classes_with_all(&required) {
+            Some(classes) => classes,
             // Of optional properties only (a "weak type", as the props of a
             // component or a style): the classes with one of them, or with
             // no members (`{}`), as TypeScript allows to convert. (Others
@@ -3127,6 +3144,20 @@ impl Checker<'_> {
         let verify = std::env::var_os("TSL_VERIFY_ITABLES").is_some();
         let mut names = std::mem::take(&mut self.class_member_names);
         let mut out = Vec::new();
+        if verify && !required.is_empty() {
+            for class in 0..self.classes.len() {
+                let c = &self.classes[class];
+                let skip =
+                    c.is_abstract || c.state != ResolveState::Done || !c.type_params.is_empty();
+                if !skip && !candidates.contains(&class) {
+                    assert!(
+                        self.class_mismatch(class, members).is_some(),
+                        "class `{}` matches an interface it has not the members of",
+                        self.classes[class].name
+                    );
+                }
+            }
+        }
         for class in candidates {
             let c = &self.classes[class];
             if c.is_abstract || c.state != ResolveState::Done || !c.type_params.is_empty() {
@@ -3328,7 +3359,19 @@ impl Checker<'_> {
                 self.classes.len()
             );
         }
+        // Only the methods (and accessors) that some call names get their
+        // functions: an object type of many optional properties is one of
+        // hundreds of classes, and an accessor for each of both would be
+        // most of the program.
+        let mut called = CalledMethods::default();
+        called.add(self);
+        let unused = self.unused_entry();
+        // The entries left out so far: by interface and method, the
+        // itables of the classes with a member of their own for it.
+        let mut left_out: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
+        let mut itables_of: Vec<std::ops::Range<usize>> = Vec::new();
         for (k, ty) in used.iter().enumerate() {
+            let first_itable = itables.len();
             let members = prof("interfaces: members", || {
                 self.members_of(*ty).unwrap_or_default()
             });
@@ -3395,8 +3438,8 @@ impl Checker<'_> {
                 method_sigs: members
                     .methods
                     .iter()
-                    .map(|(_, ps, r)| (ps.clone(), *r))
-                    .chain(insts.iter().map(|(_, _, ps, r)| (ps.clone(), *r)))
+                    .map(|(n, ps, r)| (ps.clone(), *r, members.rest_methods.contains(n)))
+                    .chain(insts.iter().map(|(_, _, ps, r)| (ps.clone(), *r, false)))
                     .collect(),
                 open: open[k],
                 ty: *ty,
@@ -3455,7 +3498,13 @@ impl Checker<'_> {
                             }
                         }
                         Slot::Method(i) => {
-                            entries[i] = Some(self.itable_entry(class, &members.methods[i]));
+                            let at = (k as u32, i as u32);
+                            entries[i] = Some(if called.has(at) {
+                                self.itable_entry(class, &members.methods[i])
+                            } else {
+                                left_out.entry(at).or_default().push(itables.len() as u32);
+                                unused
+                            });
                         }
                     }
                 }
@@ -3463,6 +3512,7 @@ impl Checker<'_> {
                 for (i, own) in entries.into_iter().enumerate() {
                     methods.push(match own.or(absent[i]) {
                         Some(f) => f,
+                        None if !called.has((k as u32, i as u32)) => unused,
                         None => {
                             let f = self.itable_entry(class, &members.methods[i]);
                             *absent[i].insert(f)
@@ -3505,7 +3555,34 @@ impl Checker<'_> {
                     });
                 }
             }
+            itables_of.push(first_itable..itables.len());
         }
+        // (The functions made call more: usually none.)
+        while let Some(more) = called.add(self) {
+            for (k, i) in more {
+                let Some(ty) = used.get(k as usize) else {
+                    continue;
+                };
+                let members = self.members_of(*ty).unwrap_or_default();
+                let Some(method) = members.methods.get(i as usize) else {
+                    continue;
+                };
+                let own = left_out.remove(&(k, i)).unwrap_or_default();
+                let mut absent = None;
+                for t in itables_of[k as usize].clone() {
+                    let hir::Implementor::Class(class) = itables[t].class else {
+                        continue;
+                    };
+                    let class = class.0 as usize;
+                    itables[t].methods[i as usize] = if own.binary_search(&(t as u32)).is_ok() {
+                        self.itable_entry(class, method)
+                    } else {
+                        *absent.get_or_insert_with(|| self.itable_entry(class, method))
+                    };
+                }
+            }
+        }
+        self.drop_uncalled(&called, &mut ifaces, &mut itables);
         if crate::timing_on() {
             eprintln!(
                 "timing     interfaces: {} itables, {} entries",
@@ -3514,6 +3591,101 @@ impl Checker<'_> {
             );
         }
         (ifaces, itables)
+    }
+
+    /// Leaves the methods no call names out of the itables: each
+    /// interface has those called first, and its itables only these.
+    fn drop_uncalled(
+        &mut self,
+        called: &CalledMethods,
+        ifaces: &mut [hir::Iface],
+        itables: &mut [hir::ITable],
+    ) {
+        fn reorder<T>(list: &mut Vec<T>, order: &[u32]) {
+            let mut old: Vec<Option<T>> = std::mem::take(list).into_iter().map(Some).collect();
+            list.extend(
+                order
+                    .iter()
+                    .map(|&i| old[i as usize].take().expect("each once")),
+            );
+        }
+        // By interface: the methods in their new order (`None`: as they
+        // were), and how many are called.
+        let orders: Vec<Option<(Vec<u32>, usize)>> = ifaces
+            .iter()
+            .enumerate()
+            .map(|(k, i)| {
+                // (Instances of generic methods come after the others, and
+                // a class may have fewer.)
+                let generic = self
+                    .iface_index(i.ty)
+                    .is_some_and(|i| !self.ifaces[i].generic_instances.is_empty());
+                let (mut order, rest): (Vec<u32>, Vec<u32>) =
+                    (0..i.methods.len() as u32).partition(|&m| called.has((k as u32, m)));
+                let n_called = order.len();
+                order.extend(rest);
+                (!generic).then_some((order, n_called))
+            })
+            .collect();
+        for (i, order) in ifaces.iter_mut().zip(&orders) {
+            if let Some((order, _)) = order {
+                reorder(&mut i.methods, order);
+                reorder(&mut i.method_sigs, order);
+                reorder(&mut i.getter_classes, order);
+                reorder(&mut i.getter_adapters, order);
+            }
+        }
+        for t in itables {
+            if let Some((order, n)) = &orders[t.iface.0 as usize] {
+                t.methods = order[..*n].iter().map(|&m| t.methods[m as usize]).collect();
+            }
+        }
+        // The calls name them by their new places.
+        let places: Vec<Option<Vec<u32>>> = orders
+            .into_iter()
+            .map(|o| {
+                let (order, _) = o?;
+                let mut places = vec![0; order.len()];
+                for (to, from) in order.into_iter().enumerate() {
+                    places[from as usize] = to as u32;
+                }
+                Some(places)
+            })
+            .collect();
+        let mut to_new = |e: &mut hir::Expr| {
+            if let ExprKind::CallIface { iface, method, .. } = &mut e.kind {
+                if let Some(Some(places)) = places.get(iface.0 as usize) {
+                    *method = places[*method as usize];
+                }
+            }
+        };
+        let funcs = self.funcs.iter_mut().filter_map(|f| f.hir.as_mut());
+        for f in funcs.chain(&mut self.init) {
+            for s in &mut f.body {
+                crate::hirwalk::visit_stmt_mut(s, &mut to_new);
+            }
+        }
+    }
+
+    /// The entry of the interface methods no call names: never called.
+    fn unused_entry(&mut self) -> hir::FuncId {
+        let name = "<unused>".to_string();
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: Vec::new(),
+            ret: Some(Ty::Void),
+            hir: Some(hir::Function {
+                name,
+                params: Vec::new(),
+                ret: Ty::Void,
+                locals: Vec::new(),
+                body: vec![hir::Stmt::Return(None)],
+                span: Span::default(),
+                captures: None,
+            }),
+            this_class: None,
+            class_scope: None,
+        })
     }
 
     /// The function of class `class` for interface method `(n, params, ret)`,
@@ -4143,4 +4315,46 @@ fn expando_self(props: &[(ast::Ident, ast::Expr)]) -> Option<String> {
         }
     }
     find.0
+}
+
+/// The interface methods the functions checked so far call.
+#[derive(Default)]
+struct CalledMethods {
+    /// By interface and method.
+    found: HashSet<(u32, u32)>,
+    /// How many functions were looked at.
+    seen: usize,
+    init: bool,
+}
+
+impl CalledMethods {
+    fn has(&self, at: (u32, u32)) -> bool {
+        self.found.contains(&at)
+    }
+
+    /// Adds the calls of the functions made since: those not found before,
+    /// `None` when there are none.
+    fn add(&mut self, c: &Checker<'_>) -> Option<Vec<(u32, u32)>> {
+        let mut new = Vec::new();
+        let mut note = |e: &hir::Expr| {
+            if let ExprKind::CallIface { iface, method, .. } = &e.kind {
+                if self.found.insert((iface.0, *method)) {
+                    new.push((iface.0, *method));
+                }
+            }
+        };
+        let init = c.init.iter().filter(|_| !self.init);
+        for f in c.funcs[self.seen..]
+            .iter()
+            .filter_map(|f| f.hir.as_ref())
+            .chain(init)
+        {
+            for s in &f.body {
+                crate::hirwalk::visit_stmt(s, &mut note);
+            }
+        }
+        self.init = true;
+        self.seen = c.funcs.len();
+        (!new.is_empty()).then_some(new)
+    }
 }

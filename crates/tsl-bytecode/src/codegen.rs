@@ -4,7 +4,7 @@ use std::{collections::HashMap, fmt};
 
 use tsl_mir::{self as mir, BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp};
 
-use crate::{Class, ExtOp, Function, Handler, HostSig, Op, Program, Reg, NO_REG};
+use crate::{Class, ExtOp, Function, Handler, HostSig, LoopEntry, Op, Program, Reg, NO_REG};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenError(pub String);
@@ -37,10 +37,16 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     let n_ifaces = prog.n_ifaces;
     // Rows of the classes, then of the built-in types.
     let rows = prog.classes.len() + mir::BUILTIN_ROWS as usize + prog.array_types.len();
-    let mut itable_index = vec![u32::MAX; rows * n_ifaces as usize];
+    let itable_index = crate::ItableIndex::new(
+        rows,
+        n_ifaces as usize,
+        prog.itables
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.class, t.iface, i as u32)),
+    );
     let mut itables = Vec::new();
     for t in &prog.itables {
-        itable_index[(t.class * n_ifaces + t.iface) as usize] = itables.len() as u32;
         let mut fields = Vec::new();
         for &(off, elem) in &t.fields {
             // (Size 0: a property the class does not have, read by name.)
@@ -236,6 +242,7 @@ fn gen_function(
     debug_assert!(null_sites.is_sorted_by_key(|s| s.0));
     let is_target = patch_jumps(&mut em.code, &handlers, fixups, &block_start);
     fuse_loop_backedges(&mut em.code, &is_target);
+    let loops = loop_entries(&em.code, &block_start, &alloc);
     Ok(Function {
         dyn_sig: f.dyn_sig.clone(),
         name: f.name.clone(),
@@ -252,6 +259,7 @@ fn gen_function(
         source: f.source,
         line_table,
         null_sites,
+        loops,
     })
 }
 
@@ -898,6 +906,7 @@ impl Emitter<'_> {
                 value,
                 elem,
                 checked,
+                ..
             } => {
                 let (a, i, v) = (reg(*array), reg(*index), reg(*value));
                 code.push(if *checked {
@@ -954,6 +963,7 @@ impl Emitter<'_> {
                 object,
                 offset,
                 elem,
+                ..
             } => {
                 let (d, o, off) = (reg(*dst), reg(*object), field_offset(&f.name, *offset)?);
                 code.push(match elem {
@@ -970,6 +980,7 @@ impl Emitter<'_> {
                 offset,
                 value,
                 elem,
+                ..
             } => {
                 let (o, v, off) = (reg(*object), reg(*value), field_offset(&f.name, *offset)?);
                 code.push(match elem.size() {
@@ -1499,6 +1510,35 @@ fn fuse_loop_backedges(code: &mut [Op], is_target: &[bool]) {
             _ => {}
         }
     }
+}
+
+/// The blocks that `code` jumps back to.
+fn loop_entries(
+    code: &[Op],
+    block_start: &[u32],
+    alloc: &crate::regalloc::RegAlloc,
+) -> Box<[LoopEntry]> {
+    let mut heads: Vec<u32> = Vec::new();
+    for (pc, op) in code.iter().enumerate() {
+        if let Some(t) = op.jump_target(pc as u32).filter(|t| *t as usize <= pc) {
+            heads.push(t);
+        }
+    }
+    heads.sort_unstable();
+    heads.dedup();
+    let entry = |pc: u32| {
+        // (Blocks without code start where the next one does.)
+        let block = block_start.partition_point(|&s| s < pc);
+        (block_start.get(block) == Some(&pc)).then(|| LoopEntry {
+            pc,
+            block: block as u32,
+            live: alloc.live.live_in[block]
+                .iter()
+                .map(|v| (v.0, alloc.map[v.0 as usize]))
+                .collect(),
+        })
+    };
+    heads.into_iter().filter_map(entry).collect()
 }
 
 fn jmp_cmp_imm(op: CmpOp, a: Reg, imm: i16, jump_if_true: bool) -> Op {

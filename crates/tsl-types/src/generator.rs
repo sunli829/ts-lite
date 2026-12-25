@@ -103,7 +103,13 @@ fn not(x: ast::Expr) -> ast::Expr {
 }
 
 fn block(stmts: Vec<ast::Stmt>, span: Span) -> ast::Stmt {
-    stmt(ast::StmtKind::Block(ast::Block { stmts, span }), span)
+    stmt(
+        ast::StmtKind::Block(ast::Block {
+            stmts: stmts.into(),
+            span,
+        }),
+        span,
+    )
 }
 
 /// The names bound by a pattern.

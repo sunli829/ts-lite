@@ -1112,6 +1112,7 @@ mod tests {
                 value: Var(5),
                 elem: ElemKind::F64,
                 checked: true,
+                ty: 0,
             },
         ];
         if with_push {
@@ -1120,6 +1121,7 @@ mod tests {
                 array: Var(0),
                 value: Var(5),
                 elem: ElemKind::F64,
+                ty: 0,
             });
         }
         body_insts.extend([
@@ -1203,6 +1205,7 @@ mod tests {
                 params: Vec::new(),
                 ret: crate::DynRet::Void,
                 rest: false,
+                types: Vec::new(),
             },
             source: crate::SourceLoc::NONE,
         }

@@ -208,6 +208,60 @@ impl TsValue for String {
     }
 }
 
+/// A parameter of type `any` of a host function: the value as it is, not
+/// copied. [`AnyValue::read`] looks into it during the call.
+///
+/// ```
+/// use ts_lite::{AnyValue, HostCx, HostModule, ValueView, Vm};
+///
+/// let mut vm = Vm::new();
+/// vm.register_module(HostModule::new("host:props").func(
+///     "keys",
+///     |cx: &mut HostCx, v: AnyValue| -> String {
+///         let mut out = Vec::new();
+///         v.read(cx).each_field(|k, v| {
+///             if v.view() != ValueView::Undefined {
+///                 out.push(k.to_owned());
+///             }
+///         });
+///         out.join(" ")
+///     },
+/// ))
+/// .unwrap();
+/// vm.load(
+///     "keys.ts",
+///     r#"
+/// import { keys } from "host:props";
+/// export function run(): string { return keys({ a: 1, b: "x", c: undefined }); }
+/// "#,
+/// )
+/// .unwrap();
+/// let run = vm.get_func::<(), String>("run").unwrap();
+/// assert_eq!(run.call(&mut vm, ()).unwrap(), "a b");
+/// ```
+#[derive(Clone, Copy)]
+pub struct AnyValue(Raw, std::marker::PhantomData<*const ()>);
+
+impl AnyValue {
+    pub fn read<'a>(&self, cx: &'a mut crate::HostCx<'_>) -> tsl_interp::ValueRef<'a> {
+        cx.value(self.0)
+    }
+}
+
+impl TsValue for AnyValue {
+    fn ts_type() -> Type {
+        Type::Any
+    }
+
+    fn to_raw(self, _: &mut Heap) -> Raw {
+        self.0
+    }
+
+    fn from_raw(raw: Raw) -> Self {
+        Self(raw, std::marker::PhantomData)
+    }
+}
+
 /// Argument tuples accepted by [`crate::TypedFunc::call`].
 pub trait Args {
     fn types() -> Vec<Type>;

@@ -98,7 +98,7 @@ impl VisitMut for Expando {
             }
             out.push(s);
         }
-        b.stmts = out;
+        b.stmts = out.into();
         walk_block(self, b);
     }
 }

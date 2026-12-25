@@ -359,8 +359,12 @@ const once: number = add(1, 2);
     };
     // The top-level code has no loop and ran once: interpreted.
     assert!(native(&vm).is_empty(), "{:?}", native(&vm));
-    // A function with a loop is compiled on its first call.
+    // A function whose loop goes round often goes on in native code there,
+    // and is compiled when it is called again.
     let sum = vm.get_func::<(i32,), i32>("sum").unwrap();
+    assert_eq!(sum.call(&mut vm, (10,)).unwrap(), 45);
+    assert_eq!(sum.call(&mut vm, (3000,)).unwrap(), 4498500);
+    assert!(native(&vm).is_empty(), "{:?}", native(&vm));
     assert_eq!(sum.call(&mut vm, (10,)).unwrap(), 45);
     assert_eq!(native(&vm), ["sum"]);
     // `add` is compiled on its fourth call (the top-level call was

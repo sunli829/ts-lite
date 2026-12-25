@@ -4,6 +4,8 @@
 //! interpreter never inspects value tags. Every MIR variable becomes one
 //! register of the frame; registers hold raw 64-bit values.
 
+mod itable_index;
+pub use itable_index::ItableIndex;
 mod codegen;
 mod regalloc;
 
@@ -1001,9 +1003,49 @@ pub struct Function {
     /// [`Op::CheckNonNull`] it stands for (see [`Op::checks_null`]).
     #[serde(default)]
     pub null_sites: Vec<(u32, u8, u32)>,
+    /// Where loops jump back to, sorted by `pc`: there native code can take
+    /// over ([`tsl_mir::osr`]).
+    #[serde(default)]
+    pub loops: Box<[LoopEntry]>,
+}
+
+/// The start of a block that a loop jumps back to.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LoopEntry {
+    pub pc: u32,
+    /// The MIR block.
+    pub block: u32,
+    /// The MIR variables live there, and the registers they are in.
+    pub live: Box<[(u32, Reg)]>,
 }
 
 impl Op {
+    /// Where the instruction, at `pc`, may jump to.
+    pub fn jump_target(&self, pc: u32) -> Option<u32> {
+        match *self {
+            Op::Jmp { t } | Op::JmpIf { t, .. } | Op::JmpIfNot { t, .. } => Some(t),
+            Op::JmpLtI32 { rel, .. }
+            | Op::JmpLeI32 { rel, .. }
+            | Op::JmpGeI32 { rel, .. }
+            | Op::JmpGtI32 { rel, .. }
+            | Op::JmpEqI32 { rel, .. }
+            | Op::JmpNeI32 { rel, .. }
+            | Op::JmpLtF64 { rel, .. }
+            | Op::JmpNotLtF64 { rel, .. }
+            | Op::JmpLeF64 { rel, .. }
+            | Op::JmpNotLeF64 { rel, .. }
+            | Op::JmpLtI32Imm { rel, .. }
+            | Op::JmpLeI32Imm { rel, .. }
+            | Op::JmpGeI32Imm { rel, .. }
+            | Op::JmpGtI32Imm { rel, .. }
+            | Op::IncLtJmpI32 { rel, .. }
+            | Op::IncLeJmpI32 { rel, .. }
+            | Op::IncLtJmpI32Imm { rel, .. }
+            | Op::IncLeJmpI32Imm { rel, .. } => Some((pc + 1).wrapping_add_signed(rel.into())),
+            _ => None,
+        }
+    }
+
     /// Whether the instruction fails (as a [`Op::CheckNonNull`] of that
     /// register would) when the object it reads or writes, register `r`,
     /// is `undefined` / `null`: the array and field instructions, into
@@ -1103,15 +1145,16 @@ pub struct HostSig {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Program {
+    #[serde(with = "tsl_mir::parts")]
     pub funcs: Vec<Function>,
     pub classes: Vec<Class>,
     /// The built-in error classes, used for runtime errors.
     pub errors: Option<ErrorInfo>,
     pub n_ifaces: u32,
     pub itables: Vec<ITable>,
-    /// `itable_index[class * n_ifaces + iface]`: index into `itables`, or
-    /// `u32::MAX` when the class does not implement the interface.
-    pub itable_index: Vec<u32>,
+    /// By class (then built-in type) and interface: index into `itables`,
+    /// of those the class implements.
+    pub itable_index: ItableIndex,
     /// By interface: its members by name (see `tsl_mir::IfaceMeta`).
     #[serde(default)]
     pub ifaces: Vec<tsl_mir::IfaceMeta>,

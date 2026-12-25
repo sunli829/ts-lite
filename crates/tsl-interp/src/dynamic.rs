@@ -543,25 +543,76 @@ unsafe fn dyn_slot(heap: &mut Heap, obj: Raw, name: &str, ic: u32) -> Option<u32
     Some(slot)
 }
 
-/// The index of field `name` in class `class` (type id `t`), through
-/// cache `ic`.
+/// Field `name` of class `class` (type id `t`), through cache `ic`: as
+/// inline caches keep it, its place (see `tsl_runtime::native::field_code`)
+/// and above that its primitive's tag.
 fn class_field(
     heap: &mut Heap,
     class: &tsl_bytecode::Class,
     t: u32,
     name: &str,
     ic: u32,
-) -> Option<usize> {
-    if let Some(&[k, i]) = heap.ics.get(ic as usize) {
+) -> Option<u32> {
+    if let Some(&[k, at]) = heap.ics.get(ic as usize) {
         if k == t {
-            return Some(i as usize);
+            return Some(at);
         }
     }
-    let i = class.fields.iter().position(|f| f.0 == name)?;
+    let (_, off, elem, _) = class.fields.iter().find(|f| f.0 == name)?;
+    let code = tsl_runtime::native::field_code(*off as u16, elem.size(), elem.is_ref());
+    let at = (elem.prim_tag() as u32) << 24 | code;
     if let Some(entry) = heap.ics.get_mut(ic as usize) {
-        *entry = [t, i as u32];
+        *entry = [t, at];
     }
-    Some(i)
+    Some(at)
+}
+
+/// The field at `at` (see [`class_field`]) of `obj`, as an `any` value.
+///
+/// # Safety
+///
+/// `obj` must be a live object of a class with that field.
+unsafe fn read_class_field(heap: &mut Heap, obj: Raw, at: u32) -> Raw {
+    let (tag, off) = ((at >> 24) as u8, at as u16);
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match at >> 16 & 0xff {
+            1 => heap.alloc_prim(tag, field::<u8>(obj, off) as Raw),
+            4 => heap.alloc_prim(tag, field::<u32>(obj, off) as Raw),
+            8 => heap.alloc_prim(tag, field::<u64>(obj, off)),
+            _ => tsl_runtime::read_ref_field(obj, off),
+        }
+    }
+}
+
+/// Property `name` of `obj` through cache `ic`, when it is a field of its
+/// class or a data property of a dynamic object: what most reads find.
+///
+/// # Safety
+///
+/// `obj` must be 0 or a live object of `heap`.
+pub(crate) unsafe fn dyn_get_field(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    obj: Raw,
+    name: &str,
+    ic: u32,
+) -> Option<Raw> {
+    if is_nullish(obj) {
+        return None;
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if heap.is_dyn(obj) {
+            let slot = dyn_slot(heap, obj, name, ic)?;
+            return array_get(tsl_runtime::dyn_slots(obj), slot as i64);
+        }
+        let t = tsl_runtime::type_id_of(obj);
+        let class = prog.classes.get(t.checked_sub(first_class)? as usize)?;
+        let at = class_field(heap, class, t, name, ic)?;
+        Some(read_class_field(heap, obj, at))
+    }
 }
 
 /// No inline cache (property names known only at run time).
@@ -609,7 +660,10 @@ pub(crate) unsafe fn dyn_get(
     match kind {
         ValueKind::Undefined | ValueKind::Null => Err(RuntimeError::new(
             ErrorKind::TypeError,
-            format!("cannot read property `{name}` of {}", describe(kind)),
+            format!(
+                "Cannot read properties of {} (reading '{name}')",
+                describe(kind)
+            ),
         )),
         // SAFETY: strings and arrays of the heap.
         ValueKind::Str if name == "length" => {
@@ -632,27 +686,12 @@ pub(crate) unsafe fn dyn_get(
                     return Ok(heap.alloc_str(short));
                 }
             }
-            let Some(i) = class_field(heap, class, t, name, ic) else {
+            let Some(at) = class_field(heap, class, t, name, ic) else {
                 // SAFETY: a live object.
                 return Ok(unsafe { ext_data(heap, obj, name) }.unwrap_or(0));
             };
-            let (_, off, elem, _) = &class.fields[i];
-            let off = *off as u16;
-            // SAFETY: the class layout has this field.
-            unsafe {
-                Ok(match elem {
-                    ElemKind::U8 | ElemKind::Bool => {
-                        heap.alloc_prim(elem.prim_tag(), field::<u8>(obj, off) as Raw)
-                    }
-                    ElemKind::I32 | ElemKind::F32 => {
-                        heap.alloc_prim(elem.prim_tag(), field::<u32>(obj, off) as Raw)
-                    }
-                    ElemKind::I64 | ElemKind::F64 => {
-                        heap.alloc_prim(elem.prim_tag(), field::<u64>(obj, off))
-                    }
-                    ElemKind::Ref | ElemKind::NullableRef => tsl_runtime::read_ref_field(obj, off),
-                })
-            }
+            // SAFETY: a field of the object's class.
+            Ok(unsafe { read_class_field(heap, obj, at) })
         }
         // SAFETY: a live object.
         ValueKind::Object(_) | ValueKind::Array => {
@@ -736,7 +775,12 @@ pub(crate) unsafe fn dyn_set(
             if let ValueKind::Object(t) = kind {
                 if t >= first_class && t - first_class < prog.classes.len() as u32 {
                     let class = &prog.classes[(t - first_class) as usize];
-                    if let Some((_, off, elem, param)) = class.fields.iter().find(|f| f.0 == name) {
+                    // (Not a method's function: what the object was made
+                    // with, as `tsl_mir::resolve_flows` relies on.)
+                    let own = |f: &&(String, u32, ElemKind, tsl_mir::DynParam)| {
+                        f.0 == name && !tsl_mir::is_method_field(name)
+                    };
+                    if let Some((_, off, elem, param)) = class.fields.iter().find(own) {
                         let raw = match param {
                             tsl_mir::DynParam::Any => value,
                             tsl_mir::DynParam::Cast(i) => checked_cast(

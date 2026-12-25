@@ -707,6 +707,28 @@ pub(crate) struct ResolvedPredicate {
     pub asserts: bool,
 }
 
+/// A table that knows whether it was borrowed to change since its flag was
+/// last cleared.
+#[derive(Debug, Default)]
+struct Tracked<T> {
+    table: T,
+    changed: bool,
+}
+
+impl<T> std::ops::Deref for Tracked<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.table
+    }
+}
+
+impl<T> std::ops::DerefMut for Tracked<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.changed = true;
+        &mut self.table
+    }
+}
+
 struct Checker<'a> {
     /// Whether the expression being checked is inside a loop (for
     /// performance warnings).
@@ -748,7 +770,7 @@ struct Checker<'a> {
     /// Types that share their name with a value (`interface Buffer` and
     /// `var Buffer`, `type Easing` and `const Easing`), by the key of the
     /// value in `module_scope`.
-    type_scope: HashMap<String, Binding>,
+    type_scope: Tracked<HashMap<String, Binding>>,
     /// Set while looking a name up as a type (see `type_get`).
     type_lookup: std::cell::Cell<bool>,
     /// Object literal constants given the layout of the interface they are
@@ -868,6 +890,8 @@ struct Checker<'a> {
     any_casts: HashMap<Ty, FuncId>,
     /// The number of rest arguments of such versions.
     rest_arity: HashMap<FuncId, usize>,
+    /// See `hir::Program::rest_methods`.
+    rest_methods: Vec<FuncId>,
     /// Imports of functions of native modules the prelude declares
     /// (`FnDecl::native`): the qualified local name and the declaration's
     /// item, bound once the functions are declared.
@@ -979,7 +1003,7 @@ struct Checker<'a> {
     host_namespaces: Vec<String>,
     /// Explicit export bindings of a module (`(module_ns, exported_name)`):
     /// `export { a as b }`, `export { ... } from`, `export * [as ns] from`.
-    module_exports: HashMap<(String, String), Binding>,
+    module_exports: Tracked<HashMap<(String, String), Binding>>,
     /// Qualified names in `module_scope` that came from `import` statements
     /// (not re-exported by `export *` unless explicitly exported).
     imported_locals: HashSet<String>,
@@ -1003,7 +1027,7 @@ struct Checker<'a> {
     /// Module variables declared with `var` (readable before their
     /// declaration runs, as `undefined`, when their type is written).
     var_globals: HashSet<GlobalId>,
-    module_scope: HashMap<String, Binding>,
+    module_scope: Tracked<HashMap<String, Binding>>,
     /// Top-level names bound in `module_scope` by prelude declarations
     /// (user declarations may shadow them; see `declare_module_name`).
     pub(crate) prelude_names: HashSet<String>,
@@ -1252,7 +1276,7 @@ impl<'a> Checker<'a> {
             recursive_aliases: HashMap::default(),
             recursive_unions: HashMap::default(),
             anon_iface_ns: HashMap::default(),
-            type_scope: HashMap::default(),
+            type_scope: Tracked::default(),
             type_lookup: std::cell::Cell::new(false),
             layout_hints: HashMap::default(),
             note_layouts: NoteLayouts::ByName,
@@ -1294,6 +1318,7 @@ impl<'a> Checker<'a> {
             rest_specs: HashMap::default(),
             any_casts: HashMap::default(),
             rest_arity: HashMap::default(),
+            rest_methods: Vec::new(),
             native_imports: Vec::new(),
             proto_methods: HashMap::default(),
             builtin_impls: Vec::new(),
@@ -1337,7 +1362,7 @@ impl<'a> Checker<'a> {
             ts_exports: Vec::new(),
             linked_imports: HashSet::default(),
             host_namespaces: Vec::new(),
-            module_exports: HashMap::default(),
+            module_exports: Tracked::default(),
             imported_locals: HashSet::default(),
             failed_imports: HashSet::default(),
             error_args: 0,
@@ -1349,7 +1374,7 @@ impl<'a> Checker<'a> {
             globals: Vec::new(),
             let_globals: HashMap::default(),
             var_globals: HashSet::default(),
-            module_scope: HashMap::default(),
+            module_scope: Tracked::default(),
             prelude_names: HashSet::default(),
             prelude_ifaces: HashSet::default(),
             global_file_ifaces: HashSet::default(),
@@ -2644,14 +2669,18 @@ impl<'a> Checker<'a> {
     /// for types, then for functions and variables); `last` reports missing
     /// names.
     pub(crate) fn link_modules(&mut self, last: bool) {
-        loop {
-            let mut progress = false;
-            progress |= self.link_exports_pass(false);
+        // (Asked for on demand, many times: nothing to link when no name
+        // was declared since.)
+        let changed =
+            self.module_scope.changed || self.module_exports.changed || self.type_scope.changed;
+        let mut progress = changed;
+        while progress {
+            progress = self.link_exports_pass(false);
             progress |= self.link_imports_pass(false);
-            if !progress {
-                break;
-            }
         }
+        self.module_scope.changed = false;
+        self.module_exports.changed = false;
+        self.type_scope.changed = false;
         if last {
             self.link_exports_pass(true);
             self.link_imports_pass(true);
@@ -2717,7 +2746,7 @@ impl<'a> Checker<'a> {
                         .filter(|((ns, name), _)| ns == &target && name != "default")
                         .map(|((_, name), &b)| (name.clone(), b))
                         .collect();
-                    for (q, &b) in &self.module_scope {
+                    for (q, &b) in self.module_scope.iter() {
                         if let Some(rest) = q.strip_prefix(&prefix) {
                             if !rest.contains('.')
                                 && !rest.starts_with('#')
@@ -3034,15 +3063,11 @@ impl<'a> Checker<'a> {
         ctx.boxed_names = closure::boxed_names(&[], &top);
         // (Module variables functions of the module assign, too: not
         // narrowed by their initializers, as in TypeScript.)
-        let mut with_fns = top.clone();
-        with_fns.extend(module.items.iter().filter_map(|i| match i {
-            ast::Item::Function(f) => Some(ast::Stmt {
-                kind: ast::StmtKind::Function(f.clone()),
-                span: f.name.span,
-            }),
+        let functions = module.items.iter().filter_map(|i| match i {
+            ast::Item::Function(f) => Some(f),
             _ => None,
-        }));
-        ctx.closure_assigned = closure::closure_assigned(&with_fns);
+        });
+        ctx.closure_assigned = closure::closure_assigned_by(&top, functions);
         // Top-level `await` makes the module a state machine (see
         // `generator`).
         self.begin_resumable(
@@ -3280,7 +3305,7 @@ impl<'a> Checker<'a> {
         let try_stmt = ast::Stmt {
             kind: ast::StmtKind::Try {
                 body: ast::Block {
-                    stmts: rest.to_vec(),
+                    stmts: rest.to_vec().into(),
                     span,
                 },
                 catch: None,
@@ -3318,7 +3343,7 @@ impl<'a> Checker<'a> {
         };
         if res_ty == Ty::Error || res_ty == Ty::Null || res_ty == Ty::Undefined {
             return ast::Block {
-                stmts: Vec::new(),
+                stmts: Vec::new().into(),
                 span,
             };
         }
@@ -3338,7 +3363,7 @@ impl<'a> Checker<'a> {
                     span,
                 );
                 return ast::Block {
-                    stmts: Vec::new(),
+                    stmts: Vec::new().into(),
                     span,
                 };
             }
@@ -3351,7 +3376,7 @@ impl<'a> Checker<'a> {
                 span,
             );
             return ast::Block {
-                stmts: Vec::new(),
+                stmts: Vec::new().into(),
                 span,
             };
         };
@@ -3396,7 +3421,10 @@ impl<'a> Checker<'a> {
         } else {
             vec![dispose_stmt]
         };
-        ast::Block { stmts, span }
+        ast::Block {
+            stmts: stmts.into(),
+            span,
+        }
     }
 
     /// Checks module item `index` as part of the init function.
@@ -3813,7 +3841,7 @@ impl<'a> Checker<'a> {
                     }),
                     then: Box::new(ast::Stmt {
                         kind: ast::StmtKind::Block(ast::Block {
-                            stmts: c.body.clone(),
+                            stmts: c.body.clone().into(),
                             span,
                         }),
                         span,
@@ -4095,6 +4123,9 @@ impl<'a> Checker<'a> {
         };
         let _ = fret;
         self.check_param_order(fparams);
+        if this_class.is_some() && fparams.last().is_some_and(|p| p.rest) {
+            self.rest_methods.push(id);
+        }
         let mut ret_mode = match self.funcs[id.0 as usize].ret {
             Some(t) => RetMode::Known(t),
             None => RetMode::Infer(None),
@@ -5632,7 +5663,7 @@ impl<'a> Checker<'a> {
                     iterable: tmp,
                     body: Box::new(ast::Stmt {
                         kind: ast::StmtKind::Block(ast::Block {
-                            stmts: vec![bind, body.clone()],
+                            stmts: vec![bind, body.clone()].into(),
                             span,
                         }),
                         span,
@@ -5716,7 +5747,7 @@ impl<'a> Checker<'a> {
                 cond: call("advance"),
                 body: Box::new(ast::Stmt {
                     kind: ast::StmtKind::Block(ast::Block {
-                        stmts: vec![first, body.clone()],
+                        stmts: vec![first, body.clone()].into(),
                         span,
                     }),
                     span,
@@ -5736,7 +5767,7 @@ impl<'a> Checker<'a> {
         let lowered = ast::Stmt {
             kind: ast::StmtKind::Try {
                 body: ast::Block {
-                    stmts: vec![loop_stmt],
+                    stmts: vec![loop_stmt].into(),
                     span,
                 },
                 catch: None,
@@ -5744,7 +5775,8 @@ impl<'a> Checker<'a> {
                     stmts: vec![ast::Stmt {
                         kind: ast::StmtKind::Expr(call("__close")),
                         span,
-                    }],
+                    }]
+                    .into(),
                     span,
                 }),
             },
@@ -6333,7 +6365,11 @@ impl<'a> Checker<'a> {
         let mut exports = Vec::new();
         let mut exported_names: HashSet<String> = HashSet::default();
         for (i, info) in self.funcs.iter_mut().enumerate() {
-            if info.exported {
+            // (The exports of the entry module, and the library's: another
+            // module's, `#m1.name`, are for the modules importing it, not
+            // for the host.)
+            let of_entry = info.name == "#default" || !info.name.starts_with('#');
+            if info.exported && of_entry {
                 let name = if info.name == "#default" {
                     "default".to_string()
                 } else {
@@ -6381,6 +6417,7 @@ impl<'a> Checker<'a> {
         let init = FuncId(funcs.len() as u32);
         funcs.push(self.init.take().expect("init checked"));
         hir::Program {
+            rest_methods: std::mem::take(&mut self.rest_methods),
             funcs,
             classes: self.finish_classes(),
             ifaces,

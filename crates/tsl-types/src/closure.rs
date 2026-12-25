@@ -59,6 +59,20 @@ pub(crate) fn closure_assigned(body: &[ast::Stmt]) -> HashSet<String> {
     w.nested_assigned
 }
 
+/// [`closure_assigned`] of a module: its top-level statements `top` and its
+/// functions.
+pub(crate) fn closure_assigned_by<'a>(
+    top: &[ast::Stmt],
+    functions: impl Iterator<Item = &'a ast::FnDecl>,
+) -> HashSet<String> {
+    let mut w = Walker::default();
+    for f in functions {
+        w.function(&f.params, |w| w.stmts(&f.body.stmts));
+    }
+    w.stmts(top);
+    w.nested_assigned
+}
+
 /// [`closure_assigned`] of an expression body.
 pub(crate) fn closure_assigned_expr(e: &ast::Expr) -> HashSet<String> {
     let mut w = Walker::default();
@@ -1033,9 +1047,9 @@ impl Checker<'_> {
         if lam.ret.is_none() && ret == Some(Ty::Void) {
             self.contextual_void.insert(lam.span);
         }
-        let (body_stmts, body_expr): (Vec<ast::Stmt>, Option<&ast::Expr>) = match &lam.body {
+        let (body_stmts, body_expr): (ast::Stmts, Option<&ast::Expr>) = match &lam.body {
             ast::LambdaBody::Block(b) => (b.stmts.clone(), None),
-            ast::LambdaBody::Expr(e) => (Vec::new(), Some(e)),
+            ast::LambdaBody::Expr(e) => (ast::Stmts::default(), Some(e)),
         };
         let boxed = match body_expr {
             Some(e) => boxed_names_expr(e),
@@ -1082,6 +1096,10 @@ impl Checker<'_> {
         expected: &[Ty],
         expected_ret: Option<Ty>,
     ) -> Option<ast::Lambda> {
+        let any = |i: usize| expected.get(i) == Some(&Ty::Any);
+        if !(0..lam.params.len()).any(|i| any(i) && lam.params[i].ty.is_some()) {
+            return None;
+        }
         let mut out = lam.clone();
         let mut lets = Vec::new();
         for (i, p) in lam.params.iter().enumerate() {
@@ -1124,7 +1142,7 @@ impl Checker<'_> {
             ast::LambdaBody::Block(b) => {
                 lets.extend(b.stmts.iter().cloned());
                 ast::LambdaBody::Block(ast::Block {
-                    stmts: lets,
+                    stmts: lets.into(),
                     span: b.span,
                 })
             }
@@ -1136,7 +1154,10 @@ impl Checker<'_> {
                     ast::StmtKind::Return(Some((**e).clone()))
                 };
                 lets.push(ast::Stmt { kind, span });
-                ast::LambdaBody::Block(ast::Block { stmts: lets, span })
+                ast::LambdaBody::Block(ast::Block {
+                    stmts: lets.into(),
+                    span,
+                })
             }
         };
         Some(out)
@@ -1772,12 +1793,13 @@ impl Checker<'_> {
                 (Some(t), Some(r), y, n)
             }
         };
-        let body: Vec<ast::Stmt> = match &lam.body {
+        let body: ast::Stmts = match &lam.body {
             ast::LambdaBody::Block(b) => b.stmts.clone(),
             ast::LambdaBody::Expr(e) => vec![ast::Stmt {
                 kind: ast::StmtKind::Return(Some((**e).clone())),
                 span: e.span,
-            }],
+            }]
+            .into(),
         };
         let default_name = match mode {
             Mode::Async => "<async lambda>",

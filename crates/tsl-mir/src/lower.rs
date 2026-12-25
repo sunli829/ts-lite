@@ -1,6 +1,6 @@
 //! Lowering from typed HIR to MIR.
 
-use tsl_diagnostics::map::HashMap;
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::{FileId, SourceMap, Span};
 use tsl_hir::{self as hir, ExprKind, LabelId, Place, Ty};
@@ -155,6 +155,7 @@ fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
             .collect();
         let l = ClassLayout {
             field_casts: Vec::new(),
+            assigned: vec![false; class.fields.len()],
             methods: class
                 .vtable
                 .iter()
@@ -203,6 +204,8 @@ enum PlaceRef {
     /// or `undefined`; the same for the others.)
     Field {
         object: Var,
+        /// Class and field index.
+        field: (u32, u32),
         key: NullKey,
         offset: u32,
         elem: ElemKind,
@@ -234,6 +237,8 @@ enum PlaceRef {
         /// The array type of the site, when writes must be checked (see
         /// [`Inst::ArrayStoreCheck`]).
         check: Option<u32>,
+        /// The array type of the site.
+        site: u32,
     },
 }
 
@@ -299,11 +304,30 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             .map(|f| FnBuilder::new(prog, &classes, &mut strings, sources, f).build(f))
             .collect()
     });
+    for c in 0..classes.len() {
+        let mut of = Some(c as u32);
+        while let Some(k) = of {
+            for i in 0..classes[c].assigned.len() {
+                classes[c].assigned[i] |= strings.assigned.contains(&(k, i as u32));
+            }
+            of = classes[k as usize].parent;
+        }
+    }
     // (Closures of functions with a rest parameter: reflective calls pass
     // the arguments from its position on as its array.)
+    strings
+        .rest_funcs
+        .extend(prog.rest_methods.iter().map(|f| f.0));
     for f in std::mem::take(&mut strings.rest_funcs) {
         if let Some(func) = funcs.get_mut(f as usize) {
             func.dyn_sig.rest = true;
+        }
+    }
+    for (f, t) in std::mem::take(&mut strings.closure_types) {
+        if let Some(func) = funcs.get_mut(f as usize) {
+            if !func.dyn_sig.types.contains(&t) {
+                func.dyn_sig.types.push(t);
+            }
         }
     }
     let source_files = match sources {
@@ -586,7 +610,7 @@ fn cast_target_in(
             let v = t.dict_value().expect("dictionary");
             return nested(prog, t, v, seen, casts, CastTarget::Dict);
         }
-        t => CastTarget::Class(prog.classes.iter().position(|c| c.ty == t)? as u32),
+        t => CastTarget::Class(casts.class(prog, t)?),
     })
 }
 
@@ -595,8 +619,8 @@ fn dyn_param(prog: &hir::Program, t: Ty, casts: &mut Casts) -> DynParam {
     if t.is_dynamic() {
         return DynParam::Any;
     }
-    match cast_target_of(prog, t, casts) {
-        Some(c) => DynParam::Cast(intern_cast(casts, c)),
+    match cast_slot(prog, t, casts) {
+        Some(c) => DynParam::Cast(c),
         None => DynParam::Unsupported,
     }
 }
@@ -630,16 +654,27 @@ fn iface_meta(prog: &hir::Program, i: &hir::Iface, casts: &mut Casts) -> crate::
             .iter()
             .zip(&i.method_sigs)
             .enumerate()
-            .map(|(k, (n, (ps, r)))| crate::IfaceMethodMeta {
+            .map(|(k, (n, (ps, r, rest)))| crate::IfaceMethodMeta {
                 classes: i.getter_classes.get(k).cloned().flatten(),
                 adapter: i.getter_adapters.get(k).copied().flatten().map(|f| f.0),
                 name: n.clone(),
                 params: ps.iter().map(|&p| dyn_ret(p)).collect(),
+                rest: *rest,
                 ret: (*r != Ty::Void).then(|| dyn_param(prog, *r, casts)),
             })
             .collect(),
         open: i.open,
     }
+}
+
+/// The slot of the cast target of type `t`, if it has one.
+fn cast_slot(prog: &hir::Program, t: Ty, casts: &mut Casts) -> Option<u32> {
+    if let Some(&slot) = casts.of_type.get(&t) {
+        return slot;
+    }
+    let slot = cast_target_of(prog, t, casts).map(|c| intern_cast(casts, c));
+    casts.of_type.insert(t, slot);
+    slot
 }
 
 fn intern_cast(casts: &mut Casts, c: CastTarget) -> u32 {
@@ -663,9 +698,23 @@ fn intern_cast_(casts: &mut Casts, c: CastTarget) -> u32 {
 struct Casts {
     list: Vec<CastTarget>,
     first: HashMap<CastTarget, u32>,
+    /// By type, what [`cast_slot`] found.
+    of_type: HashMap<Ty, Option<u32>>,
+    /// The classes by their types (the first of each), once asked for.
+    classes: HashMap<Ty, u32>,
 }
 
 impl Casts {
+    /// The class whose type is `t`.
+    fn class(&mut self, prog: &hir::Program, t: Ty) -> Option<u32> {
+        if self.classes.is_empty() {
+            for (i, c) in prog.classes.iter().enumerate() {
+                self.classes.entry(c.ty).or_insert(i as u32);
+            }
+        }
+        self.classes.get(&t).copied()
+    }
+
     /// A slot for a target made later (see [`Casts::set`]).
     fn placeholder(&mut self) -> u32 {
         let i = self.list.len() as u32;
@@ -691,12 +740,18 @@ impl Casts {
 struct Strings {
     /// Functions of closures whose type has a rest parameter.
     rest_funcs: Vec<u32>,
+    /// Functions of closures, and the closures' types ([`Self::fn_types`]).
+    closure_types: Vec<(u32, u32)>,
+    /// The index of each function type of a closure or a type test.
+    fn_types: HashMap<Ty, u32>,
     list: Vec<String>,
     index: HashMap<String, u32>,
     /// Targets of checked casts (shared by all functions too).
     casts: Casts,
     /// Inline cache sites allocated so far.
     n_ics: u32,
+    /// See [`ClassLayout::assigned`], by class and field.
+    assigned: HashSet<(u32, u32)>,
     /// Property names of dynamic object literals.
     key_lists: Vec<Vec<StrId>>,
     /// See [`Program::array_types`], by element type (or tuple type, for
@@ -709,6 +764,12 @@ struct Strings {
 }
 
 impl Strings {
+    /// The index of function type `t` (see [`TypeTest::FnType`]).
+    fn fn_type(&mut self, t: Ty) -> u32 {
+        let next = self.fn_types.len() as u32;
+        *self.fn_types.entry(t).or_insert(next)
+    }
+
     /// The index of array type `arr` in [`Program::array_types`] (a
     /// `readonly` array has the type of the array it views).
     fn array_type(&mut self, arr: Ty) -> u32 {
@@ -776,11 +837,13 @@ impl Strings {
             if !t.is_reference() || t.is_dynamic() {
                 return None;
             }
-            cast_target_of(prog, t, casts).map(|c| intern_cast(casts, c))
+            cast_slot(prog, t, casts)
         };
         for i in 0..self.array_types.len() {
             let t = self.array_tys[i];
-            let (elem, index) = match t.tuple_fields() {
+            // (An array of tuples has the tuple as `t` too: its elements'.)
+            let tuple = self.tuple_index.get(&t) == Some(&(i as u32));
+            let (elem, index) = match t.tuple_fields().filter(|_| tuple) {
                 Some(elems) => (
                     Ty::union(elems.iter().copied()),
                     elems.iter().map(|&e| check(&mut self.casts, e)).collect(),
@@ -828,6 +891,8 @@ struct FnBuilder<'a> {
     locals: Vec<Var>,
     /// See [`Function::non_null`].
     non_null: Vec<bool>,
+    /// Whether the function is a class's constructor.
+    ctor: bool,
     /// Which locals live in a box (`locals[i]` is then the box).
     boxed: Vec<bool>,
     /// Boxed parameters: (value variable, box variable).
@@ -900,6 +965,8 @@ impl<'a> FnBuilder<'a> {
     /// Fails with JavaScript's `TypeError` when `v` is `null` or
     /// `undefined`, naming property `name`.
     fn deref_named(&mut self, v: Var, op: NullOp, name: &str) {
+        // (An accessor's property.)
+        let name = name.strip_prefix("get#").unwrap_or(name);
         let key = NullKey::Name(self.strings.intern(name));
         self.emit(Inst::CheckNonNull { src: v, op, key });
     }
@@ -950,6 +1017,7 @@ impl<'a> FnBuilder<'a> {
             classes,
             strings,
             vars: Vec::new(),
+            ctor: f.name.ends_with(".constructor"),
             blocks: Vec::new(),
             cur: BlockId(0),
             locals: Vec::new(),
@@ -1043,6 +1111,7 @@ impl<'a> FnBuilder<'a> {
                 _ => DynRet::Ref,
             },
             rest: false,
+            types: Vec::new(),
         };
         Function {
             dyn_sig,
@@ -1700,6 +1769,8 @@ impl<'a> FnBuilder<'a> {
                     hir::TypeTest::Array => TypeTest::Array,
                     hir::TypeTest::RefArray => TypeTest::RefArray,
                     hir::TypeTest::Function => TypeTest::Function,
+                    hir::TypeTest::TypeOf(t) => TypeTest::TypeOf(t),
+                    hir::TypeTest::FnType(t) => TypeTest::FnType(self.strings.fn_type(t)),
                     hir::TypeTest::Class(c) => TypeTest::Class(c.0),
                     hir::TypeTest::Object => TypeTest::Object,
                     hir::TypeTest::Iface(i) => TypeTest::Iface(i.0),
@@ -2021,6 +2092,7 @@ impl<'a> FnBuilder<'a> {
                     });
                 }
                 let check = self.store_check(array.ty);
+                let ty = self.strings.array_type_of(array.ty);
                 for &v in &vs[1..] {
                     if let Some(ty) = check {
                         let index = self.new_var(MTy::I32);
@@ -2040,6 +2112,7 @@ impl<'a> FnBuilder<'a> {
                         array: vs[0],
                         value: v,
                         elem,
+                        ty,
                     });
                 }
                 Some(len)
@@ -2141,6 +2214,11 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Closure { func, captures } => {
                 if e.ty.non_null().has_rest() {
                     self.strings.rest_funcs.push(func.0);
+                }
+                let fns = e.ty.flat().members().into_iter();
+                for t in fns.filter(|t| t.signature().is_some() && !t.is_structural()) {
+                    let t = self.strings.fn_type(t);
+                    self.strings.closure_types.push((func.0, t));
                 }
                 let refs: Vec<&hir::Expr> = captures.iter().collect();
                 let captures = self.operands(&refs);
@@ -2264,6 +2342,7 @@ impl<'a> FnBuilder<'a> {
                         offset,
                         value: v,
                         elem,
+                        class: class.0,
                     });
                 }
                 Some(dst)
@@ -2324,6 +2403,7 @@ impl<'a> FnBuilder<'a> {
                     elem: elem_kind(ty),
                     ty: m,
                     check,
+                    site: self.strings.array_type_of(array.ty),
                 }
             }
             Place::Field {
@@ -2339,6 +2419,7 @@ impl<'a> FnBuilder<'a> {
                 let (offset, elem) = self.classes[class.0 as usize].fields[*field as usize];
                 PlaceRef::Field {
                     object,
+                    field: (class.0, *field),
                     key,
                     offset,
                     elem,
@@ -2372,6 +2453,7 @@ impl<'a> FnBuilder<'a> {
                         elem: elem_kind(arr.elem().expect("array type")),
                         ty: m,
                         check,
+                        site: self.strings.array_type_of(it.ty),
                     };
                 }
                 let name = self._prog.ifaces[iface.0 as usize].fields[*member as usize]
@@ -2434,6 +2516,7 @@ impl<'a> FnBuilder<'a> {
             }
             PlaceRef::Field {
                 object,
+                field: (class, _),
                 offset,
                 elem,
                 ty,
@@ -2445,6 +2528,7 @@ impl<'a> FnBuilder<'a> {
                     object,
                     offset,
                     elem,
+                    class,
                 });
                 dst
             }
@@ -2523,6 +2607,26 @@ impl<'a> FnBuilder<'a> {
                 });
                 dst
             }
+            // (A constant property name; of an array, an index may be written
+            // as a string.)
+            hir::InstPrim::ReflectProp
+                if const_str(&args[1])
+                    .is_some_and(|k| !k.starts_with(|c: char| c.is_ascii_digit())) =>
+            {
+                let object = self.expr(&args[0]).expect("read value");
+                let name = const_str(&args[1]).expect("a constant name");
+                let name = self.strings.intern(name);
+                let dst = self.new_var(MTy::Ref);
+                let ic = self.strings.n_ics;
+                self.strings.n_ics += 1;
+                self.emit(Inst::DynGet {
+                    dst,
+                    object,
+                    name,
+                    ic,
+                });
+                dst
+            }
             hir::InstPrim::ReflectApply
             | hir::InstPrim::ReflectCall
             | hir::InstPrim::ReflectProp
@@ -2579,6 +2683,7 @@ impl<'a> FnBuilder<'a> {
                 index,
                 elem,
                 check,
+                site,
                 ..
             } => {
                 if let Some(ty) = check {
@@ -2595,19 +2700,27 @@ impl<'a> FnBuilder<'a> {
                     value: v,
                     elem,
                     checked: true,
+                    ty: site,
                 })
             }
             PlaceRef::Field {
                 object,
+                field,
                 offset,
                 elem,
                 ..
-            } => self.emit(Inst::FieldSet {
-                object,
-                offset,
-                value: v,
-                elem,
-            }),
+            } => {
+                if !(self.ctor && self.locals.first() == Some(&object)) {
+                    self.strings.assigned.insert(field);
+                }
+                self.emit(Inst::FieldSet {
+                    object,
+                    offset,
+                    value: v,
+                    elem,
+                    class: field.0,
+                })
+            }
             PlaceRef::Boxed { boxed, .. } => self.emit(Inst::BoxSet { boxed, value: v }),
             PlaceRef::CaptureSlot { index, .. } => self.emit(Inst::CaptureSet {
                 env: Var(0),
@@ -2856,5 +2969,14 @@ fn may_assign_local(e: &hir::Expr) -> bool {
         ExprKind::Cond { cond, then, else_ } => {
             may_assign_local(cond) || may_assign_local(then) || may_assign_local(else_)
         }
+    }
+}
+
+/// The string a constant expression (converted to a union or not) is.
+fn const_str(e: &hir::Expr) -> Option<&str> {
+    match &e.kind {
+        hir::ExprKind::Const(hir::Const::Str(s)) => Some(s),
+        hir::ExprKind::Seq { stmts, value } if stmts.is_empty() => const_str(value),
+        _ => None,
     }
 }

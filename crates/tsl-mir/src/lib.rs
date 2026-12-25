@@ -6,11 +6,14 @@
 //! variable assigned once (`cfg::def_counts`) as having a single value.
 
 mod bce;
+pub mod census;
 mod cfg;
+pub mod codec;
 mod copyprop;
 mod devirt;
 pub mod effects;
 mod escape;
+mod flow;
 mod fold;
 mod inline;
 mod int_arith;
@@ -20,6 +23,8 @@ pub mod live;
 mod localize;
 mod lower;
 mod nullcheck;
+pub mod osr;
+mod packed;
 pub mod par;
 mod param_version;
 mod reach;
@@ -29,6 +34,7 @@ pub use cfg::{merge_blocks, simplify_branches};
 pub use copyprop::propagate_copies;
 pub use devirt::devirtualize_interfaces;
 pub use escape::scalar_replace_aggregates;
+pub use flow::resolve_flows;
 pub use fold::fold_constants;
 pub use inline::inline_small_functions;
 pub use int_arith::integer_arithmetic;
@@ -37,9 +43,10 @@ pub use licm::hoist_loop_invariants;
 pub use localize::localize_dynamic_values;
 pub use lower::{lower_program, lower_program_with_sources};
 pub use nullcheck::{derefs, insert_null_checks, plain_bools};
+pub use packed::{parts, FuncInfo, Packed, PackedFuncs};
 pub use param_version::{version_int_params, IntVersion};
-pub use reach::strip_unreachable_functions;
-pub use tsl_hir::{eval_math, ClassKind, Intrinsic, MathOp, TypedArrayKind};
+pub use reach::drop_unreachable_functions;
+pub use tsl_hir::{eval_math, ClassKind, Intrinsic, MathOp, TypeOfTag, TypedArrayKind};
 
 /// Machine-level type of a [`Var`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -252,6 +259,10 @@ pub struct DynSig {
     /// from its position on; set for closures).
     #[serde(default)]
     pub rest: bool,
+    /// The types of the closures made of the function (see
+    /// [`TypeTest::FnType`]).
+    #[serde(default)]
+    pub types: Vec<u32>,
 }
 
 /// A static type described for the runtime library (`Program::types`,
@@ -353,7 +364,7 @@ pub enum CastTarget {
 }
 
 /// A runtime type test on a union value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TypeTest {
     Null,
     Undefined,
@@ -367,6 +378,11 @@ pub enum TypeTest {
     /// See `tsl_hir::TypeTest::RefArray`.
     RefArray,
     Function,
+    /// See `tsl_hir::TypeTest::TypeOf`.
+    TypeOf(TypeOfTag),
+    /// A closure made with function type `.0` (see
+    /// `tsl_hir::TypeTest::FnType`), one of [`DynSig::types`].
+    FnType(u32),
     Class(u32),
     Object,
     /// Has an itable for interface `.0` (see `tsl_hir::TypeTest::Iface`).
@@ -387,6 +403,8 @@ impl TypeTest {
             | TypeTest::Array
             | TypeTest::RefArray
             | TypeTest::Function
+            | TypeTest::FnType(_)
+            | TypeTest::TypeOf(_)
             | TypeTest::Class(_)
             | TypeTest::Object
             | TypeTest::Iface(_) => false,
@@ -693,19 +711,24 @@ pub enum Inst {
     },
     /// Writing at `index == length` appends; beyond is a `RangeError` (when
     /// `checked` is true; when false, `0 <= index < length` is proven).
+    /// `ty` is the array type of the site (what the program's types give
+    /// `array`), for [`resolve_flows`].
     ArraySet {
         array: Var,
         index: Var,
         value: Var,
         elem: ElemKind,
         checked: bool,
+        ty: u32,
     },
-    /// Appends; `dst` receives the new length.
+    /// Appends; `dst` receives the new length. `ty` as in
+    /// [`Inst::ArraySet`].
     ArrayPush {
         dst: Option<Var>,
         array: Var,
         value: Var,
         elem: ElemKind,
+        ty: u32,
     },
     /// Removes the last element; an empty array is a `TypeError`.
     ArrayPop {
@@ -720,17 +743,24 @@ pub enum Inst {
     },
     /// Reads the field at byte `offset`. Reading a reference field that is
     /// still zero (before initialization) is a `TypeError`.
+    ///
+    /// `class` is the class the program's types give the object (or one with
+    /// the same field there), [`NO_CLASS`] when it is not known: for
+    /// [`resolve_flows`].
     FieldGet {
         dst: Var,
         object: Var,
         offset: u32,
         elem: ElemKind,
+        class: u32,
     },
+    /// Writes a field; `class` as in [`Inst::FieldGet`].
     FieldSet {
         object: Var,
         offset: u32,
         value: Var,
         elem: ElemKind,
+        class: u32,
     },
     /// Calls virtual-method `slot` of the class of `args[0]`.
     CallVirtual {
@@ -1127,6 +1157,9 @@ pub struct ITable {
 /// In [`ITable::fields`]: an optional property the class does not have.
 pub const ABSENT_FIELD: u32 = u32::MAX;
 
+/// See [`Inst::FieldGet`].
+pub const NO_CLASS: u32 = u32::MAX;
+
 /// An interface as values without an itable for it are used through it
 /// (an open interface, see `hir::Iface::open`): its members by name.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
@@ -1164,6 +1197,8 @@ pub struct IfaceMethodMeta {
     pub adapter: Option<u32>,
     /// How each argument (without `this`) becomes `any`.
     pub params: Vec<DynRet>,
+    /// The last argument is the array of a rest parameter's arguments.
+    pub rest: bool,
     /// How the result becomes the return type (`None`: `void`).
     pub ret: Option<DynParam>,
 }
@@ -1185,9 +1220,47 @@ pub struct ClassLayout {
     pub field_names: Vec<String>,
     /// How `any` values are stored in each field.
     pub field_casts: Vec<DynParam>,
+    /// By field, whether code assigns it other than in making the object
+    /// (its literal, `this` in its constructor).
+    pub assigned: Vec<bool>,
     /// Method names and their vtable slots, for dynamic calls.
     pub methods: Vec<(String, u32)>,
     pub vtable: Vec<FuncId>,
+}
+
+/// Whether a class field holds what the compiler put there when the object
+/// was made: the function of a method or an accessor of an object literal,
+/// a variable captured by a local class. No code names it.
+pub fn is_method_field(name: &str) -> bool {
+    name.ends_with("#fn") || name.ends_with("#cap")
+}
+
+/// By class, the classes whose objects are instances of it, in order: it,
+/// its subclasses, and for a generic class (`C`, as `instanceof C` names it)
+/// its instances (`C<number>`) and theirs.
+pub fn instances(classes: &[ClassLayout]) -> Vec<Vec<u32>> {
+    let generic: std::collections::HashMap<&str, u32> = classes
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.name.contains('<'))
+        .map(|(i, c)| (c.name.as_str(), i as u32))
+        .collect();
+    let mut out = vec![Vec::new(); classes.len()];
+    for k in 0..classes.len() as u32 {
+        let mut next = Some(k);
+        while let Some(c) = next {
+            let class = &classes[c as usize];
+            let base = class.name.split_once('<').map(|(base, _)| base);
+            for of in [Some(c), base.and_then(|b| generic.get(b).copied())] {
+                let list: Option<&mut Vec<u32>> = of.map(|of| &mut out[of as usize]);
+                if let Some(list) = list.filter(|l| l.last() != Some(&k)) {
+                    list.push(k);
+                }
+            }
+            next = class.parent;
+        }
+    }
+    out
 }
 
 impl ClassLayout {
@@ -1272,6 +1345,9 @@ pub struct Program {
 
 /// Fingerprint of the MIR definitions (with those of `tsl_hir` they use),
 /// stored by precompiled binaries: changes whenever this file does.
-pub const SCHEMA_HASH: u64 = fnv1a(include_str!("lib.rs"), tsl_hir::SCHEMA_HASH);
+pub const SCHEMA_HASH: u64 = fnv1a(
+    include_str!("lib.rs"),
+    fnv1a(include_str!("packed.rs"), tsl_hir::SCHEMA_HASH),
+);
 
 pub use tsl_hir::fnv1a;

@@ -1,0 +1,62 @@
+console.log: 2 a0 false
+console.log: 3 b0 true
+console.log: 1 c0 false
+console.log: 5 lit0 true
+console.log: 8 json0 false
+console.log: 3 a01 true
+console.log: 4 b01 false
+console.log: 3 c01 true
+console.log: 6 lit01 false
+console.log: 9 json01 true
+console.log: 4 a012 false
+console.log: 5 b012 true
+console.log: 5 c012 false
+console.log: 7 lit012 true
+console.log: 10 json012 false
+console.log: a undefined undefined
+console.log: b 0 undefined
+console.log: c undefined null
+console.log: d 2 t
+console.log: 12,10,0
+console.log: 1 undefined object true false
+console.log: 2 undefined object true false
+console.log: 0 undefined object true false
+console.log: str undefined object true false
+console.log: undefined undefined object true false
+console.log: [ 1 ] undefined object true false
+console.log: 11 5 object true false
+console.log: 12 undefined object true false
+console.log: undefined 4 string false true
+console.log: undefined 2 object true false
+console.log: undefined undefined number false false
+console.log: undefined undefined boolean false false
+console.log: 1 undefined object true false
+console.log: 2 undefined object true false
+console.log: 1 undefined object true false
+console.log: str undefined object true false
+console.log: undefined undefined object true false
+console.log: [ 1 ] undefined object true false
+console.log: 11 5 object true false
+console.log: 12 undefined object true false
+console.log: undefined 4 string false true
+console.log: undefined 2 object true false
+console.log: undefined undefined number false false
+console.log: undefined undefined boolean false false
+console.log: true object
+console.log: true undefined
+console.log: 1 2
+console.log: a c
+console.log: true true
+console.log: undefined undefined
+console.log: 111 13 13 r0 r2
+console.log: 8 8
+console.log: true true 2 true false
+console.log: 5
+console.log: true true false false true
+console.log: false
+console.log: 2 1 undefined 0 a undefined false true undefined
+console.log: a2/1,2 a0/ a2/1,2 b0/
+console.log: a2/1,2 a0/ a2/1,2 b0/
+console.log: a2/1,2 a0/ a2/1,2 b0/
+console.log: a2/1,2 a0/ a2/1,2 b0/
+console.log: 2

@@ -117,7 +117,7 @@ pub fn derefs(inst: &Inst, mut f: impl FnMut(Var)) {
 
 /// Whether the value instruction `inst` assigns is never `null` or
 /// `undefined`, given which variables are (`known`).
-fn makes_non_null(inst: &Inst, known: &dyn Fn(Var) -> bool) -> bool {
+pub(crate) fn makes_non_null(inst: &Inst, known: &dyn Fn(Var) -> bool) -> bool {
     match inst {
         Inst::Const { value, .. } => matches!(value, crate::Const::Str(_)),
         Inst::Copy { src, .. } => known(*src),
@@ -261,6 +261,8 @@ fn null_checks(f: &mut Function, once: &[bool]) {
     entry[0] = entry_known(f, n);
     let mut exit: Vec<Known> = vec![Known::full(n); nb];
     let mut changed = true;
+    // (Without a jump back, one round in order finds it all.)
+    let again = cfg::goes_back(f);
     while changed {
         changed = false;
         for bi in 0..nb {
@@ -291,7 +293,7 @@ fn null_checks(f: &mut Function, once: &[bool]) {
             }
             if k != exit[bi] {
                 exit[bi] = k;
-                changed = true;
+                changed = again;
             }
         }
     }

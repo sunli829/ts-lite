@@ -23,9 +23,12 @@ extern crate self as ts_lite;
 mod asyncs;
 mod binary;
 mod bindgen;
+mod cache;
 mod callback;
 mod class;
 mod host;
+#[cfg(feature = "js")]
+mod js;
 mod native;
 mod send_vm;
 mod std_core;
@@ -39,21 +42,25 @@ pub use bindgen::generate_rust_bindings;
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
+#[cfg(feature = "js")]
+pub use js::{JsModule, JsOptions, JsProgram, Jsx, JS_RUNTIME};
 pub use send_vm::SendVm;
 pub use tsl_abi;
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, Severity, SourceMap, Span};
 use tsl_driver::ExportInfo;
-pub use tsl_driver::{FileModules, Project, Transforms};
+pub use tsl_driver::{FileModules, Inputs, Project, Transforms};
 pub use tsl_hir::Ty as Type;
 use tsl_hir::{HostKind, HostSig};
 use tsl_interp::Machine;
-pub use tsl_interp::{ExecMode, HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig};
+pub use tsl_interp::{
+    ExecMode, HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig, ValueRef, ValueView,
+};
 pub use tsl_macros::{ts_class, ts_constructor, ts_fn, ts_module, TsValue};
 pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
 /// The ts-lite AST and parsing, for [`Project::transforms`]
 /// ([`syntax::SyntaxTransform`]).
 pub use tsl_syntax as syntax;
-pub use value::{__derive, Args, Ret, TsValue};
+pub use value::{__derive, AnyValue, Args, Ret, TsValue};
 
 /// Errors returned by the embedding API.
 #[derive(Debug)]
@@ -628,7 +635,7 @@ impl Vm {
         })?;
         Ok(CompiledModule {
             bytecode: compiled.bytecode.into(),
-            mir: Some(compiled.mir.into()),
+            mir: Some(tsl_mir::Packed::new(compiled.mir).into()),
             exports: compiled.exports,
             warnings: compiled.warnings,
             host_sig_hash: binary::host_sig_hash(&self.host_sigs),
@@ -656,7 +663,7 @@ impl Vm {
     /// [`CompiledModule::from_bytes`]).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         let start = std::time::Instant::now();
-        let module = CompiledModule::from_bytes(bytes)?;
+        let module = self.decode(bytes)?;
         let decode_time = start.elapsed();
         self.load_compiled_inner(
             module,
@@ -665,6 +672,16 @@ impl Vm {
                 ..LoadTimings::default()
             },
         )
+    }
+
+    /// A `.tslc` binary's module, its host classes this VM's.
+    fn decode(&self, bytes: &[u8]) -> Result<CompiledModule> {
+        CompiledModule::from_bytes_with(bytes, &|name| {
+            self.host_sigs
+                .iter()
+                .find(|h| matches!(h.kind, HostKind::Class) && h.name == name)
+                .map(|h| h.ret)
+        })
     }
 
     fn load_compiled_inner(
@@ -997,28 +1014,27 @@ fn probe_executable_memory() -> bool {
 /// JIT is unavailable on this platform or fails.
 #[cfg(feature = "jit")]
 fn compile_native(
-    mir: &tsl_mir::Program,
+    mir: &tsl_mir::Packed,
     config: &VmConfig,
 ) -> Option<tsl_runtime::native::NativeCode> {
-    let all = |_: u32, _: &str| true;
-    let select: &dyn Fn(u32, &str) -> bool = match &config.jit_select {
-        Some(f) => f,
-        None => &all,
-    };
+    let select = config.jit_select.as_ref().map(|f| f as tsl_jit::Select<'_>);
     tsl_jit::compile(
         mir,
         &tsl_interp::helper_table(),
-        select,
-        config.jit_lazy,
-        config.limits(),
-        !config.gc_stress,
-        config.jit_tier_calls,
+        &tsl_jit::Config {
+            select,
+            lazy: config.jit_lazy,
+            limits: config.limits(),
+            inline_alloc: !config.gc_stress,
+            tier_calls: config.jit_tier_calls,
+            loop_rounds: config.jit_loop_rounds,
+        },
     )
     .ok()
 }
 
 #[cfg(not(feature = "jit"))]
-fn compile_native(_: &tsl_mir::Program, _: &VmConfig) -> Option<tsl_runtime::native::NativeCode> {
+fn compile_native(_: &tsl_mir::Packed, _: &VmConfig) -> Option<tsl_runtime::native::NativeCode> {
     None
 }
 

@@ -31,6 +31,15 @@ pub(crate) fn preds(f: &Function, handlers: bool) -> Vec<Vec<usize>> {
     preds
 }
 
+/// Whether a jump of `f`, or the way to a handler, goes to an earlier block
+/// or the same one: without any it has no loops.
+pub(crate) fn goes_back(f: &Function) -> bool {
+    f.blocks.iter().enumerate().any(|(bi, b)| {
+        let handler = b.handler.map(|(h, _)| h.0 as usize);
+        b.term.successors().chain(handler).any(|t| t <= bi)
+    })
+}
+
 /// Block dominator sets (dense bitsets over `0..n`) of reachable blocks.
 pub(crate) fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
     let words = n.div_ceil(64).max(1);
@@ -46,13 +55,14 @@ pub(crate) fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
     dom[0] = vec![0; words];
     dom[0][0] = 1;
 
+    let mut next = vec![u64::MAX; words];
     loop {
         let mut changed = false;
         for b in 1..n {
             if preds[b].is_empty() {
                 continue;
             }
-            let mut next = vec![u64::MAX; words];
+            next.fill(u64::MAX);
             for &p in &preds[b] {
                 for w in 0..words {
                     next[w] &= dom[p][w];
@@ -60,7 +70,7 @@ pub(crate) fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
             }
             next[b / 64] |= 1u64 << (b % 64);
             if next != dom[b] {
-                dom[b] = next;
+                dom[b].copy_from_slice(&next);
                 changed = true;
             }
         }
@@ -69,6 +79,71 @@ pub(crate) fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
         }
     }
     dom
+}
+
+/// The immediate dominator of every block that can be reached but the first,
+/// handlers entered from what they guard.
+pub(crate) fn idoms(f: &Function) -> Vec<Option<usize>> {
+    let n = f.blocks.len();
+    let next = |b: usize| {
+        let handler = f.blocks[b].handler.map(|(h, _)| h.0 as usize);
+        f.blocks[b].term.successors().chain(handler)
+    };
+    // The blocks, each after what it leads to but by a way back.
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    seen[0] = true;
+    let mut stack = vec![(0, next(0).collect::<Vec<_>>())];
+    while let Some((b, left)) = stack.last_mut() {
+        match left.pop() {
+            Some(t) if !std::mem::replace(&mut seen[t], true) => {
+                stack.push((t, next(t).collect()));
+            }
+            Some(_) => {}
+            None => {
+                order.push(*b);
+                stack.pop();
+            }
+        }
+    }
+    let mut number = vec![usize::MAX; n];
+    order.iter().enumerate().for_each(|(i, &b)| number[b] = i);
+    let preds = preds(f, true);
+    let mut up: Vec<Option<usize>> = vec![None; n];
+    up[0] = Some(0);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().rev().skip(1) {
+            let mut new: Option<usize> = None;
+            for &p in preds[b].iter().filter(|&&p| number[p] != usize::MAX) {
+                if up[p].is_none() {
+                    continue;
+                }
+                new = Some(match new {
+                    None => p,
+                    Some(mut a) => {
+                        let mut b = p;
+                        while a != b {
+                            while number[a] < number[b] {
+                                a = up[a].expect("done");
+                            }
+                            while number[b] < number[a] {
+                                b = up[b].expect("done");
+                            }
+                        }
+                        a
+                    }
+                });
+            }
+            if up[b] != new {
+                up[b] = new;
+                changed = true;
+            }
+        }
+    }
+    up[0] = None;
+    up
 }
 
 /// Whether block `a` dominates block `b` (`dom` from [`dominators`]).

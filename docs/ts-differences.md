@@ -341,3 +341,19 @@
 - 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
 - `any` 与对象的动态区走动态路径（design.md 11.17），每处给出 `TSL-P2xxx` 警告；`bind` / `call` / `apply` 等其余动态特性不提供（design.md 11.14），反射用 `reflect` 模块。字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。
 - 标准库（内置核心模块 + 可选 `tsl-std-*` crate）采用强类型接口与显式方法重载（没有 `any`）：例如 `crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。
+
+## 6. 编译到 JavaScript（`tsl build --target js`）
+
+类型检查与原生相同，运行时语义则是 JS 引擎的语义：输出是擦除类型后的源码。下面这些在原生上由 ts-lite 保证，在 JS 输出中没有：
+
+| 原生 | JS 输出 |
+|------|---------|
+| `any` 转成具体类型、`as` 向下转换、开放接口的属性读取在运行时检查，不符抛 `TypeError` | 不检查，值原样通过 |
+| `JSON.parse<T>` 按 `T` 校验 | 不校验 |
+| 经更宽的数组类型写入不符的元素时抛错 | 不检查 |
+| 数组下标越界抛 `RangeError`；数组没有空洞 | 读到 `undefined`；可以有空洞 |
+| `obj.method` 作为值读取时绑定 `this` | 不绑定（与 JS 相同） |
+| 字典的 `in` 只看自己的键 | 也看 `Object.prototype` 的成员 |
+| 错误消息、栈与 `console.log` 的格式由 ts-lite 决定 | 引擎自己的文字 |
+
+不能表达的写法在编译时报错并指出位置。JSX 默认原样保留，给框架的编译器处理。

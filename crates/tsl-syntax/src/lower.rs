@@ -400,7 +400,8 @@ impl Lowerer {
             stmts: vec![Stmt {
                 kind: StmtKind::Throw(expr(error)),
                 span,
-            }],
+            }]
+            .into(),
             span,
         }
     }
@@ -1317,7 +1318,7 @@ impl Lowerer {
                 ret: Some(ret),
                 overloads: Vec::new(),
                 body: Block {
-                    stmts: Vec::new(),
+                    stmts: Vec::new().into(),
                     span,
                 },
                 exported: false,
@@ -2406,7 +2407,8 @@ impl Lowerer {
                     stmts: vec![Stmt {
                         kind: StmtKind::Return(Some(expr)),
                         span: es,
-                    }],
+                    }]
+                    .into(),
                     span: es,
                 }
             }
@@ -2614,7 +2616,7 @@ impl Lowerer {
                         self.stmt_into(s, &mut stmts);
                     }
                     let block = Block {
-                        stmts,
+                        stmts: stmts.into(),
                         span: self.span(b.span),
                     };
                     cb.static_blocks.push((cb.fields.len(), block));
@@ -3217,7 +3219,7 @@ impl Lowerer {
         self.this_param = saved_this;
         self.local_ns = saved;
         Block {
-            stmts,
+            stmts: stmts.into(),
             span: self.span(body.span),
         }
     }
@@ -3805,7 +3807,7 @@ impl Lowerer {
                     self.stmt_into(s, &mut stmts);
                 }
                 StmtKind::Block(Block {
-                    stmts,
+                    stmts: stmts.into(),
                     span: self.span(b.span),
                 })
             }
@@ -3908,7 +3910,7 @@ impl Lowerer {
                     let span = self.span(d.span);
                     Some(Box::new(Stmt {
                         kind: StmtKind::Block(Block {
-                            stmts: init_stmts,
+                            stmts: init_stmts.into(),
                             span,
                         }),
                         span,
@@ -4092,7 +4094,7 @@ impl Lowerer {
                         iterable,
                         body: Box::new(Stmt {
                             kind: StmtKind::Block(Block {
-                                stmts: vec![u_stmt, *body],
+                                stmts: vec![u_stmt, *body].into(),
                                 span: body_span,
                             }),
                             span: body_span,
@@ -4119,7 +4121,7 @@ impl Lowerer {
                                 iterable,
                                 body: Box::new(Stmt {
                                     kind: StmtKind::Block(Block {
-                                        stmts: vec![first, *body],
+                                        stmts: vec![first, *body].into(),
                                         span: body_span,
                                     }),
                                     span: body_span,
@@ -4169,7 +4171,7 @@ impl Lowerer {
                     iterable,
                     body: Box::new(Stmt {
                         kind: StmtKind::Block(Block {
-                            stmts: vec![first, *body],
+                            stmts: vec![first, *body].into(),
                             span: body_span,
                         }),
                         span: body_span,
@@ -4251,7 +4253,7 @@ impl Lowerer {
                     object,
                     body: Box::new(Stmt {
                         kind: StmtKind::Block(Block {
-                            stmts: vec![first, *body],
+                            stmts: vec![first, *body].into(),
                             span: body_span,
                         }),
                         span: body_span,
@@ -4267,7 +4269,7 @@ impl Lowerer {
             self.stmt_into(s, &mut stmts);
         }
         Block {
-            stmts,
+            stmts: stmts.into(),
             span: self.span(b.span),
         }
     }
@@ -4283,7 +4285,10 @@ impl Lowerer {
         Some(Box::new(match out.len() {
             1 => out.pop().unwrap(),
             _ => Stmt {
-                kind: StmtKind::Block(Block { stmts: out, span }),
+                kind: StmtKind::Block(Block {
+                    stmts: out.into(),
+                    span,
+                }),
                 span,
             },
         }))

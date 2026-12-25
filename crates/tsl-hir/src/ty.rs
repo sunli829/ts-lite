@@ -906,116 +906,199 @@ impl fmt::Debug for Ty {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-enum SerTy {
-    F64,
-    F32,
-    I32,
-    I64,
-    U8,
-    Bool,
-    Str,
-    Void,
-    Never,
-    Error,
-    Array(Ty),
+/// Types as data, to write to a file: each once, referring to others by
+/// index (a recursive alias is reached again from itself).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct TypeTable {
+    defs: Vec<TyDef>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct TyDef {
+    /// The name of a recursive alias.
+    recursive: Option<String>,
+    shape: Shape,
+}
+
+/// [`TyKind`], its types as indices.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+enum Shape {
+    /// One of [`PRIMITIVES`].
+    Primitive(u32),
+    Array(u32),
     MatchArray(bool),
-    MatchIndices(Ty),
+    MatchIndices(u32),
     Class(String),
     Interface(String),
-    Object(Vec<(String, Ty)>),
-    Ext(Ty, Vec<(String, Ty)>),
-    Func(Vec<Ty>, Ty, bool),
-    Null,
-    Undefined,
-    Dict(Ty),
-    Unknown,
-    Any,
-    AnyObject,
-    Union(Vec<Ty>),
-    Literal(Ty, Vec<Lit>),
+    Object(Vec<(String, u32)>),
+    Ext(u32, Vec<(String, u32)>),
+    Func(Vec<u32>, u32, bool),
+    Dict(u32),
+    Union(Vec<u32>),
+    Literal(u32, Vec<Lit>),
 }
 
-impl serde::Serialize for Ty {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let ser = match self.kind() {
-            TyKind::F64 => SerTy::F64,
-            TyKind::F32 => SerTy::F32,
-            TyKind::I32 => SerTy::I32,
-            TyKind::I64 => SerTy::I64,
-            TyKind::U8 => SerTy::U8,
-            TyKind::Bool => SerTy::Bool,
-            TyKind::Str => SerTy::Str,
-            TyKind::Void => SerTy::Void,
-            TyKind::Never => SerTy::Never,
-            TyKind::Error => SerTy::Error,
-            // (Only read or not makes no difference at run time.)
-            TyKind::Array(e) | TyKind::ReadonlyArray(e) => SerTy::Array(e),
-            TyKind::MatchArray(exec) => SerTy::MatchArray(exec),
-            TyKind::MatchIndices(e) => SerTy::MatchIndices(e),
-            TyKind::Class(uid) => {
-                let name =
-                    interner().read().expect("type interner").class_names[uid.0 as usize].clone();
-                SerTy::Class(name)
-            }
-            TyKind::Interface(uid) => {
-                let name =
-                    interner().read().expect("type interner").class_names[uid.0 as usize].clone();
-                SerTy::Interface(name)
-            }
-            TyKind::Object(fields) => SerTy::Object(fields),
-            TyKind::Ext(base, fields) => SerTy::Ext(base, fields),
-            TyKind::Func(params, ret, rest) => SerTy::Func(params, ret, rest),
-            TyKind::Null => SerTy::Null,
-            TyKind::Undefined => SerTy::Undefined,
-            TyKind::Dict(v) => SerTy::Dict(v),
-            TyKind::Unknown => SerTy::Unknown,
-            TyKind::Any => SerTy::Any,
-            TyKind::AnyObject => SerTy::AnyObject,
-            TyKind::Union(members) => SerTy::Union(members),
-            TyKind::Literal(base, values) => SerTy::Literal(base, values),
+impl TypeTable {
+    /// The table of `types` and those they are made of, and the indices of
+    /// `types` in it.
+    pub fn new(types: impl IntoIterator<Item = Ty>) -> (Self, Vec<u32>) {
+        let mut seen: HashMap<Ty, u32> = HashMap::default();
+        let mut order: Vec<Ty> = Vec::new();
+        let roots = types
+            .into_iter()
+            .map(|t| place(t, &mut seen, &mut order))
+            .collect();
+        let mut defs = Vec::new();
+        while let Some(&ty) = order.get(defs.len()) {
+            let mut at = |t: &Ty| place(*t, &mut seen, &mut order);
+            let named = |uid: &ClassUid| {
+                interner().read().expect("type interner").class_names[uid.0 as usize].clone()
+            };
+            let shape = match ty.kind_ref() {
+                _ if (ty.0 as usize) < PRIMITIVES.len() => Shape::Primitive(ty.0),
+                // (Only read or not makes no difference at run time.)
+                TyKind::Array(e) | TyKind::ReadonlyArray(e) => Shape::Array(at(e)),
+                TyKind::MatchArray(exec) => Shape::MatchArray(*exec),
+                TyKind::MatchIndices(e) => Shape::MatchIndices(at(e)),
+                TyKind::Class(uid) => Shape::Class(named(uid)),
+                TyKind::Interface(uid) => Shape::Interface(named(uid)),
+                TyKind::Object(fields) => {
+                    Shape::Object(fields.iter().map(|(n, t)| (n.clone(), at(t))).collect())
+                }
+                TyKind::Ext(base, fields) => {
+                    let base = at(base);
+                    Shape::Ext(
+                        base,
+                        fields.iter().map(|(n, t)| (n.clone(), at(t))).collect(),
+                    )
+                }
+                TyKind::Func(params, ret, rest) => {
+                    let ret = at(ret);
+                    Shape::Func(params.iter().map(at).collect(), ret, *rest)
+                }
+                TyKind::Dict(v) => Shape::Dict(at(v)),
+                TyKind::Union(members) => Shape::Union(members.iter().map(at).collect()),
+                TyKind::Literal(base, values) => Shape::Literal(at(base), values.clone()),
+                kind => unreachable!("a primitive type: {kind:?}"),
+            };
+            let recursive = interner()
+                .read()
+                .expect("type interner")
+                .recursive_names
+                .get(&ty.0)
+                .cloned();
+            defs.push(TyDef { recursive, shape });
+        }
+        (Self { defs }, roots)
+    }
+
+    /// The types at `indices`. A class is `class` of its name, or a new
+    /// one; so is each interface. `None` for an index out of range.
+    pub fn types(
+        &self,
+        indices: impl IntoIterator<Item = u32>,
+        class: &dyn Fn(&str) -> Option<Ty>,
+    ) -> Option<Vec<Ty>> {
+        let mut made = vec![None; self.defs.len()];
+        indices
+            .into_iter()
+            .map(|i| self.make(i, &mut made, class))
+            .collect()
+    }
+
+    fn make(
+        &self,
+        i: u32,
+        made: &mut [Option<Ty>],
+        class: &dyn Fn(&str) -> Option<Ty>,
+    ) -> Option<Ty> {
+        if let Some(t) = *made.get(i as usize)? {
+            return Some(t);
+        }
+        let def = &self.defs[i as usize];
+        let alias = def.recursive.as_deref().map(Ty::reserve_recursive);
+        made[i as usize] = alias;
+        let mut at = |i: u32| self.make(i, made, class);
+        let all = |list: &[u32], at: &mut dyn FnMut(u32) -> Option<Ty>| {
+            list.iter().map(|&i| at(i)).collect::<Option<Vec<_>>>()
         };
-        ser.serialize(serializer)
+        let fields = |list: &[(String, u32)], at: &mut dyn FnMut(u32) -> Option<Ty>| {
+            list.iter()
+                .map(|(n, i)| Some((n.clone(), at(*i)?)))
+                .collect::<Option<Vec<_>>>()
+        };
+        let ty = match &def.shape {
+            Shape::Primitive(i) => Ty(((*i as usize) < PRIMITIVES.len()).then_some(*i)?),
+            Shape::Array(e) => Ty::array(at(*e)?),
+            Shape::MatchArray(exec) => Ty::match_array(*exec),
+            Shape::MatchIndices(e) => Ty::match_indices(at(*e)?),
+            Shape::Class(name) => class(name).unwrap_or_else(|| Ty::new_class(name)),
+            Shape::Interface(name) => Ty::new_interface(name),
+            Shape::Object(list) => Ty::object(fields(list, &mut at)?),
+            Shape::Ext(base, list) => Ty::ext(at(*base)?, fields(list, &mut at)?),
+            Shape::Func(params, ret, rest) => {
+                Ty::func_rest(all(params, &mut at)?, at(*ret)?, *rest)
+            }
+            Shape::Dict(v) => Ty::intern(TyKind::Dict(at(*v)?)),
+            Shape::Union(members) => Ty::union(all(members, &mut at)?),
+            Shape::Literal(base, values) => Ty::literal(at(*base)?, values.clone()),
+        };
+        let ty = match alias {
+            Some(alias) => {
+                alias.define_recursive(ty);
+                alias
+            }
+            None => ty,
+        };
+        made[i as usize] = Some(ty);
+        Some(ty)
     }
 }
 
-impl<'de> serde::Deserialize<'de> for Ty {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let ser = SerTy::deserialize(deserializer)?;
-        Ok(match ser {
-            SerTy::F64 => Ty::F64,
-            SerTy::F32 => Ty::F32,
-            SerTy::I32 => Ty::I32,
-            SerTy::I64 => Ty::I64,
-            SerTy::U8 => Ty::U8,
-            SerTy::Bool => Ty::Bool,
-            SerTy::Str => Ty::Str,
-            SerTy::Void => Ty::Void,
-            SerTy::Never => Ty::Never,
-            SerTy::Error => Ty::Error,
-            SerTy::Array(e) => Ty::array(e),
-            SerTy::MatchArray(exec) => Ty::match_array(exec),
-            SerTy::MatchIndices(e) => Ty::match_indices(e),
-            SerTy::Class(name) => Ty::new_class(&name),
-            SerTy::Interface(name) => Ty::new_interface(&name),
-            SerTy::Object(fields) => Ty::object(fields),
-            SerTy::Ext(base, fields) => Ty::ext(base, fields),
-            SerTy::Func(params, ret, rest) => Ty::func_rest(params, ret, rest),
-            SerTy::Null => Ty::Null,
-            SerTy::Undefined => Ty::Undefined,
-            SerTy::Dict(v) => Ty::intern(TyKind::Dict(v)),
-            SerTy::Unknown => Ty::Unknown,
-            SerTy::Any => Ty::Any,
-            SerTy::AnyObject => Ty::AnyObject,
-            SerTy::Union(members) => Ty::union(members),
-            SerTy::Literal(base, values) => Ty::literal(base, values),
-        })
-    }
+/// The index of `t` in the table being made, which will describe it.
+fn place(t: Ty, seen: &mut HashMap<Ty, u32>, order: &mut Vec<Ty>) -> u32 {
+    *seen.entry(t).or_insert_with(|| {
+        order.push(t);
+        order.len() as u32 - 1
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_give_the_types_back() {
+        let json = Ty::reserve_recursive("Json");
+        assert!(json.define_recursive(Ty::union(vec![
+            Ty::Str,
+            Ty::array(json),
+            Ty::intern(TyKind::Dict(json)),
+        ])));
+        let class = Ty::new_class("C");
+        let object = Ty::object(vec![("b".into(), json), ("a".into(), class)]);
+        let plain = Ty::func_rest(
+            vec![Ty::union(vec![Ty::F64, Ty::Null]), Ty::array(Ty::Bool)],
+            Ty::Void,
+            true,
+        );
+        let (table, at) = TypeTable::new([plain, json, object, plain]);
+        assert_eq!(at[0], at[3]);
+        let known = |name: &str| (name == "C").then_some(class);
+        let back = table.types(at, &known).unwrap();
+        assert_eq!((back[0], back[3]), (plain, plain));
+        assert!(back[1].is_recursive());
+        assert_eq!(back[1].to_string(), "Json");
+        let TyKind::Union(members) = back[1].kind() else {
+            panic!("{:?}", back[1].kind());
+        };
+        assert!(members.contains(&Ty::array(back[1])), "{members:?}");
+        assert_eq!(
+            back[2],
+            Ty::object(vec![("b".into(), back[1]), ("a".into(), class)])
+        );
+        assert!(table.types([99], &known).is_none());
+    }
 
     #[test]
     fn interning_gives_identical_handles() {

@@ -1,6 +1,9 @@
 //! The interface between the interpreter and natively compiled (JIT) code.
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 /// Packs a function index and packed [`SourceLoc`] bits into one `u64`
 /// trace/fstack entry.
@@ -59,8 +62,10 @@ pub struct VmCtx {
     /// `vtables[class * vt_stride + slot]`: the function of a method slot
     /// (`u32::MAX` past the end of a class's vtable).
     pub vtables: *const u32,
-    /// `itables[itables[class * n_ifaces + iface] + method]`: the
-    /// function implementing an interface method (`u32::MAX` if none).
+    /// With `s = itables[class] + 2 * iface`: when `itables[s] == class`,
+    /// `itables[itables[s + 1] + method]` is the function implementing an
+    /// interface method (otherwise there is none). The fields come after
+    /// the methods ([`field_code`]).
     pub itables: *const u32,
     /// GC type id of class 0 (class `i` has id `first_class + i`).
     pub first_class: u32,
@@ -150,6 +155,26 @@ impl Default for VmCtx {
 }
 
 /// Byte offsets of [`VmCtx`] fields, used by generated code.
+/// A field of a class as an itable lists it for native code (see
+/// [`VmCtx::itables`]): its offset, and above it its representation, 9 for a
+/// reference and otherwise the size. `u32::MAX` for a property the class
+/// does not have (size 0).
+pub fn field_code(offset: u16, size: u8, is_ref: bool) -> u32 {
+    match size {
+        0 => u32::MAX,
+        _ => field_kind(size, is_ref) << 16 | offset as u32,
+    }
+}
+
+/// The representation part of [`field_code`].
+pub fn field_kind(size: u8, is_ref: bool) -> u32 {
+    if is_ref {
+        9
+    } else {
+        size as u32
+    }
+}
+
 pub mod ctx_offset {
     pub const PENDING: i32 = 0;
     pub const GC_MARKING: i32 = 4;
@@ -414,7 +439,7 @@ helpers! {
     DynIndex = "tsl_dyn_index"(Ptr, Ptr, Ptr) -> Ptr;
 }
 
-/// Codes of [`Helper::TypeTest`] (the class or primitive kind is passed
+/// Codes of [`Helper::TypeTest`] (the class, type or primitive kind is passed
 /// separately).
 pub mod type_test {
     pub const PRIM: u32 = 1;
@@ -426,6 +451,8 @@ pub mod type_test {
     pub const IFACE: u32 = 7;
     pub const NUMBER: u32 = 8;
     pub const REF_ARRAY: u32 = 9;
+    pub const FN_TYPE: u32 = 10;
+    pub const TYPE_OF: u32 = 11;
 }
 
 /// Addresses of the runtime helpers, indexed by [`Helper`].
@@ -475,6 +502,33 @@ pub trait Compiler {
     /// compiled yet); returns the newly compiled functions. Returns nothing
     /// when `func` is not compiled.
     fn compile(&mut self, func: u32) -> Vec<Compiled>;
+
+    /// Compiles the rest of `func` from the start of its MIR block `block`,
+    /// a function of the variables `live` ([`tsl_mir::osr`]); `None` when it
+    /// stays interpreted.
+    fn compile_from(&mut self, func: u32, block: u32, live: &[u32]) -> Option<Compiled>;
+}
+
+/// A piece of compiled code: a function, or the rest of one from a loop on.
+struct Code {
+    func: u32,
+    /// Its address.
+    start: usize,
+    /// Its stack maps, sorted by return offset.
+    stack_maps: Vec<StackMap>,
+    /// Source location table `(code_offset, packed_loc)`.
+    src_locs: Vec<(u32, u32)>,
+}
+
+/// A native frame ([`NativeCode::walk_frames`]).
+#[derive(Debug, Clone, Copy)]
+pub struct NativeFrame {
+    pub func: u32,
+    /// The compiled code.
+    code: u32,
+    /// The return address of the call it is suspended in.
+    pc: usize,
+    fp: usize,
 }
 
 /// Natively compiled functions of a program, compiled ahead of time or on
@@ -482,20 +536,23 @@ pub trait Compiler {
 pub struct NativeCode {
     entries: Box<[Cell<Option<NativeFn>>]>,
     direct: Box<[Cell<[usize; 2]>]>,
-    /// Code address ranges of the compiled functions: `(start, end, func)`,
-    /// sorted by address.
+    codes: RefCell<Vec<Code>>,
+    /// Address ranges of `codes`: `(start, end, index)`, sorted by address.
     ranges: RefCell<Vec<(usize, usize, u32)>>,
-    /// Stack maps of each compiled function, sorted by return offset.
-    stack_maps: RefCell<Vec<Vec<StackMap>>>,
-    /// Source location table `(code_offset, packed_loc)` per compiled function.
-    src_locs: RefCell<Vec<Vec<(u32, u32)>>>,
+    /// The code entered at loops, by function and MIR block (`None`: it
+    /// could not be compiled).
+    loops: RefCell<HashMap<(u32, u32), Option<NativeFn>>>,
+    /// How often interpreted code has gone round loops of each function.
+    rounds: Box<[Cell<u32>]>,
+    /// The rounds after which its loops are entered in native code.
+    hot: u32,
     /// Whether compiling the function was attempted.
     tried: Box<[Cell<bool>]>,
     /// Calls from interpreted code or the host so far, and how many such
     /// calls a function waits before it is compiled (tiered compilation;
     /// 0: on the first call).
     calls: Box<[Cell<u32>]>,
-    tier: Box<[u32]>,
+    tier: u32,
     /// Also owns the executable memory.
     compiler: RefCell<Box<dyn Compiler>>,
 }
@@ -503,24 +560,29 @@ pub struct NativeCode {
 impl NativeCode {
     /// Native code for `n` functions with the `ready` ones already
     /// compiled. When `lazy`, the others are compiled on first use.
-    /// `tier[f]`: calls of function `f` from interpreted code or the host
-    /// before it is compiled (see [`NativeCode::entry_tiered`]).
+    /// `tier`: calls of a function from interpreted code or the host before
+    /// it is compiled (see [`NativeCode::entry_tiered`]). `hot`: the
+    /// rounds of a function's loops before the interpreter goes on in native
+    /// code ([`NativeCode::entry_at`]).
     pub fn new(
         n: usize,
         compiler: Box<dyn Compiler>,
         ready: Vec<Compiled>,
         lazy: bool,
-        tier: Vec<u32>,
+        tier: u32,
+        hot: u32,
     ) -> Self {
         let code = Self {
             entries: (0..n).map(|_| Cell::new(None)).collect(),
             direct: (0..n).map(|_| Cell::new([0, 0])).collect(),
+            codes: RefCell::new(Vec::new()),
             ranges: RefCell::new(Vec::new()),
-            stack_maps: RefCell::new(vec![Vec::new(); n]),
-            src_locs: RefCell::new(vec![Vec::new(); n]),
+            loops: RefCell::new(HashMap::new()),
+            rounds: (0..n).map(|_| Cell::new(0)).collect(),
+            hot,
             tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
             calls: (0..n).map(|_| Cell::new(0)).collect(),
-            tier: tier.into_boxed_slice(),
+            tier,
             compiler: RefCell::new(compiler),
         };
         code.install(ready);
@@ -528,20 +590,71 @@ impl NativeCode {
     }
 
     fn install(&self, ready: Vec<Compiled>) {
-        for mut c in ready {
-            let mut maps = std::mem::take(&mut c.stack_maps);
-            maps.sort_by_key(|m| m.ret);
-            self.stack_maps.borrow_mut()[c.func as usize] = maps;
-            self.src_locs.borrow_mut()[c.func as usize] = std::mem::take(&mut c.src_locs);
+        for c in ready {
             let i = c.func as usize;
             self.direct[i].set([c.direct as usize, c.sig as usize]);
-            let start = c.direct as usize;
-            let mut ranges = self.ranges.borrow_mut();
-            let at = ranges.partition_point(|r| r.0 < start);
-            ranges.insert(at, (start, start + c.code_len, c.func));
             self.entries[i].set(Some(c.entry));
             self.tried[i].set(true);
+            self.record(c);
         }
+    }
+
+    /// Records where the code of `c` is and what its frames hold.
+    fn record(&self, c: Compiled) {
+        let start = c.direct as usize;
+        let mut codes = self.codes.borrow_mut();
+        let mut ranges = self.ranges.borrow_mut();
+        let at = ranges.partition_point(|r| r.0 < start);
+        ranges.insert(at, (start, start + c.code_len, codes.len() as u32));
+        let mut stack_maps = c.stack_maps;
+        stack_maps.sort_by_key(|m| m.ret);
+        codes.push(Code {
+            func: c.func,
+            start,
+            stack_maps,
+            src_locs: c.src_locs,
+        });
+    }
+
+    /// How many rounds of loops to interpret between two calls of
+    /// [`NativeCode::entry_at`].
+    pub fn slice(&self) -> u32 {
+        (self.hot / 8).max(1)
+    }
+
+    /// The code of the rest of `func` from MIR block `block` on, a function
+    /// of the variables `live()`, once interpreted code has gone round its
+    /// loops often enough (`rounds` times more now). `None`: go on
+    /// interpreting.
+    pub fn entry_at(
+        &self,
+        func: u32,
+        rounds: u32,
+        block: u32,
+        live: impl FnOnce() -> Vec<u32>,
+    ) -> Option<NativeFn> {
+        let i = func as usize;
+        let sum = self.rounds[i].get().saturating_add(rounds);
+        self.rounds[i].set(sum);
+        if sum < self.hot {
+            return None;
+        }
+        if let Some(e) = self.loops.borrow().get(&(func, block)) {
+            return *e;
+        }
+        // (The next call compiles all of it.)
+        self.calls[i].set(u32::MAX);
+        let code = self
+            .compiler
+            .try_borrow_mut()
+            .ok()?
+            .compile_from(func, block, &live());
+        let entry = code.as_ref().map(|c| c.entry);
+        if let Some(c) = code {
+            self.record(c);
+        }
+        self.loops.borrow_mut().insert((func, block), entry);
+        entry
     }
 
     /// The direct code addresses and signature codes (for
@@ -567,7 +680,7 @@ impl NativeCode {
 
     /// The entry of `func` for a call from interpreted code or the host
     /// (tiered compilation): a function is compiled only once it has been
-    /// called this way `tier[func]` times; until then it is interpreted.
+    /// called this way `tier` times; until then it is interpreted.
     /// Calls from native code use [`NativeCode::entry`] (compiled at once).
     pub fn entry_tiered(&self, func: u32) -> Option<NativeFn> {
         let i = func as usize;
@@ -576,7 +689,7 @@ impl NativeCode {
         }
         let calls = self.calls[i].get().saturating_add(1);
         self.calls[i].set(calls);
-        if calls <= self.tier.get(i).copied().unwrap_or(0) {
+        if calls <= self.tier {
             return None;
         }
         self.entry(func)
@@ -590,72 +703,75 @@ impl NativeCode {
         self.entries.as_ptr() as *const usize
     }
 
-    /// The compiled function whose code contains address `pc`.
-    pub fn func_at(&self, pc: usize) -> Option<u32> {
+    /// The compiled code that contains address `pc`.
+    fn code_at(&self, pc: usize) -> Option<u32> {
         let ranges = self.ranges.borrow();
         let i = ranges.partition_point(|r| r.0 <= pc).checked_sub(1)?;
-        let (start, end, f) = ranges[i];
-        (start..end).contains(&pc).then_some(f)
+        let (start, end, code) = ranges[i];
+        (start..end).contains(&pc).then_some(code)
     }
 
-    /// The functions of the native frames from frame pointer `fp` outward
-    /// (innermost first), up to the first frame that is not a compiled
-    /// function (the entry stub through which native code was entered).
+    /// The native frames from frame pointer `fp` outward (innermost first),
+    /// up to the first frame that is not of compiled code (the entry stub
+    /// through which native code was entered).
     ///
     /// # Safety
     ///
     /// `fp` must be 0 or the frame pointer of a live frame called by
     /// compiled code ([`VmCtx::exit_fp`]); compiled code keeps frame
     /// pointers.
-    pub unsafe fn walk_frames(&self, mut fp: usize, mut f: impl FnMut(u32, usize, usize)) {
+    pub unsafe fn walk_frames(&self, mut fp: usize, mut f: impl FnMut(NativeFrame)) {
         while fp != 0 {
             // SAFETY: guaranteed by the caller: each frame holds the
             // caller's frame pointer and the return address.
             let (next, pc) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
-            let Some(func) = self.func_at(pc) else { break };
-            f(func, pc, next);
+            let Some(code) = self.code_at(pc) else { break };
+            let func = self.codes.borrow()[code as usize].func;
+            f(NativeFrame {
+                func,
+                code,
+                pc,
+                fp: next,
+            });
             fp = next;
         }
     }
 
-    /// Packed source location (`(file << 20) | line`, or `0` if none) for a
-    /// frame of `func` suspended at return address `pc`.
-    pub fn loc_at(&self, func: u32, pc: usize) -> u32 {
-        let start = self.direct[func as usize].get()[0];
-        let Some(rel) = pc.checked_sub(start).and_then(|d| d.checked_sub(1)) else {
+    /// Packed source location (`(file << 20) | line`, or `0` if none) where
+    /// `frame` is suspended.
+    pub fn loc_at(&self, frame: &NativeFrame) -> u32 {
+        let codes = self.codes.borrow();
+        let code = &codes[frame.code as usize];
+        let Some(rel) = frame.pc.checked_sub(code.start + 1) else {
             return 0;
         };
         let Ok(off) = u32::try_from(rel) else {
             return 0;
         };
-        let locs = self.src_locs.borrow();
-        let Some(table) = locs.get(func as usize) else {
-            return 0;
-        };
-        let Some(i) = table.partition_point(|&(s, _)| s <= off).checked_sub(1) else {
-            return 0;
-        };
-        table[i].1
+        let table = &code.src_locs;
+        match table.partition_point(|&(s, _)| s <= off).checked_sub(1) {
+            Some(i) => table[i].1,
+            None => 0,
+        }
     }
 
-    /// Calls `mark` with each live reference of the frame of `func` with
-    /// frame pointer `fp`, suspended in the call returning to `pc`.
+    /// Calls `mark` with each live reference of `frame`.
     ///
     /// # Safety
     ///
     /// The frame must be live and suspended at that call (as found by
     /// [`NativeCode::walk_frames`]).
-    pub unsafe fn frame_roots(&self, func: u32, pc: usize, fp: usize, mut mark: impl FnMut(u64)) {
-        let start = self.direct[func as usize].get()[0];
-        let Ok(ret) = u32::try_from(pc - start) else {
+    pub unsafe fn frame_roots(&self, frame: &NativeFrame, mut mark: impl FnMut(u64)) {
+        let codes = self.codes.borrow();
+        let code = &codes[frame.code as usize];
+        let Ok(ret) = u32::try_from(frame.pc - code.start) else {
             return;
         };
-        let maps = self.stack_maps.borrow();
-        let maps = &maps[func as usize];
+        let maps = &code.stack_maps;
         let Ok(i) = maps.binary_search_by_key(&ret, |m| m.ret) else {
             return;
         };
-        let sp = fp - maps[i].span as usize;
+        let sp = frame.fp - maps[i].span as usize;
         for off in &maps[i].offsets {
             // SAFETY: guaranteed by the caller; the stack map lists slots
             // of the frame holding references.

@@ -45,6 +45,42 @@ fn mem() -> MemFlagsData {
     MemFlagsData::trusted()
 }
 
+/// GC type ids: `n` of them, `first` after what the context holds at offset
+/// `base` (after 0 for `None`).
+struct TypeIds {
+    base: Option<i32>,
+    first: u32,
+    n: u32,
+}
+
+/// Of loads from memory that never changes, at addresses valid anywhere in
+/// a function.
+fn fixed() -> MemFlagsData {
+    MemFlagsData::trusted()
+        .with_readonly(true)
+        .with_can_move(true)
+}
+
+/// The representation of an object's field of type `t`.
+fn field_elem(t: MTy) -> ElemKind {
+    match t {
+        MTy::Bool => ElemKind::Bool,
+        MTy::I32 => ElemKind::I32,
+        MTy::I64 => ElemKind::I64,
+        MTy::F32 => ElemKind::F32,
+        MTy::F64 => ElemKind::F64,
+        MTy::Str | MTy::Ref => ElemKind::NullableRef,
+    }
+}
+
+/// `place + by`, without an addition of nothing.
+fn place_at(c: &mut Ctx<'_, '_>, place: Value, by: u32) -> Value {
+    match by {
+        0 => place,
+        _ => c.b.ins().iadd_imm_s(place, by as i64),
+    }
+}
+
 /// Converts a raw 64-bit value to a typed value.
 fn from_raw(b: &mut FunctionBuilder<'_>, t: MTy, raw: Value) -> Value {
     match t {
@@ -466,6 +502,75 @@ impl Ctx<'_, '_> {
         (buf, self.b.ins().iadd_imm_s(at, 8))
     }
 
+    /// The type ids of the values passing `test`, when they are few: ranges
+    /// from a base (a constant, or loaded from the context at an offset).
+    fn tid_test(&self, test: TypeTest) -> Option<Vec<TypeIds>> {
+        use tsl_runtime::string::{STR_ONE_TY, STR_SLICE_TY, STR_TWO_TY};
+        let ids = |base, first, n| TypeIds { base, first, n };
+        let prims = Some(ctx_offset::PRIM_BOX);
+        Some(match test {
+            TypeTest::Prim(k) => vec![ids(prims, k.tag() as u32, 1)],
+            // (Booleans come after the numbers.)
+            TypeTest::Number => vec![ids(prims, 0, PrimKind::Bool.tag() as u32)],
+            TypeTest::Str => vec![
+                ids(None, STR_TWO_TY, STR_SLICE_TY - STR_TWO_TY + 1),
+                ids(None, STR_ONE_TY, 1),
+            ],
+            TypeTest::Class(k) => {
+                let mut out: Vec<TypeIds> = Vec::new();
+                for &class in self.h.instances.get(k as usize)? {
+                    match out.last_mut() {
+                        Some(r) if r.first + r.n == class => r.n += 1,
+                        _ => out.push(ids(Some(ctx_offset::FIRST_CLASS), class, 1)),
+                    }
+                }
+                (out.len() <= 3).then_some(out)?
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether reference `v` is an object of one of the types `ids`.
+    fn has_type(&mut self, v: Value, ids: &[TypeIds]) -> Value {
+        let no = self.b.ins().iconst(types::I8, 0);
+        if ids.is_empty() {
+            return no;
+        }
+        let ctx = self.ctx;
+        let object = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I8);
+        let present = self.is_object(v);
+        self.b
+            .ins()
+            .brif(present, object, NO_ARGS, join, &[BlockArg::Value(no)]);
+        self.b.switch_to_block(object);
+        let tid = self.b.ins().load(types::I32, mem(), v, 0);
+        let mut any = None;
+        for r in ids {
+            let i = match r.base {
+                Some(at) => {
+                    let base = self.b.ins().load(types::I32, fixed(), ctx, at);
+                    self.b.ins().isub(tid, base)
+                }
+                None => tid,
+            };
+            let i = self.b.ins().iadd_imm_s(i, -(r.first as i64));
+            let is = self
+                .b
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, i, r.n as i64);
+            any = Some(match any {
+                Some(x) => self.b.ins().bor(x, is),
+                None => is,
+            });
+        }
+        let r = any.expect("a range");
+        self.b.ins().jump(join, &[BlockArg::Value(r)]);
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+
     /// The class index of object `obj` (clamped to 0) and whether it is a
     /// class instance.
     fn class_of(&mut self, obj: Value) -> (Value, Value) {
@@ -474,7 +579,7 @@ impl Ctx<'_, '_> {
         let first = self
             .b
             .ins()
-            .load(types::I32, mem(), ctx, ctx_offset::FIRST_CLASS);
+            .load(types::I32, fixed(), ctx, ctx_offset::FIRST_CLASS);
         let class = self.b.ins().isub(tid, first);
         let ok = self
             .b
@@ -494,13 +599,59 @@ impl Ctx<'_, '_> {
         self.b.ins().select(ok, func, none)
     }
 
-    /// Entry `i` of the `u32` table at `VmCtx` offset `off`.
+    /// Entry `i` of the `u32` table at `VmCtx` offset `off`. (The tables
+    /// never change, and `i` is in bounds whatever the object: such a load
+    /// may move and merge with others.)
     fn table_entry(&mut self, off: i32, i: Value) -> Value {
-        let table = self.b.ins().load(types::I64, mem(), self.ctx, off);
+        let table = self.b.ins().load(types::I64, fixed(), self.ctx, off);
         let wide = self.b.ins().uextend(types::I64, i);
         let byte = self.b.ins().ishl_imm_u(wide, 2);
         let addr = self.b.ins().iadd(table, byte);
-        self.b.ins().load(types::I32, mem(), addr, 0)
+        self.b.ins().load(types::I32, fixed(), addr, 0)
+    }
+
+    /// Where the entries of the itable of `obj` (a live object) for
+    /// interface `iface` are in the table [`ctx_offset::ITABLES`], and
+    /// whether it has one (see `VmCtx::itables`).
+    fn itable(&mut self, obj: Value, iface: u32) -> (Value, Value) {
+        let (class, ok) = self.class_of(obj);
+        let row = self.table_entry(ctx_offset::ITABLES, class);
+        let slot = self.b.ins().iadd_imm_s(row, 2 * iface as i64);
+        let owner = self.table_entry(ctx_offset::ITABLES, slot);
+        let own = self.b.ins().icmp(IntCC::Equal, owner, class);
+        let slot = self.b.ins().iadd_imm_s(slot, 1);
+        let place = self.table_entry(ctx_offset::ITABLES, slot);
+        (place, self.b.ins().band(ok, own))
+    }
+
+    /// The address of field `member` of interface `iface` in `obj`, in the
+    /// current block; goes to `slow` when the object has no such field, or
+    /// one of another representation than `t`'s.
+    fn iface_field(
+        &mut self,
+        obj: Value,
+        (iface, member): (u32, u32),
+        t: MTy,
+        slow: ir::Block,
+    ) -> Value {
+        let elem = field_elem(t);
+        let (place, ok) = self.itable(obj, iface);
+        let i = place_at(self, place, self.h.iface_methods[iface as usize] + member);
+        let code = self.table_entry(ctx_offset::ITABLES, i);
+        // (The offset, when the kind is the expected one.)
+        let kind = tsl_runtime::native::field_kind(elem.size(), elem.is_ref());
+        let off = self.b.ins().bxor_imm_u(code, (kind as i64) << 16);
+        let same = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, off, 1 << 16);
+        let ok = self.b.ins().band(ok, same);
+        let hit = self.b.create_block();
+        self.b.ins().brif(ok, hit, NO_ARGS, slow, NO_ARGS);
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(hit);
+        let wide = self.b.ins().uextend(types::I64, off);
+        self.b.ins().iadd(obj, wide)
     }
 
     /// Calls function `func` (`u32::MAX`: unknown unless `known_valid`) through
@@ -1817,6 +1968,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             value,
             elem,
             checked,
+            ..
         } => {
             let a = c.get(*array);
             let i = c.get(*index);
@@ -1856,6 +2008,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             array,
             value,
             elem,
+            ..
         } => {
             // With spare capacity, store the element and bump the length;
             // otherwise the runtime grows the buffer.
@@ -1889,11 +2042,35 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 c.set(*d, new_len);
             }
         }
-        Inst::ArrayPop { dst, array, .. } => {
+        Inst::ArrayPop { dst, array, elem } => {
             let a = c.get(*array);
+            let t = c.ty(*dst);
+            let len = c.b.ins().load(types::I32, mem(), a, AUX);
+            let fast = c.b.create_block();
+            let slow = c.b.create_block();
+            let join = c.b.create_block();
+            let result = c.b.append_block_param(join, clif_ty(t));
+            c.b.ins().brif(len, fast, NO_ARGS, slow, NO_ARGS);
+            c.b.switch_to_block(fast);
+            let last = c.b.ins().iadd_imm_s(len, -1);
+            let (_, addr) = c.elem_addr(a, last, *elem);
+            let v = c.load_elem(*elem, addr, BODY);
+            // (Unused slots stay zero: the collector never sees stale
+            // references.)
+            let size = types::Type::int(elem.size() as u16 * 8).expect("an integer type");
+            let zero = c.b.ins().iconst(size, 0);
+            c.b.ins().store(mem(), zero, addr, BODY);
+            c.b.ins().store(mem(), last, a, AUX);
+            c.b.ins().jump(join, &[BlockArg::Value(v)]);
+            // (An empty array: `undefined`.)
+            c.b.set_cold_block(slow);
+            c.b.switch_to_block(slow);
             let raw = c.rt1(Helper::ArrayPop, &[ctx, a]);
             c.check_pending();
-            c.set_raw(*dst, raw);
+            let v = from_raw(&mut c.b, t, raw);
+            c.b.ins().jump(join, &[BlockArg::Value(v)]);
+            c.b.switch_to_block(join);
+            c.set(*dst, result);
         }
         Inst::NewObject { dst, class } => {
             let skip_zero = new_object_skip_zero(c, block, inst_idx, *dst, *class);
@@ -1905,6 +2082,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             object,
             offset,
             elem,
+            ..
         } => {
             let o = c.get(*object);
             let v = c.load_elem(*elem, o, *offset as i32);
@@ -1915,6 +2093,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             offset,
             value,
             elem,
+            ..
         } => {
             let o = c.get(*object);
             let v = c.get(*value);
@@ -1922,6 +2101,16 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 c.barrier(o, v);
             }
             c.store_elem(*elem, v, o, *offset as i32);
+        }
+        Inst::InstanceOf { dst, object, class }
+            if c.tid_test(TypeTest::Class(*class)).is_some() =>
+        {
+            let o = c.get(*object);
+            let ids = c
+                .tid_test(TypeTest::Class(*class))
+                .expect("a test of the type id");
+            let r = c.has_type(o, &ids);
+            c.set(*dst, r);
         }
         Inst::InstanceOf { dst, object, class } => {
             let o = c.get(*object);
@@ -1938,11 +2127,23 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             ..
         } => {
             let o = c.get(*object);
+            let t = c.ty(*dst);
+            let slow = c.b.create_block();
+            let join = c.b.create_block();
+            c.b.append_block_param(join, clif_ty(t));
+            let at = c.iface_field(o, (*iface, *member), t, slow);
+            let v = c.load_elem(field_elem(t), at, 0);
+            c.b.ins().jump(join, &[BlockArg::Value(v)]);
+            c.b.switch_to_block(slow);
             let i = c.i32c(*iface as i64);
             let mbr = c.i32c(*member as i64);
             let raw = c.rt1(Helper::IfaceGet, &[ctx, o, i, mbr]);
             c.check_pending();
-            c.set_raw(*dst, raw);
+            let v = from_raw(&mut c.b, t, raw);
+            c.b.ins().jump(join, &[BlockArg::Value(v)]);
+            c.b.switch_to_block(join);
+            let v = c.b.block_params(join)[0];
+            c.set(*dst, v);
         }
         Inst::IfaceSet {
             object,
@@ -1952,11 +2153,25 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             ..
         } => {
             let o = c.get(*object);
+            let t = c.ty(*value);
+            let slow = c.b.create_block();
+            let join = c.b.create_block();
+            let at = c.iface_field(o, (*iface, *member), t, slow);
+            let v = c.get(*value);
+            let elem = field_elem(t);
+            if elem.is_ref() && !c.is_nullish_const(*value) {
+                c.barrier(o, v);
+            }
+            c.store_elem(elem, v, at, 0);
+            c.b.ins().jump(join, NO_ARGS);
+            c.b.switch_to_block(slow);
             let i = c.i32c(*iface as i64);
             let mbr = c.i32c(*member as i64);
             let raw = c.get_raw(*value);
             c.rt(Helper::IfaceSet, &[ctx, o, i, mbr, raw]);
             c.check_pending();
+            c.b.ins().jump(join, NO_ARGS);
+            c.b.switch_to_block(join);
         }
         Inst::BoxNew { dst, is_ref } => {
             let b = c.box_new(*is_ref);
@@ -2065,6 +2280,12 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             };
             c.set(*dst, r);
         }
+        Inst::TypeTest { dst, src, test } if c.tid_test(*test).is_some() => {
+            let v = c.get(*src);
+            let ids = c.tid_test(*test).expect("a test of the type id");
+            let r = c.has_type(v, &ids);
+            c.set(*dst, r);
+        }
         Inst::TypeTest { dst, src, test } => {
             let v = c.get(*src);
             let (code, arg) = match *test {
@@ -2077,6 +2298,8 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 TypeTest::Array => (tt::ARRAY, 0),
                 TypeTest::RefArray => (tt::REF_ARRAY, 0),
                 TypeTest::Function => (tt::FUNCTION, 0),
+                TypeTest::TypeOf(t) => (tt::TYPE_OF, t as i64),
+                TypeTest::FnType(t) => (tt::FN_TYPE, t as i64),
                 TypeTest::Class(k) => (tt::CLASS, k as i64),
                 TypeTest::Object => (tt::OBJECT, 0),
                 TypeTest::Iface(i) => (tt::IFACE, i as i64),
@@ -2114,7 +2337,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let join = c.b.create_block();
             c.b.append_block_param(join, types::I64);
             let slow = c.b.create_block();
-            if let mir::CastTarget::Prim(kind) = c.h.casts[*target as usize] {
+            if let Some(kind) = c.h.casts[*target as usize] {
                 // A box of exactly this primitive: take its value.
                 let fast = c.b.create_block();
                 let boxed = c.b.create_block();
@@ -2362,25 +2585,10 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                     c.set(*d, v);
                 }
             } else {
-                // itables[itables[class * n_ifaces + iface] + method]
+                // (See `VmCtx::itables`.)
                 let obj = c.get_raw(args[0]);
-                let (class, ok) = c.class_of(obj);
-                let row = if c.h.n_ifaces == 1 {
-                    class
-                } else {
-                    c.b.ins().imul_imm_u(class, c.h.n_ifaces as i64)
-                };
-                let row = if *iface == 0 {
-                    row
-                } else {
-                    c.b.ins().iadd_imm_s(row, *iface as i64)
-                };
-                let place = c.table_entry(ctx_offset::ITABLES, row);
-                let i = if *method == 0 {
-                    place
-                } else {
-                    c.b.ins().iadd_imm_s(place, *method as i64)
-                };
+                let (place, ok) = c.itable(obj, *iface);
+                let i = place_at(c, place, *method);
                 let func = c.table_func(ctx_offset::ITABLES, i, ok);
                 let iv = c.i32c(*iface as i64);
                 let m = c.i32c(*method as i64);
@@ -2950,6 +3158,7 @@ fn new_object_skip_zero(
                 offset,
                 value,
                 elem,
+                ..
             } if aliases.contains(object) && !aliases.contains(value) => {
                 let start = *offset as usize;
                 let end = start + elem.size() as usize;
@@ -3023,17 +3232,18 @@ fn rooted_vars(
     rooted
 }
 
-/// Computes which functions (and everything they directly call) can never
-/// allocate or trigger garbage collection.
-pub(crate) fn compute_no_gc(prog: &mir::Program, limits: bool) -> Vec<bool> {
-    let n = prog.funcs.len();
-    if limits {
-        return vec![false; n];
+/// Which functions of `batch` (and everything they directly call) can never
+/// allocate or trigger garbage collection: sets them in `no_gc`, where
+/// those compiled before are. (A call of a function that is not `callable`
+/// goes through the runtime, which may.)
+pub(crate) fn compute_no_gc(batch: &[(u32, mir::Function)], callable: &[bool], no_gc: &mut [bool]) {
+    for (i, _) in batch {
+        no_gc[*i as usize] = true;
     }
-    let mut no_gc = vec![true; n];
     loop {
         let mut changed = false;
-        for (fi, f) in prog.funcs.iter().enumerate() {
+        for (fi, f) in batch {
+            let fi = *fi as usize;
             if !no_gc[fi] {
                 continue;
             }
@@ -3041,7 +3251,9 @@ pub(crate) fn compute_no_gc(prog: &mir::Program, limits: bool) -> Vec<bool> {
                 b.handler.is_none()
                     && !matches!(b.term, Terminator::Throw(_))
                     && b.insts.iter().all(|inst| match inst {
-                        Inst::Call { func, .. } => no_gc[func.0 as usize],
+                        Inst::Call { func, .. } => {
+                            callable[func.0 as usize] && no_gc[func.0 as usize]
+                        }
                         _ => !may_collect(f, inst),
                     })
             });
@@ -3054,7 +3266,6 @@ pub(crate) fn compute_no_gc(prog: &mir::Program, limits: bool) -> Vec<bool> {
             break;
         }
     }
-    no_gc
 }
 
 fn may_collect_inst(f: &mir::Function, inst: &Inst, ids: &Callable, no_gc: &[bool]) -> bool {

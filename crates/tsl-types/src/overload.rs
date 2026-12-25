@@ -770,8 +770,9 @@ impl Checker<'_> {
         let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
             unreachable!()
         };
-        let decl = match &self.module.items[item] {
-            ast::Item::Function(d) => d.clone(),
+        let module = self.module;
+        let decl = match &module.items[item] {
+            ast::Item::Function(d) => d,
             _ => unreachable!(),
         };
         let ns = self.item_ns(item);
@@ -824,7 +825,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let decl = self.class_decl(g.owner).clone();
+        let decl = self.class_decl(g.owner);
         let m = &decl.methods[g.mi];
         self.check_access(ctx, g.access, g.owner, &m.name.name, span);
         let outer = self.classes[g.owner].type_args.clone();
@@ -892,7 +893,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let decl = self.class_decl(g.owner).clone();
+        let decl = self.class_decl(g.owner);
         let m = &decl.methods[g.mi];
         self.check_access(ctx, g.access, g.owner, &m.name.name, span);
         let outer = self.classes[g.owner].type_args.clone();

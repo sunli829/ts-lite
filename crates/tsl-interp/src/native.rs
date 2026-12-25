@@ -489,6 +489,8 @@ unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, arg: u32) -> 
         tt::ARRAY => TypeTest::Array,
         tt::REF_ARRAY => TypeTest::RefArray,
         tt::FUNCTION => TypeTest::Function,
+        tt::FN_TYPE => TypeTest::FnType(arg),
+        tt::TYPE_OF => TypeTest::TypeOf(tsl_mir::TypeOfTag::ALL[arg as usize]),
         tt::CLASS => TypeTest::Class(arg),
         tt::IFACE => TypeTest::Iface(arg),
         _ => TypeTest::Object,
@@ -761,14 +763,14 @@ unsafe fn push_native_frames_with_loc(ctx: *mut VmCtx, top_loc: u32) -> u32 {
             let mut k = c.segs_top as usize;
             let mut is_top = true;
             loop {
-                native.walk_frames(exit, |f, pc, _| {
+                native.walk_frames(exit, |frame| {
                     let loc = if is_top && top_loc != 0 {
                         top_loc
                     } else {
-                        native.loc_at(f, pc)
+                        native.loc_at(&frame)
                     };
                     is_top = false;
-                    frames.push(tsl_runtime::native::pack_frame(f, loc));
+                    frames.push(tsl_runtime::native::pack_frame(frame.func, loc));
                 });
                 if k == 0 {
                     break;
@@ -807,8 +809,8 @@ pub(crate) unsafe fn native_roots(ctx: *const VmCtx, native: Option<&NativeCode>
         let c = &*ctx;
         let segs = std::slice::from_raw_parts(c.segs, c.segs_top as usize);
         for &exit in std::iter::once(&c.exit_fp).chain(segs) {
-            native.walk_frames(exit, |func, pc, fp| {
-                native.frame_roots(func, pc, fp, |r| roots.push(r));
+            native.walk_frames(exit, |frame| {
+                native.frame_roots(&frame, |r| roots.push(r));
             });
         }
     }
@@ -901,12 +903,26 @@ unsafe extern "C" fn dyn_get(ctx: *mut VmCtx, obj: u64, name: u32, ic: u32) -> u
     unsafe {
         let e = env(ctx);
         let name = &e.prog.strings[name as usize];
-        match crate::dynamic::dyn_get(e.heap, e.prog, e.first_class, obj, name, ic) {
-            Ok(r) => safepoint(ctx, r),
-            Err(err) => {
-                raise(ctx, err);
-                0
-            }
+        let r = dyn_get_ic(ctx, obj, name, ic);
+        if (*ctx).pending != 0 {
+            return 0;
+        }
+        safepoint(ctx, r)
+    }
+}
+
+/// Property `name` of `obj` as JavaScript reads it, through cache `ic`.
+/// Errors are left pending.
+///
+/// # Safety
+///
+/// As for [`dyn_call`].
+pub(crate) unsafe fn dyn_get_ic(ctx: *mut VmCtx, obj: u64, name: &str, ic: u32) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        match crate::dynamic::dyn_get_field(e.heap, e.prog, e.first_class, obj, name, ic) {
+            Some(v) => v,
+            None => dyn_prop_named(ctx, obj, name),
         }
     }
 }
@@ -954,7 +970,14 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         // doc 11.17), when its class has no such member.
         let mut callee = callee;
         let mut kind = kind;
-        if let (Some(n), ValueKind::Object(_) | ValueKind::Array) = (name, kind) {
+        // (Most calls: a method the class has.)
+        let own_method = name.and_then(|n| {
+            let class = (type_id_of_object(kind)?).checked_sub(e.first_class)?;
+            let class = prog.classes.get(class as usize)?;
+            let (_, slot) = class.methods.iter().find(|m| m.0 == n)?;
+            Some(class.vtable[*slot as usize])
+        });
+        if let (Some(n), ValueKind::Object(_) | ValueKind::Array, None) = (name, kind, own_method) {
             if !e.heap.is_dyn(callee) && !class_has_member(prog, e.first_class, kind, n) {
                 if let Some(f) = crate::dynamic::ext_data(e.heap, callee, n) {
                     if matches!(e.heap.kind_of(f), ValueKind::Object(t) if is_closure_type(e.closure_range, t))
@@ -997,6 +1020,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         let orig_name = name;
         let name = if callee != args[0] { None } else { name };
         let func = match (name, kind) {
+            _ if own_method.is_some() => own_method.expect("a method"),
             (Some(n), ValueKind::Object(t))
                 if t >= e.first_class && t - e.first_class < prog.classes.len() as u32 =>
             {
@@ -1006,13 +1030,14 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                     None => {
                         // Also check closure-valued fields (e.g. object literal
                         // methods `n#fn` or function fields `n`).
-                        let fn_field = format!("{n}#fn");
+                        let is_field = |f: &str| {
+                            f.strip_prefix(n)
+                                .is_some_and(|r| r.is_empty() || r == "#fn")
+                        };
                         let field_val = class
                             .fields
                             .iter()
-                            .find(|(fname, _, elem, _)| {
-                                elem.is_ref() && (fname == n || fname == &fn_field)
-                            })
+                            .find(|(fname, _, elem, _)| elem.is_ref() && is_field(fname))
                             .map(|(_, off, _, _)| tsl_runtime::read_ref_field(callee, *off as u16));
                         if let Some(fv) = field_val {
                             if let ValueKind::Object(ct) = e.heap.kind_of(fv) {
@@ -1030,7 +1055,6 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                             // then called, as in JavaScript.
                             // A getter may collect garbage: the arguments
                             // are pinned across it.
-                            let class_name = class.name.clone();
                             let pinned: Vec<Option<u32>> = {
                                 let mut pins = e.pins.lock().expect("pins");
                                 args[1..]
@@ -1068,7 +1092,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                                 _ if fv == tsl_runtime::UNDEFINED => {
                                     return type_error(
                                         ctx,
-                                        format!("`{n}` is not a method of class `{class_name}`"),
+                                        format!("`{n}` is not a method of class `{}`", class.name),
                                     )
                                 }
                                 _ => return type_error(ctx, format!("`{n}` is not a function")),
@@ -1076,6 +1100,15 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                         }
                     }
                 }
+            }
+            (Some(n), k @ (ValueKind::Null | ValueKind::Undefined)) => {
+                return type_error(
+                    ctx,
+                    format!(
+                        "Cannot read properties of {} (reading '{n}')",
+                        crate::dynamic::describe(k)
+                    ),
+                )
             }
             (Some(n), k) => {
                 return type_error(
@@ -1101,11 +1134,20 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         // `undefined` (which any value may be at run time); a rest
         // parameter gets those from its position on, as an `any[]` (then
         // converted as the parameter is).
-        let mut padded = if sig.rest && !sig.params.is_empty() {
-            let fixed = sig.params.len() - 1;
-            let mut p = call_args[..call_args.len().min(fixed)].to_vec();
-            p.resize(fixed, tsl_runtime::UNDEFINED);
-            let extra = call_args.get(fixed..).unwrap_or(&[]);
+        let n = sig.params.len();
+        let mut few = [tsl_runtime::UNDEFINED; 8];
+        let mut many = Vec::new();
+        let all = match few.get_mut(..n) {
+            Some(all) => all,
+            None => {
+                many.resize(n, tsl_runtime::UNDEFINED);
+                &mut many[..]
+            }
+        };
+        let given = call_args.len().min(n);
+        all[..given].copy_from_slice(&call_args[..given]);
+        if sig.rest && n > 0 {
+            let extra = call_args.get(n - 1..).unwrap_or(&[]);
             let e = env(ctx);
             let arr = e
                 .heap
@@ -1114,17 +1156,14 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 // SAFETY: `arr` was just allocated with this length.
                 tsl_runtime::array_set(arr, i as i64, v);
             }
-            p.push(arr);
-            p
-        } else {
-            call_args[..call_args.len().min(sig.params.len())].to_vec()
-        };
-        padded.resize(sig.params.len(), tsl_runtime::UNDEFINED);
-        let call_args = &padded[..];
-        let mut all = vec![callee];
-        for (a, p) in call_args[1..].iter().zip(&sig.params[1..]) {
+            all[n - 1] = arr;
+        }
+        if let Some(this) = all.first_mut() {
+            *this = callee;
+        }
+        for (a, p) in all.iter_mut().zip(&sig.params).skip(1) {
             match p {
-                tsl_mir::DynParam::Any => all.push(*a),
+                tsl_mir::DynParam::Any => {}
                 tsl_mir::DynParam::Cast(i) => {
                     let e = env(ctx);
                     match crate::dynamic::checked_cast(
@@ -1134,7 +1173,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                         *a,
                         &prog.casts[*i as usize],
                     ) {
-                        Ok(v) => all.push(v),
+                        Ok(v) => *a = v,
                         Err(err) => {
                             raise(ctx, err);
                             return 0;
@@ -1152,7 +1191,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 }
             }
         }
-        let r = call_func(ctx, func, &all);
+        let r = call_func(ctx, func, all);
         if (*ctx).pending != 0 {
             return 0;
         }
@@ -1165,6 +1204,14 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
     }
 }
 
+/// The type id of an object that is not a string or an array.
+fn type_id_of_object(kind: ValueKind) -> Option<u32> {
+    match kind {
+        ValueKind::Object(t) => Some(t),
+        _ => None,
+    }
+}
+
 /// Whether the class of a value of `kind` has a method or field `n`.
 fn class_has_member(prog: &Program, first_class: u32, kind: ValueKind, n: &str) -> bool {
     let ValueKind::Object(t) = kind else {
@@ -1174,9 +1221,11 @@ fn class_has_member(prog: &Program, first_class: u32, kind: ValueKind, n: &str) 
         return false;
     }
     let class = &prog.classes[(t - first_class) as usize];
-    let fn_field = format!("{n}#fn");
     class.methods.iter().any(|m| m.0 == n)
-        || class.fields.iter().any(|f| f.0 == n || f.0 == fn_field)
+        || class.fields.iter().any(|f| {
+            f.0.strip_prefix(n)
+                .is_some_and(|r| r.is_empty() || r == "#fn")
+        })
 }
 
 /// `obj[key]` on `any` values as JavaScript reads it (design doc 11.17):
@@ -1200,7 +1249,13 @@ unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
                 }
             };
         }
-        let name = tsl_runtime::str_ref(key).into_owned();
+        let name = tsl_runtime::str_ref(key);
+        let field =
+            crate::dynamic::dyn_get_field(e.heap, prog, e.first_class, obj, &name, u32::MAX);
+        if let Some(v) = field {
+            return v;
+        }
+        let name = name.into_owned();
         // An array index written as a string (`for (const k in xs) xs[k]`).
         if e.heap.kind_of(obj) == ValueKind::Array {
             if let Ok(i) = name.parse::<u32>() {
@@ -1232,7 +1287,6 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
     unsafe {
         let e = env(ctx);
         let prog: &Program = e.prog;
-        let name = name.to_string();
         let kind = e.heap.kind_of(obj);
         if let ValueKind::Object(t) = kind {
             if !e.heap.is_dyn(obj)
@@ -1240,18 +1294,18 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
                 && t - e.first_class < prog.classes.len() as u32
             {
                 let class = &prog.classes[(t - e.first_class) as usize];
-                let getter = format!("get#{name}");
-                if !class.fields.iter().any(|f| f.0 == name)
-                    && class.methods.iter().any(|m| m.0 == getter)
-                {
-                    return dyn_call(ctx, Some(&getter), &[obj]);
+                if !class.fields.iter().any(|f| f.0 == name) {
+                    let getter = |m: &&(String, u32)| m.0.strip_prefix("get#") == Some(name);
+                    if let Some(m) = class.methods.iter().find(getter) {
+                        return dyn_call(ctx, Some(&m.0), &[obj]);
+                    }
                 }
             }
         }
         let area = if !is_nullish(obj) && e.heap.is_dyn(obj) {
             Some(obj)
         } else if matches!(kind, ValueKind::Object(_) | ValueKind::Array)
-            && !class_has_member(prog, e.first_class, kind, &name)
+            && !class_has_member(prog, e.first_class, kind, name)
         {
             e.heap.ext_area(obj)
         } else {
@@ -1259,7 +1313,7 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
         };
         if let Some(d) = area {
             if let Some(tsl_runtime::DynProp::Accessor { get, .. }) =
-                e.heap.shapes().prop(tsl_runtime::dyn_shape(d), &name)
+                e.heap.shapes().prop(tsl_runtime::dyn_shape(d), name)
             {
                 return match get {
                     Some(g) => {
@@ -1276,7 +1330,7 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
             }
         }
         let e = env(ctx);
-        match crate::dynamic::dyn_get(e.heap, prog, e.first_class, obj, &name, u32::MAX) {
+        match crate::dynamic::dyn_get(e.heap, prog, e.first_class, obj, name, u32::MAX) {
             Ok(v) => v,
             Err(err) => {
                 raise(ctx, err);
@@ -1575,6 +1629,19 @@ pub(crate) unsafe fn call_iface_dyn(ctx: *mut VmCtx, iface: u32, method: u32, ar
                 dyn_assign_named(ctx, args[0], prop, v);
             }
             return 0;
+        }
+        // (The callee gets the arguments of a rest parameter one by one, and
+        // makes an array of its own type of them.)
+        if let Some(rest) = m.rest.then(|| all.pop()).flatten() {
+            let tag = tsl_runtime::array_prim(rest);
+            for i in 0..tsl_runtime::array_len(rest) as i64 {
+                let v = tsl_runtime::array_get(rest, i).unwrap_or(0);
+                all.push(if tag == tsl_runtime::PRIM_REF {
+                    v
+                } else {
+                    e.heap.alloc_prim(tag, v)
+                });
+            }
         }
         let r = dyn_call(ctx, Some(&m.name), &all);
         convert(ctx, r, &m.name)

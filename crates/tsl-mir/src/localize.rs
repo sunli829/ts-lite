@@ -646,6 +646,7 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::F64),
                 rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };
@@ -729,6 +730,7 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::Bool),
                 rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };

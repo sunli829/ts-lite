@@ -399,7 +399,7 @@ fn resolve_limit(
 fn narrow_one_loop(f: &mut Function) -> bool {
     let n_blocks = f.blocks.len();
     let n_vars = f.vars.len();
-    if n_blocks < 2 || n_vars == 0 {
+    if n_blocks < 2 || n_vars == 0 || !cfg::goes_back(f) {
         return false;
     }
 
@@ -1236,7 +1236,7 @@ impl Guards<'_> {
 fn version_one_loop(f: &mut Function, cold: &mut HashSet<usize>) -> bool {
     let n_blocks = f.blocks.len();
     let n_vars = f.vars.len();
-    if n_blocks < 2 || n_vars == 0 {
+    if n_blocks < 2 || n_vars == 0 || !cfg::goes_back(f) {
         return false;
     }
     let preds = cfg::preds(f, false);
@@ -1872,6 +1872,7 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::F64),
                 rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };
@@ -1974,6 +1975,7 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Void,
                 rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };

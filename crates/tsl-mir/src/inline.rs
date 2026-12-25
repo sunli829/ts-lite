@@ -557,7 +557,7 @@ fn param_copy(f: &Function, dst: Var, src: Var) -> Inst {
 }
 
 /// `inst` with its variables renamed.
-fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
+pub(crate) fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
     let mut i = inst.clone();
     if let Some(d) = i.def_mut() {
         *d = m(*d);
@@ -685,7 +685,7 @@ fn cold_blocks(f: &Function) -> Vec<bool> {
                 Terminator::Throw(_) => true,
                 Terminator::Return(_) | Terminator::Unreachable => false,
                 Terminator::Jump(_) | Terminator::Branch { .. } => {
-                    block.term.successors().into_iter().all(|t| cold[t])
+                    block.term.successors().all(|t| cold[t])
                 }
             };
             if now {

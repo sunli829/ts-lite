@@ -34,6 +34,12 @@ pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(usize, &T) -> R + Sync) 
     })
 }
 
+/// What `work` returns for each of `items`, each a lot of work.
+pub fn map_large<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let len = if items.len() > 1 { MIN_FUNCS } else { 0 };
+    run(len, items.iter().collect(), |_, x| vec![work(x)])
+}
+
 /// What `work` returns for each of `items`, which it may change, given with
 /// its index.
 pub fn map_mut<T: Send, R: Send>(

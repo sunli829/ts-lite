@@ -135,7 +135,7 @@ fn int_version(f: &Function, ps: &[Var]) -> Function {
 /// Whether each block lies on a cycle (exception edges included).
 fn in_loop(f: &Function) -> Vec<bool> {
     let succs = |b: usize| {
-        let mut s = f.blocks[b].term.successors();
+        let mut s: Vec<usize> = f.blocks[b].term.successors().collect();
         if let Some((h, _)) = f.blocks[b].handler {
             s.push(h.0 as usize);
         }

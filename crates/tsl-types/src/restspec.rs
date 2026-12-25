@@ -179,7 +179,10 @@ fn labeled(label: ast::Ident, stmts: Vec<ast::Stmt>, span: Span) -> ast::Stmt {
         kind: ast::StmtKind::Labeled {
             label,
             body: Box::new(ast::Stmt {
-                kind: ast::StmtKind::Block(ast::Block { stmts, span }),
+                kind: ast::StmtKind::Block(ast::Block {
+                    stmts: stmts.into(),
+                    span,
+                }),
                 span,
             }),
         },
@@ -215,7 +218,12 @@ impl Jumps<'_> {
         };
         let boxed = |b: &ast::Stmt, brk, cont| Box::new(self.stmt(b, brk, cont));
         let block = |b: &ast::Block, brk, cont| ast::Block {
-            stmts: b.stmts.iter().map(|s| self.stmt(s, brk, cont)).collect(),
+            stmts: b
+                .stmts
+                .iter()
+                .map(|s| self.stmt(s, brk, cont))
+                .collect::<Vec<_>>()
+                .into(),
             span: b.span,
         };
         let kind = match &s.kind {

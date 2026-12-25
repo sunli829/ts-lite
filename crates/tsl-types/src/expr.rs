@@ -223,7 +223,8 @@ impl Checker<'_> {
                     stmts: vec![ast::Stmt {
                         kind: ast::StmtKind::Expr(assign),
                         span,
-                    }],
+                    }]
+                    .into(),
                     span,
                 }),
                 is_arrow: true,
@@ -675,7 +676,8 @@ impl Checker<'_> {
                 stmts: vec![ast::Stmt {
                     kind: ast::StmtKind::Expr(call),
                     span,
-                }],
+                }]
+                .into(),
                 span,
             })
         } else {
@@ -2046,7 +2048,8 @@ impl Checker<'_> {
                 stmts: vec![ast::Stmt {
                     kind: ast::StmtKind::Expr(call),
                     span,
-                }],
+                }]
+                .into(),
                 span,
             })
         } else {
@@ -2727,7 +2730,8 @@ impl Checker<'_> {
                 stmts: vec![ast::Stmt {
                     kind: ast::StmtKind::Expr(call),
                     span,
-                }],
+                }]
+                .into(),
                 span,
             })
         } else {
@@ -5061,11 +5065,22 @@ impl Checker<'_> {
                 span,
             );
         }
-        let tag_of = self.type_of(x, span);
-        let lit = mk(ExprKind::Const(Const::Str(tag.into())), Ty::Str, span);
+        let tag_of = self.type_of(x.clone(), span);
         if let Some(t) = const_str(&tag_of) {
             return constant(tag_of.clone(), t == tag);
         }
+        let known = hir::TypeOfTag::ALL.into_iter().find(|t| t.name() == tag);
+        if let Some(t) = known.filter(|_| x.ty.is_dynamic() || x.ty.is_union()) {
+            return mk(
+                ExprKind::TypeTest {
+                    expr: Box::new(x),
+                    test: hir::TypeTest::TypeOf(t),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        let lit = mk(ExprKind::Const(Const::Str(tag.into())), Ty::Str, span);
         mk(
             ExprKind::Compare {
                 op: hir::CmpOp::Eq,
@@ -6057,6 +6072,31 @@ impl Checker<'_> {
         let opened_before = self.opened_ifaces.len();
         let value = || mk(ExprKind::Load(Place::Local(hir::LocalId(0))), Ty::Any, span);
         let adapter = self.any_fn_adapter(value(), fty);
+        // (A function made as one of the type is itself.)
+        let same = mk(
+            ExprKind::Seq {
+                stmts: Vec::new(),
+                value: Box::new(value()),
+            },
+            fty,
+            span,
+        );
+        let adapter = mk(
+            ExprKind::Cond {
+                cond: Box::new(mk(
+                    ExprKind::TypeTest {
+                        expr: Box::new(value()),
+                        test: hir::TypeTest::FnType(fty),
+                    },
+                    Ty::Bool,
+                    span,
+                )),
+                then: Box::new(same),
+                else_: Box::new(adapter),
+            },
+            fty,
+            span,
+        );
         let result = if rest == Ty::Never {
             adapter
         } else {
@@ -11258,7 +11298,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
-        let decl = self.class_decl(g.owner).clone();
+        let decl = self.class_decl(g.owner);
         let m = &decl.methods[g.mi];
         self.check_access(ctx, g.access, g.owner, &m.name.name, span);
         let sig = crate::generics::GenericSig {

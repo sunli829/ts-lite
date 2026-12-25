@@ -4,7 +4,7 @@ use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, SourceMap};
 use tsl_hir::{HostSig, Ty};
 
 /// An exported function of a compiled module.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportInfo {
     pub name: String,
     pub func: u32,
@@ -48,6 +48,39 @@ pub struct Project {
     /// The embedder's modules for imported files that are not TypeScript
     /// (assets: `import icon from "./icon.svg"`), as a bundler gives them.
     pub file_modules: FileModules,
+    /// Told what a compilation reads (see [`Inputs`]).
+    pub inputs: Inputs,
+}
+
+/// What a compilation read from disk, for a cache of its result to tell
+/// whether it is still right: recorded when there is a list.
+#[derive(Clone, Debug, Default)]
+pub struct Inputs(pub Option<std::sync::Arc<std::sync::Mutex<Vec<Input>>>>);
+
+/// See [`Inputs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// A file of this path had this text (or [`Project::file_modules`] gave
+    /// this for it).
+    Read(String, String),
+    /// There was no file of this path.
+    Missing(String),
+}
+
+impl Inputs {
+    fn add(&self, input: impl FnOnce() -> Input) {
+        if let Some(list) = &self.0 {
+            list.lock().expect("the inputs").push(input());
+        }
+    }
+
+    fn is_file(&self, path: &str) -> bool {
+        let found = std::path::Path::new(path).is_file();
+        if !found {
+            self.add(|| Input::Missing(path.to_owned()));
+        }
+        found
+    }
 }
 
 /// The [`Project::file_modules`]: given an imported file's resolved path,
@@ -225,7 +258,7 @@ fn parse_with_prelude(
     sources: &mut SourceMap,
     file: FileId,
     project: &Project,
-) -> (tsl_syntax::ast::Module, Diagnostics) {
+) -> (tsl_syntax::ast::Module, Vec<Link>, Diagnostics) {
     let mut diags = Diagnostics::new();
     let root = sources.file(file).name.clone();
     let jsx = project.jsx_import_source.as_deref();
@@ -250,6 +283,8 @@ fn parse_with_prelude(
         jsx_import_source: project.jsx_import_source.clone(),
         transforms: project.transforms.clone(),
         file_modules: project.file_modules.clone(),
+        inputs: project.inputs.clone(),
+        links: Vec::new(),
     };
     // The global files first: their ambient modules may be imported.
     let mut globals = loader.load_globals(sources, &project.global_files, &mut diags);
@@ -315,7 +350,65 @@ fn parse_with_prelude(
         merged.narrowing_fns.extend(m.narrowing_fns);
     }
     merged.file = file;
-    (merged, diags)
+    (merged, loader.links, diags)
+}
+
+/// What an import (or `export ... from`) names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The importing module, by its name in the [`SourceMap`].
+    pub from: String,
+    /// The specifier as written.
+    pub specifier: String,
+    /// The module it names, the same way.
+    pub to: String,
+}
+
+/// The modules of a program checked with [`check_modules`].
+#[derive(Debug, Clone)]
+pub struct Modules {
+    /// The program's own files, the root first, then those it imports.
+    /// (Not the modules the embedder registered, imported by their names.)
+    pub files: Vec<FileId>,
+    /// The imports between all modules.
+    pub links: Vec<Link>,
+    pub warnings: Diagnostics,
+}
+
+/// Type-checks a file of a project as [`compile_project`] does and returns
+/// the modules of the program, for a tool that compiles their sources by
+/// itself (`tsl-js`).
+pub fn check_modules(
+    sources: &mut SourceMap,
+    file: FileId,
+    hosts: &[HostSig],
+    project: &Project,
+) -> Result<Modules, Diagnostics> {
+    let (module, links, mut diags) = parse_with_prelude(sources, file, project);
+    if diags.has_errors() {
+        return Err(diags);
+    }
+    let (_, type_diags) = tsl_types::check(&module, hosts);
+    diags.extend(type_diags);
+    apply_allows(sources, &mut diags);
+    if diags.has_errors() {
+        return Err(diags);
+    }
+    let mut files = vec![file];
+    for link in &links {
+        let own = link.to != link.specifier;
+        let id = (0..sources.len())
+            .map(|i| FileId(i as u32))
+            .find(|f| sources.file(*f).name == link.to);
+        if let Some(id) = id.filter(|id| own && !files.contains(id)) {
+            files.push(id);
+        }
+    }
+    Ok(Modules {
+        files,
+        links,
+        warnings: diags,
+    })
 }
 
 /// Loads the TS files imported (transitively) by a module.
@@ -342,6 +435,10 @@ struct Loader {
     transforms: Transforms,
     /// See [`Project::file_modules`].
     file_modules: FileModules,
+    /// See [`Project::inputs`].
+    inputs: Inputs,
+    /// The imports resolved so far.
+    links: Vec<Link>,
 }
 
 impl Loader {
@@ -401,7 +498,7 @@ impl Loader {
                 || source == "."
                 || source == "..";
             let file_target = if relative {
-                Some(existing_module(&resolve_path(path, source)))
+                Some(existing_module(&resolve_path(path, source), &self.inputs))
             } else if source.starts_with("host:") || source.starts_with("native:") {
                 continue;
             } else if let Some(ns) = self.ambient_module(source, false) {
@@ -429,6 +526,11 @@ impl Loader {
                     None => continue,
                 }
             };
+            self.links.push(Link {
+                from: path.to_owned(),
+                specifier: source.to_owned(),
+                to: target.clone(),
+            });
             if let Some((_, ns)) = self.loaded.iter().find(|(p, _)| *p == target) {
                 *module_ns = Some(ns.clone());
                 continue;
@@ -442,9 +544,12 @@ impl Loader {
             };
             let file = match existing {
                 Some(f) => f,
-                None if given.is_some() => sources.add(target.clone(), given.unwrap_or_default()),
-                None => match std::fs::read_to_string(&target) {
-                    Ok(text) => sources.add(target.clone(), text),
+                None => match given.map_or_else(|| std::fs::read_to_string(&target), Ok) {
+                    Ok(text) => {
+                        self.inputs
+                            .add(|| Input::Read(target.clone(), text.clone()));
+                        sources.add(target.clone(), text)
+                    }
                     // Reported by the checker ("cannot find module").
                     Err(_) => continue,
                 },
@@ -503,7 +608,7 @@ impl Loader {
         matches.into_iter().find_map(|(_, sub, targets)| {
             targets
                 .iter()
-                .find_map(|t| existing_module(&t.replacen('*', sub, 1)))
+                .find_map(|t| existing_module(&t.replacen('*', sub, 1), &self.inputs))
         })
     }
 
@@ -548,7 +653,10 @@ impl Loader {
             }
             let id = match registered {
                 Some(id) => id,
-                None => sources.add(path.clone(), text),
+                None => {
+                    self.inputs.add(|| Input::Read(path.clone(), text.clone()));
+                    sources.add(path.clone(), text)
+                }
             };
             self.files.push(id);
             let text = sources.file(id).text.clone();
@@ -625,8 +733,8 @@ fn resolve_file(from: &str, spec: &str) -> String {
 /// The module file `path` names, as tsc looks for it: itself (a TS or JSON
 /// file), or with the extension `.ts` (as [`resolve_path`] adds) replaced
 /// by `.tsx` or `.d.ts`, or the `index` file of the directory of that name.
-fn existing_module(path: &str) -> Option<String> {
-    let is_file = |p: &str| std::path::Path::new(p).is_file();
+fn existing_module(path: &str, inputs: &Inputs) -> Option<String> {
+    let is_file = |p: &str| inputs.is_file(p);
     // Other files (assets) are modules only by ambient declarations.
     if [".ts", ".tsx", ".mts", ".cts", ".json"]
         .iter()
@@ -1296,7 +1404,7 @@ pub fn check_project(
     hosts: &[HostSig],
     project: &Project,
 ) -> Diagnostics {
-    let (module, mut diags) = parse_with_prelude(sources, file, project);
+    let (module, _, mut diags) = parse_with_prelude(sources, file, project);
     if diags.has_errors() {
         return diags;
     }
@@ -1448,7 +1556,7 @@ pub fn compile_project(
     project: &Project,
 ) -> Result<Compiled, Diagnostics> {
     let mut t = Timings::new();
-    let (module, mut diags) = parse_with_prelude(sources, file, project);
+    let (module, _, mut diags) = parse_with_prelude(sources, file, project);
     t.lap("parse");
     // (The files, for the places the timings name.)
     if t.0.is_some() {
@@ -1468,19 +1576,26 @@ pub fn compile_project(
     }
     let mut mir = tsl_mir::lower_program_with_sources(&hir, Some(sources));
     t.lap("lower");
-    let roots: Vec<tsl_mir::FuncId> = hir
+    let mut roots: Vec<tsl_mir::FuncId> = hir
         .exports
         .iter()
         .map(|e| tsl_mir::FuncId(e.func.0))
         .collect();
-    let stripped = tsl_mir::strip_unreachable_functions(&mut mir, &roots);
-    if tsl_diagnostics::timing::enabled() {
-        eprintln!("timing {stripped} unreachable functions stripped");
-    }
-    t.lap("strip_unreachable_functions");
+    let drop_unreachable = |mir: &mut tsl_mir::Program, roots: &mut [tsl_mir::FuncId]| {
+        let dropped = tsl_mir::drop_unreachable_functions(mir, roots);
+        if tsl_diagnostics::timing::enabled() {
+            let left = mir.funcs.len();
+            eprintln!("timing {dropped} unreachable functions dropped, {left} left");
+        }
+    };
+    drop_unreachable(&mut mir, &mut roots);
+    t.lap("drop_unreachable_functions");
     t.functions(&mir, "lowered");
     tsl_mir::insert_null_checks(&mut mir);
     t.lap("insert_null_checks");
+    // (Before the others: they lose which fields code assigns.)
+    tsl_mir::resolve_flows(&mut mir, &roots);
+    t.lap("resolve_flows");
     tsl_mir::devirtualize_interfaces(&mut mir);
     t.lap("devirtualize_interfaces");
     tsl_mir::eliminate_bounds_checks_dataflow(&mut mir);
@@ -1526,7 +1641,11 @@ pub fn compile_project(
     t.lap("insert_null_checks 2");
     tsl_mir::merge_blocks(&mut mir);
     t.lap("merge_blocks");
+    // (Those inlined everywhere.)
+    drop_unreachable(&mut mir, &mut roots);
+    t.lap("drop_unreachable_functions 2");
     t.functions(&mir, "optimized");
+    tsl_mir::census::report(&mir);
     let bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,
         Err(e) => {
@@ -1538,11 +1657,12 @@ pub fn compile_project(
     let exports = hir
         .exports
         .iter()
-        .map(|e| {
+        .zip(roots)
+        .map(|(e, root)| {
             let f = hir.func(e.func);
             ExportInfo {
                 name: e.name.clone(),
-                func: e.func.0,
+                func: root.0,
                 params: f.param_types().collect(),
                 ret: f.ret,
             }

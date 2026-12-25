@@ -215,3 +215,39 @@ fn threads_do_not_change_the_program() {
     let alone = tsl_mir::par::alone(compile).to_bytes().unwrap();
     assert!(threads == alone);
 }
+
+/// The types of exports come back: a recursive alias, a host class (this
+/// VM's own), a plain one.
+#[test]
+fn exported_types_come_back() {
+    struct Counter(f64);
+    let vm = || {
+        let mut vm = Vm::new();
+        vm.register_module(
+            ts_lite::HostModule::new("host:c").class(
+                ts_lite::HostClass::<Counter>::new("Counter")
+                    .constructor(|n: f64| Counter(n))
+                    .method("get", |c: &mut Counter| c.0),
+            ),
+        )
+        .unwrap();
+        vm
+    };
+    let source = r#"
+import { Counter } from "host:c";
+type Tree = string | Tree[];
+export function depth(t: Tree): number {
+  return typeof t === "string" ? 0 : 1 + Math.max(0, ...t.map(depth));
+}
+export function make(n: number): Counter { return new Counter(n); }
+export function run(name: string | null): number { return make(depth([["a"], "b"])).get(); }
+"#;
+    let bytes = vm().compile("t.ts", source).unwrap().to_bytes().unwrap();
+    let mut b = vm();
+    b.load_bytes(&bytes).unwrap();
+    let run = b.get_func::<(Option<String>,), f64>("run").unwrap();
+    assert_eq!(run.call(&mut b, (None,)).unwrap(), 2.0);
+    assert!(b
+        .get_func::<(f64,), ts_lite::HostRef<Counter>>("make")
+        .is_ok());
+}

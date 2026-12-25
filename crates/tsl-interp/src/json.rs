@@ -5,30 +5,66 @@
 use tsl_bytecode::Program;
 use tsl_mir::{ClassKind, ElemKind, PrimKind, TypeDesc};
 use tsl_runtime::{
-    array_get, array_len, array_prim, dict_get, num, str_ref, ErrorKind, Heap, Intrinsic, Raw,
-    RuntimeError, StrBuilder, Units, ValueKind, NULL, PRIM_REF,
+    array_get, array_len, array_prim, num, str_ref, ErrorKind, Heap, Intrinsic, Raw, RuntimeError,
+    StrBuilder, Units, ValueKind, NULL, PRIM_REF,
 };
 
 use crate::field;
+use crate::read::{own_fields, Own};
 
 /// A string as a JSON string literal; unpaired surrogates are escaped.
 fn quote(s: Units<'_>, out: &mut String) {
+    if let Units::One(b) = s {
+        if let Some(text) = plain(b) {
+            out.push('"');
+            out.push_str(text);
+            out.push('"');
+            return;
+        }
+    }
     out.push('"');
     for c in char::decode_utf16(s.iter()) {
         match c {
-            Ok('"') => out.push_str("\\\""),
-            Ok('\\') => out.push_str("\\\\"),
-            Ok('\n') => out.push_str("\\n"),
-            Ok('\r') => out.push_str("\\r"),
-            Ok('\t') => out.push_str("\\t"),
-            Ok('\u{8}') => out.push_str("\\b"),
-            Ok('\u{c}') => out.push_str("\\f"),
-            Ok(c) if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            Ok(c) => out.push(c),
+            Ok(c) => escaped(c, out),
             Err(e) => out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate())),
         }
     }
     out.push('"');
+}
+
+/// `quote` of a property name.
+fn quote_str(s: &str, out: &mut String) {
+    out.push('"');
+    match plain(s.as_bytes()) {
+        Some(text) => out.push_str(text),
+        None => s.chars().for_each(|c| escaped(c, out)),
+    }
+    out.push('"');
+}
+
+/// `b` as text, if it is ASCII that needs no escapes.
+fn plain(b: &[u8]) -> Option<&str> {
+    if b.iter()
+        .all(|c| (0x20..0x7f).contains(c) && !matches!(c, b'"' | b'\\'))
+    {
+        std::str::from_utf8(b).ok()
+    } else {
+        None
+    }
+}
+
+fn escaped(c: char, out: &mut String) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+        c => out.push(c),
+    }
 }
 
 fn number(x: f64, out: &mut String) {
@@ -56,7 +92,7 @@ fn prim(k: u8, raw: Raw, out: &mut String) {
 }
 
 struct Writer<'a> {
-    heap: &'a mut Heap,
+    heap: &'a Heap,
     prog: &'a Program,
     first_class: u32,
     indent: String,
@@ -135,7 +171,7 @@ impl Writer<'_> {
             match kind {
                 ValueKind::Undefined => return Ok(false),
                 ValueKind::Null => out.push_str("null"),
-                ValueKind::Str => quote(self.heap.units(raw), out),
+                ValueKind::Str => tsl_runtime::with_units(raw, |u| quote(u, out)),
                 ValueKind::Prim(k) => prim(k, field::<u64>(raw, 8), out),
                 ValueKind::Array => {
                     self.enter(raw)?;
@@ -164,198 +200,132 @@ impl Writer<'_> {
                     out.push(']');
                     self.stack.pop();
                 }
-                ValueKind::Object(t) => {
-                    let mut fields: Vec<(String, ElemKind, Raw)> = Vec::new();
-                    let mut tuple = false;
-                    if self.heap.is_dyn(raw) {
-                        let shape = tsl_runtime::dyn_shape(raw);
-                        let slots = tsl_runtime::dyn_slots(raw);
-                        let keys: Vec<String> = self.heap.shapes().keys(shape).to_vec();
-                        for (i, k) in keys.into_iter().enumerate() {
-                            fields.push((
-                                k,
-                                ElemKind::Ref,
-                                array_get(slots, i as i64).unwrap_or(0),
-                            ));
+                ValueKind::Object(_) => {
+                    let start = out.len();
+                    let heap = self.heap;
+                    let (prog, first_class) = (self.prog, self.first_class);
+                    let mut failed = None;
+                    // Written as an object, which is right for nearly all.
+                    self.enter(raw)?;
+                    out.push('{');
+                    let mut n = 0;
+                    let own = if let Some(allowed) = self.allowlist.take() {
+                        let mut fields: Vec<(String, ElemKind, Raw)> = Vec::new();
+                        let own = own_fields(heap, prog, first_class, raw, &mut |k, elem, v| {
+                            fields.push((k.to_owned(), elem, v));
+                        });
+                        let picked: Vec<_> = if own == Own::Tuple {
+                            fields.iter().collect()
+                        } else {
+                            allowed
+                                .iter()
+                                .filter_map(|ak| fields.iter().find(|(k, _, _)| k == ak))
+                                .collect()
+                        };
+                        self.allowlist = Some(allowed);
+                        for (k, elem, v) in picked {
+                            if failed.is_none() {
+                                failed = self
+                                    .member(own == Own::Tuple, &mut n, k, *elem, *v, depth, out)
+                                    .err();
+                            }
                         }
-                    } else if self.heap.is_dict(raw) {
-                        let keys = self.heap.dict_keys(raw);
-                        let vp = tsl_runtime::dict_value_prim(raw);
-                        for i in 0..array_len(keys) as i64 {
-                            let k = array_get(keys, i).unwrap_or(0);
-                            let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
-                            let k = str_ref(k).into_owned();
-                            let elem = match vp {
-                                0 => ElemKind::F64,
-                                1 => ElemKind::F32,
-                                2 => ElemKind::I32,
-                                3 => ElemKind::I64,
-                                4 => ElemKind::U8,
-                                5 => ElemKind::Bool,
-                                _ => ElemKind::Ref,
-                            };
-                            fields.push((k, elem, v));
-                        }
-                    } else if t >= self.first_class
-                        && ((t - self.first_class) as usize) < self.prog.classes.len()
-                    {
-                        let class = &self.prog.classes[(t - self.first_class) as usize];
-                        if class.kind == ClassKind::ClassValue {
+                        own
+                    } else {
+                        let tuple = self.is_tuple(raw);
+                        own_fields(heap, prog, first_class, raw, &mut |k, elem, v| {
+                            if failed.is_none() {
+                                failed = self.member(tuple, &mut n, k, elem, v, depth, out).err();
+                            }
+                        })
+                    };
+                    self.stack.pop();
+                    if let Some(e) = failed {
+                        return Err(e);
+                    }
+                    match own {
+                        Own::Object | Own::Tuple => {}
+                        Own::Other => {
+                            out.truncate(start);
                             return Ok(false);
                         }
-                        // `bigint` values (also in a typed array) cannot be
-                        // serialized, as in JavaScript.
-                        if class.kind == ClassKind::BigInt
-                            || matches!(class.kind, ClassKind::TypedArray(k) if k.is_bigint())
-                        {
+                        Own::BigInt => {
                             return Err(RuntimeError::new(
                                 ErrorKind::TypeError,
                                 "Do not know how to serialize a BigInt",
                             ));
                         }
-                        // A tuple (type `[A, B]`, fields `0`, `1`, ...).
-                        tuple = class.kind == ClassKind::Tuple;
-                        let read =
-                            |name: &str| {
-                                class.fields.iter().find(|f| f.0 == name).map(
-                                    |(_, off, elem, _)| {
-                                        let off = *off as u16;
-                                        if elem.is_ref() {
-                                            tsl_runtime::read_ref_field(raw, off)
-                                        } else if elem.size() == 4 {
-                                            field::<u32>(raw, off) as Raw
-                                        } else {
-                                            field::<u64>(raw, off)
-                                        }
-                                    },
-                                )
-                            };
-                        // A typed array: its elements under `"0"`, `"1"`, ...
-                        if let ClassKind::TypedArray(kind) = class.kind {
-                            if let (Some(bytes), Some(offset), Some(len)) =
-                                (read("__bytes"), read("__offset"), read("__len"))
-                            {
-                                let values = tsl_runtime::bytes::typed_array_values(
-                                    kind,
-                                    bytes,
-                                    offset as u32,
-                                    len as u32,
-                                );
-                                for (i, x) in values.into_iter().enumerate() {
-                                    fields.push((i.to_string(), ElemKind::F64, x.to_bits()));
-                                }
-                            }
-                        }
-                        // A `RegExp`, `ArrayBuffer` or `DataView` has no own
-                        // enumerable properties (nor, besides its elements, a
-                        // typed array).
-                        let fields_of = if matches!(
-                            class.kind,
-                            ClassKind::RegExp
-                                | ClassKind::ArrayBuffer
-                                | ClassKind::DataView
-                                | ClassKind::TypedArray(_)
-                        ) {
-                            &[][..]
-                        } else {
-                            &class.fields[..]
-                        };
-                        for (name, off, elem, _) in fields_of {
-                            // ES private fields and hidden method fields.
-                            if tsl_bytecode::is_hidden_field(name) {
-                                continue;
-                            }
-                            let off = *off as u16;
-                            let v = if elem.is_ref() {
-                                tsl_runtime::read_ref_field(raw, off)
-                            } else {
-                                match elem.size() {
-                                    1 => field::<u8>(raw, off) as Raw,
-                                    4 => field::<u32>(raw, off) as Raw,
-                                    _ => field::<u64>(raw, off),
-                                }
-                            };
-                            fields.push((name.clone(), *elem, v));
-                        }
-                        // Then the enumerable data properties of its dynamic
-                        // area (design doc 11.17: `const o: any = {};
-                        // o.k = v`), in the order they were added.
-                        if let Some(d) = self.heap.ext_area(raw) {
-                            for (name, p) in self.heap.dyn_props(d, false) {
-                                if !matches!(p, tsl_runtime::DynProp::Data(_))
-                                    || fields.iter().any(|f| f.0 == name)
-                                {
-                                    continue;
-                                }
-                                let v = self.heap.dyn_slot_value(d, &name).unwrap_or(0);
-                                fields.push((name, ElemKind::Ref, v));
-                            }
-                        }
-                    } else {
-                        return Ok(false);
                     }
-                    self.enter(raw)?;
-                    if tuple {
-                        fields.sort_by_key(|f| f.0.parse::<usize>().unwrap_or(usize::MAX));
-                        out.push('[');
-                        let n = fields.len();
-                        for (i, (_, elem, v)) in fields.into_iter().enumerate() {
-                            if i > 0 {
-                                out.push(',');
-                            }
-                            self.newline(depth + 1, out);
-                            // Values JSON leaves out are `null` in arrays.
-                            if !self.elem(elem, v, depth + 1, out)? {
-                                out.push_str("null");
-                            }
-                        }
-                        if n > 0 {
-                            self.newline(depth, out);
-                        }
-                        out.push(']');
-                        self.stack.pop();
-                        return Ok(true);
-                    }
-                    out.push('{');
-                    let mut first = true;
-                    let ordered: Vec<(String, ElemKind, Raw)> =
-                        if let Some(allowed) = &self.allowlist {
-                            let mut picked = Vec::new();
-                            for ak in allowed {
-                                if let Some(f) = fields.iter().find(|(k, _, _)| k == ak) {
-                                    picked.push(f.clone());
-                                }
-                            }
-                            picked
-                        } else {
-                            fields
-                        };
-                    for (k, elem, v) in ordered {
-                        let mark = out.len();
-                        if !first {
-                            out.push(',');
-                        }
-                        self.newline(depth + 1, out);
-                        quote(StrBuilder::from(k.as_str()).units(), out);
-                        out.push(':');
-                        if !self.indent.is_empty() {
-                            out.push(' ');
-                        }
-                        if self.elem(elem, v, depth + 1, out)? {
-                            first = false;
-                        } else {
-                            out.truncate(mark);
-                        }
-                    }
-                    if !first {
+                    if n > 0 {
                         self.newline(depth, out);
                     }
-                    out.push('}');
-                    self.stack.pop();
+                    if own == Own::Tuple {
+                        out.replace_range(start..start + 1, "[");
+                        out.push(']');
+                    } else {
+                        out.push('}');
+                    }
                 }
             }
             Ok(true)
         }
+    }
+
+    /// Whether `raw`, an object, is a tuple.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live object of the heap.
+    unsafe fn is_tuple(&self, raw: Raw) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let ValueKind::Object(t) = (unsafe { self.heap.kind_of(raw) }) else {
+            return false;
+        };
+        t.checked_sub(self.first_class)
+            .and_then(|i| self.prog.classes.get(i as usize))
+            .is_some_and(|c| c.kind == ClassKind::Tuple)
+    }
+
+    /// Writes property `k` (an element of a tuple: without its name), after
+    /// the `n` before it. An object leaves out what has no JSON form; an
+    /// array has `null` there.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Writer::elem`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn member(
+        &mut self,
+        tuple: bool,
+        n: &mut usize,
+        k: &str,
+        elem: ElemKind,
+        v: Raw,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), RuntimeError> {
+        let mark = out.len();
+        if *n > 0 {
+            out.push(',');
+        }
+        self.newline(depth + 1, out);
+        if !tuple {
+            quote_str(k, out);
+            out.push(':');
+            if !self.indent.is_empty() {
+                out.push(' ');
+            }
+        }
+        // SAFETY: guaranteed by the caller.
+        if unsafe { self.elem(elem, v, depth + 1, out)? } {
+            *n += 1;
+        } else if tuple {
+            out.push_str("null");
+            *n += 1;
+        } else {
+            out.truncate(mark);
+        }
+        Ok(())
     }
 
     fn enter(&mut self, raw: Raw) -> Result<(), RuntimeError> {
@@ -1171,7 +1141,7 @@ pub(crate) unsafe fn program_intrinsic(
                     Some(list)
                 });
                 let mut w = Writer {
-                    heap: &mut *heap,
+                    heap: &*heap,
                     prog,
                     first_class,
                     indent,
@@ -1366,18 +1336,10 @@ pub(crate) unsafe fn program_intrinsic(
                 // The enumerable properties of a dynamic area (accessors by
                 // their names, not those marked hidden).
                 let area_keys = |heap: &mut Heap, d: Raw, keys: &mut Vec<String>| {
-                    let all = heap.shapes().keys(tsl_runtime::dyn_shape(d)).to_vec();
-                    for k in &all {
-                        if k.starts_with(tsl_runtime::HIDDEN_KEY) {
-                            continue;
-                        }
-                        let name = k
-                            .strip_prefix(tsl_runtime::GETTER_KEY)
-                            .or_else(|| k.strip_prefix(tsl_runtime::SETTER_KEY))
-                            .unwrap_or(k);
-                        let hidden = format!("{}{name}", tsl_runtime::HIDDEN_KEY);
-                        if !all.contains(&hidden) && !keys.iter().any(|x| x == name) {
-                            keys.push(name.to_string());
+                    let had = keys.len();
+                    for (name, _) in heap.dyn_props(d, false) {
+                        if !keys[..had].contains(&name) {
+                            keys.push(name);
                         }
                     }
                 };

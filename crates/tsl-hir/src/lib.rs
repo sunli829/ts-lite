@@ -7,7 +7,7 @@
 mod ty;
 
 use tsl_diagnostics::Span;
-pub use ty::{ClassUid, Lit, Ty, TyKind};
+pub use ty::{ClassUid, Lit, Ty, TyKind, TypeTable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FuncId(pub u32);
@@ -35,9 +35,10 @@ pub struct Iface {
     pub ty: Ty,
     pub fields: Vec<Field>,
     pub methods: Vec<String>,
-    /// By method: its parameter types (without `this`) and return type,
-    /// for values without an itable (members reached by name).
-    pub method_sigs: Vec<(Vec<Ty>, Ty)>,
+    /// By method: its parameter types (without `this`), its return type and
+    /// whether its last parameter is a rest parameter, for values without
+    /// an itable (members reached by name).
+    pub method_sigs: Vec<(Vec<Ty>, Ty, bool)>,
     /// Values whose class has no itable for it may be used through it
     /// (an `as` gave an object the type without all of its members,
     /// design doc 11.17): its members are then reached by name, and a
@@ -217,7 +218,7 @@ pub struct Field {
 }
 
 /// The signature of a function provided by the Rust host.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSig {
     /// The module that provides the function (imported with `import`), or
     /// `None` for a global function.
@@ -229,13 +230,11 @@ pub struct HostSig {
     /// When `Some`, this host module is private and may only be imported by
     /// the listed virtual TypeScript module names (typically the TS wrapper
     /// modules bundled in the same extension).
-    #[serde(default)]
     pub allowed_importers: Option<Vec<String>>,
     /// When `Some`, calling this function is the backend primitive `prim`:
     /// the call compiles to that instruction instead of a host call (design
     /// doc 11.13, stage 2a-3). The host still implements the function, for
     /// uses as a value.
-    #[serde(default)]
     pub prim: Option<Prim>,
 }
 
@@ -326,6 +325,9 @@ pub struct Program {
     pub ifaces: Vec<Iface>,
     pub itables: Vec<ITable>,
     pub globals: Vec<Global>,
+    /// The methods with a rest parameter: calls through `any` pass the
+    /// arguments from its position on as its array.
+    pub rest_methods: Vec<FuncId>,
     /// Runs the module's top-level statements.
     pub init: FuncId,
     pub exports: Vec<Export>,
@@ -503,6 +505,12 @@ pub enum TypeTest {
     /// of objects), not numbers or booleans stored as they are.
     RefArray,
     Function,
+    /// `typeof` gives this.
+    TypeOf(TypeOfTag),
+    /// A closure whose type, where it was made, is this function type: it
+    /// can be called as one (another function's arguments and result need
+    /// conversions, unless the types agree in ways not looked into).
+    FnType(Ty),
     /// An instance of the class or a subclass.
     Class(ClassId),
     /// Any object that is not a string, array or function (`typeof` is
@@ -511,6 +519,29 @@ pub enum TypeTest {
     /// A value of the interface (a class instance, string or array that
     /// has an itable for it).
     Iface(IfaceId),
+}
+
+/// What `typeof` gives for values no other [`TypeTest`] tells exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum TypeOfTag {
+    Object,
+    Function,
+    BigInt,
+    Symbol,
+}
+
+impl TypeOfTag {
+    /// In the order of their discriminants.
+    pub const ALL: [Self; 4] = [Self::Object, Self::Function, Self::BigInt, Self::Symbol];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Object => "object",
+            Self::Function => "function",
+            Self::BigInt => "bigint",
+            Self::Symbol => "symbol",
+        }
+    }
 }
 
 /// Something that can be read and assigned.

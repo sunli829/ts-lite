@@ -378,6 +378,8 @@ pub mod codes {
     pub const ANY: &str = "TSL1011";
     /// Intersection types that cannot be merged (classes, unions).
     pub const INTERSECTION: &str = "TSL1012";
+    /// What a JavaScript build cannot express.
+    pub const NO_JAVASCRIPT: &str = "TSL1013";
 
     pub const TYPE_MISMATCH: &str = "TSL2001";
     pub const UNKNOWN_TYPE: &str = "TSL2002";

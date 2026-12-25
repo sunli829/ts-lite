@@ -661,6 +661,7 @@ fn classify_inst(
             object,
             offset,
             elem,
+            ..
         } => {
             if let Some(cid) = owner[object.0 as usize] {
                 if !cands[cid].escaped {
@@ -687,6 +688,7 @@ fn classify_inst(
             offset,
             value,
             elem,
+            ..
         } => {
             // A value stored into a heap object escapes in this round
             // (it may become non-escaping in the next round once the
@@ -1216,9 +1218,17 @@ fn unify_box_ty(slot: &mut Option<MTy>, ty: MTy) -> bool {
     }
 }
 
+/// Whether objects of `class` are instances of `target` (as
+/// [`crate::instances`] lists them).
 fn is_subclass(classes: &[ClassLayout], mut class: u32, target: u32) -> bool {
+    let generic = &classes[target as usize].name;
     loop {
-        if class == target {
+        let name = &classes[class as usize].name;
+        if class == target
+            || name
+                .split_once('<')
+                .is_some_and(|(base, _)| base == generic)
+        {
             return true;
         }
         match classes[class as usize].parent {
@@ -1241,8 +1251,8 @@ fn fold_object_typetest(classes: &[ClassLayout], class: u32, test: TypeTest) -> 
         | TypeTest::RefArray => Some(false),
         TypeTest::Class(c) => Some(is_subclass(classes, class, c)),
         TypeTest::Object => (!is_class_val).then_some(true),
-        TypeTest::Function => (!is_class_val).then_some(false),
-        TypeTest::Iface(_) => None,
+        TypeTest::Function | TypeTest::FnType(_) => (!is_class_val).then_some(false),
+        TypeTest::Iface(_) | TypeTest::TypeOf(_) => None,
     }
 }
 
@@ -1261,6 +1271,7 @@ mod tests {
             ptr_offsets: Vec::new(),
             field_names: Vec::new(),
             field_casts: Vec::new(),
+            assigned: Vec::new(),
             methods: Vec::new(),
             vtable: Vec::new(),
         }
@@ -1315,24 +1326,28 @@ mod tests {
                         offset: 8,
                         value: Var(0),
                         elem: ElemKind::F64,
+                        class: 0,
                     },
                     Inst::FieldSet {
                         object: Var(1),
                         offset: 16,
                         value: Var(0),
                         elem: ElemKind::F64,
+                        class: 0,
                     },
                     Inst::FieldGet {
                         dst: Var(2),
                         object: Var(1),
                         offset: 8,
                         elem: ElemKind::F64,
+                        class: 0,
                     },
                     Inst::FieldGet {
                         dst: Var(3),
                         object: Var(1),
                         offset: 16,
                         elem: ElemKind::F64,
+                        class: 0,
                     },
                     Inst::Binary {
                         dst: Var(4),
@@ -1352,6 +1367,7 @@ mod tests {
                 params: Vec::new(),
                 ret: DynRet::Void,
                 rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };
@@ -1403,12 +1419,14 @@ mod tests {
                             object: Var(1),
                             offset: 8,
                             elem: ElemKind::F64,
+                            class: 0,
                         },
                         Inst::FieldGet {
                             dst: Var(4),
                             object: Var(2),
                             offset: 8,
                             elem: ElemKind::F64,
+                            class: 0,
                         },
                         Inst::Copy {
                             dst: Var(1),
@@ -1437,6 +1455,7 @@ mod tests {
                 params: Vec::new(),
                 ret: DynRet::Void,
                 rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };
@@ -1493,6 +1512,7 @@ mod tests {
                 params: Vec::new(),
                 ret: DynRet::Void,
                 rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };

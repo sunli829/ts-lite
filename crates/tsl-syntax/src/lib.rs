@@ -375,12 +375,8 @@ fn parse_only(
     jsx_import_source: Option<&str>,
 ) -> (ast::Module, Diagnostics) {
     let allocator = Allocator::default();
-    // Regular expression literals are validated (C6b).
-    let options = oxc_parser::ParseOptions {
-        parse_regular_expression: true,
-        ..Default::default()
-    };
-    let (src, mapped_keyof) = mapped_rewrites(text, options);
+    let options = parse_options();
+    let (src, mapped_keyof) = mapped_rewrites(text);
     let text = src.as_str();
     let source_type = if path.ends_with(".d.ts") {
         SourceType::d_ts()
@@ -436,6 +432,14 @@ fn syntax_errors(file: FileId, errors: Vec<oxc_diagnostics::OxcDiagnostic>) -> D
     diags
 }
 
+fn parse_options() -> oxc_parser::ParseOptions {
+    oxc_parser::ParseOptions {
+        // Regular expression literals are validated (C6b).
+        parse_regular_expression: true,
+        ..Default::default()
+    }
+}
+
 /// The offset of the first syntax error oxc reports for `src`.
 fn first_error(src: &str, options: oxc_parser::ParseOptions) -> Option<u32> {
     let allocator = Allocator::default();
@@ -455,7 +459,8 @@ fn first_error(src: &str, options: oxc_parser::ParseOptions) -> Option<u32> {
 /// into a mapped expression by the recorded offsets. A rewrite is kept only
 /// if it moves the first error forward, so mapped types and unrelated
 /// errors are untouched.
-fn mapped_rewrites(text: &str, options: oxc_parser::ParseOptions) -> (String, Vec<u32>) {
+pub fn mapped_rewrites(text: &str) -> (String, Vec<u32>) {
+    let options = parse_options();
     let mut src = text.to_string();
     let mut offsets = Vec::new();
     if !text.contains("keyof") {

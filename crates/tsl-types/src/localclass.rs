@@ -59,7 +59,7 @@ impl Checker<'_> {
     /// hidden fields to the function's variables and checks its field
     /// initializers (which may use them).
     pub(crate) fn bind_class_captures(&mut self, ctx: &mut FnCtx, class: usize) {
-        let decl = self.class_decl(class).clone();
+        let decl = self.class_decl(class);
         if decl.captures.is_empty() {
             return;
         }
@@ -157,7 +157,7 @@ impl Checker<'_> {
                 (None, None)
             };
             bound.push(ClassCapture {
-                name: name.clone(),
+                name: name.to_owned(),
                 field: fi as u32,
                 global,
                 set_field,
@@ -353,7 +353,8 @@ impl Checker<'_> {
                                         span,
                                     }),
                                     span,
-                                }],
+                                }]
+                                .into(),
                                 span,
                             }),
                             is_arrow: true,

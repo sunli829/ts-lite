@@ -891,10 +891,10 @@ impl Checker<'_> {
         if !generic_insts.is_empty() {
             let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
             for i in generic_insts {
-                let decl = self.class_decl(i).clone();
+                let decl = self.class_decl(i);
                 let ns = self.class_ns(i);
                 self.with_ns(ns, |this| {
-                    this.init_statics_for(&mut ctx, i, &decl, &mut stmts);
+                    this.init_statics_for(&mut ctx, i, decl, &mut stmts);
                 });
             }
             if !ctx.locals.is_empty() {

@@ -42,6 +42,8 @@ export function run(): number {
 fn dead_references_in_native_frames_are_not_roots() {
     let mut vm = Vm::with_config(VmConfig {
         jit: true,
+        // (Interpreted frames keep what their registers hold.)
+        jit_tier_calls: 0,
         max_heap: Some(56 << 20),
         ..VmConfig::default()
     });
