@@ -92,6 +92,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// `diagnostics` rendered, the errors before the warnings (each in their
+/// order): what failed comes first, ahead of the notes on the code's cost
+/// (an embedder shows the start of it, as nsh's error overlay does).
+fn render_errors_first(sources: &SourceMap, diagnostics: &Diagnostics) -> String {
+    let (errors, rest): (Vec<&Diagnostic>, Vec<&Diagnostic>) = diagnostics
+        .iter()
+        .partition(|d| d.severity == Severity::Error);
+    errors
+        .into_iter()
+        .chain(rest)
+        .map(|d| sources.render(d))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl From<RuntimeError> for Error {
     fn from(e: RuntimeError) -> Self {
         Error::Runtime(e)
@@ -608,7 +623,7 @@ impl Vm {
             }
         }
         .map_err(|diagnostics| Error::Compile {
-            rendered: self.sources.render_all(&diagnostics),
+            rendered: render_errors_first(&self.sources, &diagnostics),
             diagnostics,
         })?;
         Ok(CompiledModule {
