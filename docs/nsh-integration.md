@@ -191,6 +191,67 @@ The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
 the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
 workspace dependency has none, which hid the rich editor's exports.
 
+## Compile time (the gallery)
+
+The gallery (`examples/gallery`, ~240 files with the runtime) took 780 s
+from start to its first frame on a debug build, 13 minutes without a
+window. Now it takes 186 s: compile 168 s, top level 18 s. Every fix is to
+an algorithm, not to build settings:
+
+- **Only the chosen check is finished**: `check` ran up to three passes
+  (literal layouts, below) and finished each one (interfaces, itables).
+- **Indexes instead of scans**: an interface by its type, the classes with
+  a field of a name, cast targets, constants, the members of interfaces
+  shared (`Rc`) and not copied.
+- **Lambdas checked once more in a context** keep a clean speculative
+  result (warnings carried over), and trial results are reused when the
+  retry has the same signature. Speculation nested through JSX's component
+  thunks had multiplied the copies.
+- **Interfaces opened by one another**: pairs whose required properties
+  are missing are not tried (`TSL_VERIFY_OPEN` tries them all).
+- **Itables of interfaces of optional members** (the props of a
+  component): a class is matched on the methods it must have and those
+  it has a member for, by a set of its member names
+  (`TSL_VERIFY_ITABLES` checks against the full match); the getter of an
+  omitted optional method is one shared thunk returning `undefined`, not
+  one per class (it was 118,000 one-instruction functions).
+- **Inlining** keeps the known values of a function across rounds
+  (`TSL_VERIFY_KNOWN` recomputes them).
+- **Register allocation** no longer adds every pair live at each block's
+  entry (implied by the definitions' edges, except at the function's).
+- **Functions nothing calls are stripped** after lowering
+  (`strip_unreachable_functions`: from the start, the exports, the
+  adapters, the methods of classes with objects).
+- **Spreading a `Record` that may be `null` / `undefined`** is supported:
+  its lack made the check with literal layouts fail and a third pass run.
+
+Tools: `TSL_TIMINGS=1` prints each phase's time with its parts, the
+slowest functions, the functions by name and by place, and the errors
+that make `check` run again; `TSL_TRACE_SPAN=<file>:<start>` prints how a
+closure came to be checked; `TSL_WHO_REFS=<file>:<line>` what refers to
+the functions declared there.
+
+Debt:
+
+- **Generics are monomorphized**, each instance checked and compiled again
+  (`Segmented<T>` 61 times for 61 unions of string literals; `Promise`'s
+  methods 2,637 functions). Sharing instances of the same representation
+  (Go's GC shapes, a dictionary for what depends on `T`) would need the
+  checker to check a body with its type parameters, as tsc does; not
+  done for now.
+- **Literal layouts check the program twice**: an object literal constant
+  used as an interface it lacks optional fields of is created in that
+  interface's layout, decided by a second whole check (a third when the
+  second adds errors, a fourth without layouts).
+- **A lambda checked in context keeps warnings**: before, warnings made it
+  fall back to the plain context.
+- The JSX transform gives the lambdas it makes the span of their
+  element, so per-span statistics count different lambdas together.
+- Backend passes and register allocation are linear but heavy per
+  instruction on 1.6 million MIR instructions, most of them in lambdas of
+  the JSX output (27,600).
+- `itable_index` is classes × interfaces (~37 MB for the gallery).
+
 ## Build and packaging
 
 - **Absolute-ish path dependency.** `nsh-tsl` depends on ts-lite and nsh-jsx
