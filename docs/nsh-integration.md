@@ -77,12 +77,22 @@ makes the app from the entry and its `nsh.json` (window, id, capabilities,
 assets in place), which `tsl_run` uses too. `nsh run --vm tsl` builds that
 host from the checkout (`runtime::ts_lite_host`, or `NSH_TSL_HOST`), copies
 it beside the QuickJS one as `nsh-windows-host-tsl.exe` and starts it with
-the entry's path, stopping it as `run_local` does (its own process group,
-a job, Ctrl-C). Debt:
-- No dev server: no hot reload (a change needs the app started again), the
-  host's log goes to the terminal, no error overlay. Fix: the dev client
-  without `js` (gate `BYTECODE_VERSION`), a bundle event making
-  `Bundle::ts_lite` from the entry, a patch taken as a full reload.
+the entry's path and the dev server (`--dev-server … --ts-lite <entry>`,
+through `run_local`). The platform's `dev` feature no longer implies `js`
+(the host's `js` / `tsl` features pick the VM and the parts); the dev
+client of a ts-lite host (`dev::set_ts_lite_entry`) takes each bundle the
+server sends as the signal to compile the entry again from disk, with the
+bundle's `nsh.json` options, and drops hot patches (the bundle follows).
+So the update prompt / Ctrl+R / F5, the log forwarded to the terminal and
+the error overlay work as on QuickJS (checked on a copy of the counter: an
+edit reloads, a type error shows `error[TSL2001]` in the overlay). ts-lite's
+`Error::Compile` now renders the errors before the warnings (the overlay
+showed 200 lines of cost notes first). Debt:
+- The server still bundles the app's JS with oxc for every change, only to
+  say when: wasted work, and a syntax oxc rejects (none known) would show
+  as a build failure. Fix: a server mode that only watches and signals.
+- No hot update: every change reloads the app (its state lost). The
+  extension packages (`--extension`) are refused (QuickJS only).
 - `--target windows` only; apps with crates of their own (`"rust"`,
   `"dependencies"`) are refused: the generated workspace's hosts take
   `nsh-windows-host` with `js` (and the `hack` crate unifies features, so
