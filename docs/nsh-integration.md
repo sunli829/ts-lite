@@ -271,10 +271,18 @@ State when handed over (2026-12-25):
   before the last change (`by_name_fits_deep`); fmt and clippy are clean.
 - Gallery run 21 (`E:/tmp-build/gal-timing21.log`): 279.6 s, slower than
   186 s. Two reasons: matching classes takes 60 s (was 7.7 s), and the
-  re-check still runs for 14 layout errors. `by_name_fits_deep` since then
-  should remove all but one of those errors. Run 22
-  (`gal-timing22.log`) prints a `slow match` line for each slow
-  interface, to find where the 60 s goes.
+  re-check still runs for 14 layout errors.
+- Gallery run 22 (`gal-timing22.log`, with `by_name_fits_deep`): 165.5 s,
+  compile 143.8 s. `check` takes 85.8 s; pass 2 is still chosen, with 9
+  layout errors (`grep "error TSL" gal-timing22.log` lists them; one is
+  `Live<T>`, see below; the others are not analyzed yet). Matching classes takes 35 s and class itables 11.7 s.
+  The slow matches are the props of components: each of 77 interfaces
+  takes 0.1–1.2 s and matches 2,000–3,600 of the 3,926 classes, because
+  props share common names (`style`, `accessibility*`, …), so the
+  weak-type filter keeps nearly every class. These are real itables
+  (memory as well as time). Matching only the classes whose objects are
+  converted to the interface (recorded at the conversion) would be
+  precise.
 - The remaining layout error is a `Live<T>` field:
   `selected: () => boolean` as
   `boolean | undefined | (() => boolean | undefined)`. The closure's
