@@ -252,17 +252,25 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
             eprintln!("timing     error {} {} at {:?}", d.code, d.message, d.span);
         }
     }
+    let chosen = |n: u32| {
+        if timing_on() {
+            eprintln!("timing   check: pass {n} chosen");
+        }
+    };
     // (The constants without a layout then read by name what they lack,
     // the first check having left that to the layouts.)
     if hints.is_empty() {
         let (program4, diags4, _) = check_with(module, hosts, HashMap::new(), false);
         if layouts_help(&diags, &diags4) {
+            chosen(4);
             return (finish(program4), diags4);
         }
+        chosen(1);
         return (finish(program), diags);
     }
     let (program2, diags2, _) = check_with(module, hosts, hints.clone(), false);
     if layouts_help(&diags, &diags2) {
+        chosen(2);
         return (finish(program2), diags2);
     }
     drop(program2);
@@ -290,6 +298,19 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
         })
         .filter_map(|d| d.span.map(|s| s.file))
         .collect();
+    if timing_on() {
+        for d in diags2.iter().filter(|d| {
+            d.severity == tsl_diagnostics::Severity::Error && !before.contains(&(d.code, d.span))
+        }) {
+            eprintln!(
+                "timing     added error {} {} at {:?}",
+                d.code, d.message, d.span
+            );
+        }
+        for (s, n) in &hints {
+            eprintln!("timing     hint {n} at {s:?}");
+        }
+    }
     let (e1, e2) = (errors(&diags), errors(&diags2));
     let kept: HashMap<Span, String> = hints
         .iter()
@@ -302,14 +323,17 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     if !kept.is_empty() && kept.len() < hints.len() {
         let (program3, diags3, _) = check_with(module, hosts, kept, false);
         if layouts_help(&diags, &diags3) {
+            chosen(3);
             return (finish(program3), diags3);
         }
     }
     // Then none: the constants read by name what they lack.
     let (program4, diags4, _) = check_with(module, hosts, HashMap::new(), false);
     if layouts_help(&diags, &diags4) {
+        chosen(4);
         return (finish(program4), diags4);
     }
+    chosen(1);
     (finish(program), diags)
 }
 
@@ -895,6 +919,8 @@ struct Checker<'a> {
     /// Synthesized getter thunks for optional interface methods implemented
     /// by real class methods or omitted (`undefined`).
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
+    /// By class, the names of its fields and methods (see `itable_classes`).
+    class_name_sets: HashMap<usize, std::collections::HashSet<String>>,
     /// The function types [`Checker::fn_field_converts`] is trying (a
     /// signature naming the interface being matched stops there).
     fn_field_trials: Vec<(Ty, Ty)>,
@@ -1260,6 +1286,7 @@ impl<'a> Checker<'a> {
             fewer_params_thunks: HashMap::new(),
             override_thunks: Vec::new(),
             opt_method_thunks: HashMap::new(),
+            class_name_sets: HashMap::new(),
             fn_field_trials: Vec::new(),
             enums: Vec::new(),
             ns: String::new(),

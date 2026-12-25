@@ -21,6 +21,7 @@ mod localize;
 mod lower;
 mod nullcheck;
 mod param_version;
+mod reach;
 
 pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
 pub use cfg::{merge_blocks, simplify_branches};
@@ -36,6 +37,7 @@ pub use localize::localize_dynamic_values;
 pub use lower::{lower_program, lower_program_with_sources};
 pub use nullcheck::{derefs, insert_null_checks, plain_bools};
 pub use param_version::{version_int_params, IntVersion};
+pub use reach::strip_unreachable_functions;
 pub use tsl_hir::{eval_math, ClassKind, Intrinsic, MathOp, TypedArrayKind};
 
 /// Machine-level type of a [`Var`].

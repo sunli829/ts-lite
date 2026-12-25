@@ -3355,7 +3355,7 @@ impl Checker<'_> {
                 k.name == "..."
                     && self
                         .path_of(ctx, v)
-                        .is_some_and(|(_, t)| t.dict_value().is_some())
+                        .is_some_and(|(_, t)| t.non_null().dict_value().is_some())
             });
         if has_dict_spread {
             let entries: Vec<ast::ObjEntry> = props
@@ -3982,7 +3982,7 @@ impl Checker<'_> {
                     ast::ObjEntry::Spread(v) => {
                         if self
                             .path_of(ctx, v)
-                            .is_some_and(|(_, t)| t.dict_value().is_some())
+                            .is_some_and(|(_, t)| t.non_null().dict_value().is_some())
                         {
                             all_static = false;
                             break;

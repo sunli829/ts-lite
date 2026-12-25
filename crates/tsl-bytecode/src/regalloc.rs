@@ -33,8 +33,10 @@ pub(crate) struct RegAlloc {
 
 /// Allocates interpreter registers for `f`.
 pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
+    use tsl_diagnostics::timing::{add, enabled, part};
     let n = f.vars.len();
-    let lv = liveness(f);
+    let lv = part("bytecode: regalloc: liveness", || liveness(f));
+    let started = enabled().then(std::time::Instant::now);
 
     // Guard compile time on pathologically large generated functions.
     if n > 2048 {
@@ -79,11 +81,16 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
 
     let mut copies: Vec<(usize, usize)> = Vec::new();
     for (bi, block) in f.blocks.iter().enumerate() {
-        // Variables live together at block entry interfere.
-        let entry_vars: Vec<usize> = lv.live_in[bi].iter().map(|v| v.0 as usize).collect();
-        for (k, &u) in entry_vars.iter().enumerate() {
-            for &v in &entry_vars[k + 1..] {
-                add_edge(u, v);
+        // Variables live together at the function's entry interfere. (Two
+        // live together at another block's entry interfere where the later
+        // of their last definitions on a path to it is: the other is live
+        // after it, an edge added below, or in the handler's live set.)
+        if bi == 0 {
+            let entry_vars: Vec<usize> = lv.live_in[0].iter().map(|v| v.0 as usize).collect();
+            for (k, &u) in entry_vars.iter().enumerate() {
+                for &v in &entry_vars[k + 1..] {
+                    add_edge(u, v);
+                }
             }
         }
 
@@ -138,6 +145,9 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
         }
     }
 
+    if let Some(t) = started {
+        add("bytecode: regalloc: interference", t.elapsed());
+    }
     // Build move-preference adjacency list (only for non-interfering same-class
     // copies).
     let mut prefs: Vec<Vec<usize>> = vec![Vec::new(); n];

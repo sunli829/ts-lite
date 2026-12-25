@@ -1003,7 +1003,9 @@ impl Checker<'_> {
         // Pre-evaluate spreads and values to determine common value type when
         // no `Record<string, V>` expected type is given.
         enum EvalEntry {
-            SpreadDict(ast::Expr),
+            /// A dictionary, and whether it may be `null` or `undefined` (as
+            /// TypeScript allows, spreading nothing then).
+            SpreadDict(ast::Expr, bool),
             SpreadStatic(ast::Expr, Vec<String>),
             Named(String, hir::Expr, Span),
             Computed(hir::Expr, hir::Expr, Span),
@@ -1013,14 +1015,20 @@ impl Checker<'_> {
             match en {
                 ast::ObjEntry::Spread(v) => {
                     let (src, ty) = self.pattern_temp(ctx, v, None, &mut stmts);
-                    if let Some(dv) = ty.dict_value() {
+                    let nullable = ty.is_nullable() && ty.dict_value().is_none();
+                    let dict = if nullable {
+                        ty.non_null().dict_value()
+                    } else {
+                        ty.dict_value()
+                    };
+                    if let Some(dv) = dict {
                         if !fixed {
                             val_ty = Some(match val_ty {
                                 Some(cur) => crate::typeops::common_type(cur, dv),
                                 None => dv,
                             });
                         }
-                        evals.push(EvalEntry::SpreadDict(src));
+                        evals.push(EvalEntry::SpreadDict(src, nullable));
                     } else if let Some(fields) = self.static_fields(ty) {
                         if let Some(fmap) = self.fields_of(ty) {
                             for (_, ft) in fmap.into_iter().filter(|_| !fixed) {
@@ -1092,7 +1100,7 @@ impl Checker<'_> {
         };
         for ev in evals {
             match ev {
-                EvalEntry::SpreadDict(src) => {
+                EvalEntry::SpreadDict(src, nullable) => {
                     self.temps += 1;
                     let kname = format!("#dk{}", self.temps);
                     let raw_val = index(&src, name_expr(&kname, span), span);
@@ -1116,7 +1124,15 @@ impl Checker<'_> {
                         )),
                         span,
                     );
-                    let loop_stmt = stmt(
+                    let not_null = e(
+                        ast::ExprKind::Binary {
+                            op: ast::BinaryOp::LooseNe,
+                            lhs: Box::new(src.clone()),
+                            rhs: Box::new(e(ast::ExprKind::Null, span)),
+                        },
+                        span,
+                    );
+                    let mut loop_stmt = stmt(
                         ast::StmtKind::ForIn {
                             kind: ast::LetKind::Const,
                             name: ident(&kname, span),
@@ -1125,6 +1141,16 @@ impl Checker<'_> {
                         },
                         span,
                     );
+                    if nullable {
+                        loop_stmt = stmt(
+                            ast::StmtKind::If {
+                                cond: not_null,
+                                then: Box::new(loop_stmt),
+                                else_: None,
+                            },
+                            span,
+                        );
+                    }
                     self.check_stmt(ctx, &loop_stmt, &mut stmts);
                 }
                 EvalEntry::SpreadStatic(src, fields) => {

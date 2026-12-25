@@ -69,6 +69,50 @@ fn required_names(m: &Members) -> Vec<String> {
     out
 }
 
+/// For matching classes to an interface of methods (see
+/// [`Checker::class_mismatch`]): by method, the names of the class members
+/// that decide whether a class has it.
+struct MethodNames {
+    /// By method index.
+    of: Vec<Vec<String>>,
+    /// The methods a class without a member for them does not have (all
+    /// but optional methods `get#f`, `f?(): R`).
+    required: Vec<usize>,
+    /// The others, and by their names.
+    optional_ix: Vec<usize>,
+    optional: HashMap<String, Vec<usize>>,
+}
+
+fn method_names(m: &Members) -> MethodNames {
+    let mut out = MethodNames {
+        of: Vec::with_capacity(m.methods.len()),
+        required: Vec::new(),
+        optional_ix: Vec::new(),
+        optional: HashMap::new(),
+    };
+    for (i, (n, _, r)) in m.methods.iter().enumerate() {
+        let mut names = vec![n.clone()];
+        let mut required = true;
+        if let Some(p) = n.strip_prefix("get#") {
+            names.push(p.to_string());
+            required = !(r.is_nullable() && r.non_null().signature().is_some());
+        } else if let Some(p) = n.strip_prefix("set#") {
+            names.push(p.to_string());
+            names.push(crate::accessor::getter(p));
+        }
+        if required {
+            out.required.push(i);
+        } else {
+            out.optional_ix.push(i);
+            for name in &names {
+                out.optional.entry(name.clone()).or_default().push(i);
+            }
+        }
+        out.of.push(names);
+    }
+    out
+}
+
 /// The members of an interface-like type.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Members {
@@ -1096,6 +1140,17 @@ impl Checker<'_> {
     }
 
     pub(crate) fn class_mismatch(&mut self, class: usize, members: &Members) -> Option<String> {
+        self.class_mismatch_of(class, members, None)
+    }
+
+    /// [`Checker::class_mismatch`], with only the methods of `members` at
+    /// indices `only` (all of them when `None`).
+    fn class_mismatch_of(
+        &mut self,
+        class: usize,
+        members: &Members,
+        only: Option<&[usize]>,
+    ) -> Option<String> {
         if let Some(wc) = &members.ctor {
             if !wc.is_abstract && self.classes[class].method("#new").is_none() {
                 return Some(
@@ -1115,7 +1170,16 @@ impl Checker<'_> {
                 None => return Some(format!("field `{name}` is missing")),
             }
         }
-        for (name, params, ret) in &members.methods {
+        let all: Vec<usize>;
+        let only = match only {
+            Some(o) => o,
+            None => {
+                all = (0..members.methods.len()).collect();
+                &all
+            }
+        };
+        for &i in only {
+            let (name, params, ret) = &members.methods[i];
             if let Some(m) = self.classes[class].method(name).cloned() {
                 let have_params = self.funcs[m.func.0 as usize].params.clone();
                 let have_ret = if self.funcs[m.func.0 as usize].ret.is_none() {
@@ -2726,17 +2790,69 @@ impl Checker<'_> {
             Some((name, _, _)) => self.classes_with_field(name),
             None => (0..self.classes.len()).collect(),
         };
-        candidates
+        let candidates: Vec<usize> = candidates
             .into_iter()
             .filter(|&class| {
                 !(self.classes[class].is_abstract
                     || self.classes[class].state != ResolveState::Done
                     || !self.classes[class].type_params.is_empty())
             })
-            .collect::<Vec<_>>()
+            .collect();
+        // An interface of methods only, most of them optional (the props of
+        // a component): each class is checked against the methods it must
+        // have and those it has a member for, not all of them.
+        if !members.fields.is_empty() || members.ctor.is_some() || !members.generic.is_empty() {
+            return candidates
+                .into_iter()
+                .filter(|&class| self.class_mismatch(class, members).is_none())
+                .collect();
+        }
+        let verify = std::env::var_os("TSL_VERIFY_ITABLES").is_some();
+        let names = method_names(members);
+        let mut sets = std::mem::take(&mut self.class_name_sets);
+        let out = candidates
             .into_iter()
-            .filter(|&class| self.class_mismatch(class, members).is_none())
-            .collect()
+            .filter(|&class| {
+                let c = &self.classes[class];
+                let set = sets.entry(class).or_insert_with(|| {
+                    c.fields
+                        .iter()
+                        .map(|f| f.name.clone())
+                        .chain(c.methods.iter().map(|m| m.name.clone()))
+                        .collect()
+                });
+                let has = |i: usize| names.of[i].iter().any(|n| set.contains(n));
+                // (Without a member for a method it must have: no match.)
+                let quick = !names.required.iter().all(|&i| has(i));
+                let mut only = names.required.clone();
+                if !quick {
+                    if set.len() < names.optional.len() {
+                        for n in set.iter() {
+                            if let Some(ix) = names.optional.get(n) {
+                                only.extend(ix);
+                            }
+                        }
+                    } else {
+                        only.extend(names.optional_ix.iter().copied().filter(|&i| has(i)));
+                    }
+                    only.sort_unstable();
+                    only.dedup();
+                }
+                let ok = !quick
+                    && self
+                        .class_mismatch_of(class, members, Some(&only))
+                        .is_none();
+                if verify && ok != self.class_mismatch(class, members).is_none() {
+                    panic!(
+                        "class `{}` matches an interface on some methods only",
+                        self.classes[class].name
+                    );
+                }
+                ok
+            })
+            .collect();
+        self.class_name_sets = sets;
+        out
     }
 
     /// Which of the interfaces `used` are open: one of `opened`, or one
@@ -3412,7 +3528,16 @@ impl Checker<'_> {
     /// `f?(...): R` on `class`: returns a bound closure if `class` implements
     /// method `f`, or `undefined` if omitted.
     fn opt_method_getter_thunk(&mut self, class: usize, prop: &str, ret_ty: Ty) -> hir::FuncId {
-        let key = (class, prop.to_string(), ret_ty);
+        let omitted = self.classes[class].method(prop).is_none();
+        // (One thunk returns `undefined` for every class omitting it: an
+        // interface of optional members, as the props of a component, gets
+        // an itable in most classes. Its receiver, of the first class's
+        // type, is not used.)
+        let key = (
+            if omitted { usize::MAX } else { class },
+            prop.to_string(),
+            ret_ty,
+        );
         if let Some(&id) = self.opt_method_thunks.get(&key) {
             return id;
         }
@@ -3439,7 +3564,11 @@ impl Checker<'_> {
         } else {
             mk(ExprKind::Const(hir::Const::Undefined), ret_ty, span)
         };
-        let name = format!("{}.opt#{prop}", self.classes[class].name);
+        let name = if omitted {
+            format!("opt#{prop}")
+        } else {
+            format!("{}.opt#{prop}", self.classes[class].name)
+        };
         let id = hir::FuncId(self.funcs.len() as u32);
         self.push_synth_func(crate::SynthFunc {
             name: name.clone(),

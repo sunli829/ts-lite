@@ -111,8 +111,19 @@ fn fit<T: TryFrom<usize>>(f: &mir::Function, x: usize, what: &str) -> Result<T, 
 }
 
 fn gen_function(f: &mir::Function, consts: &mut Consts) -> Result<Function, CodegenError> {
+    let started = std::time::Instant::now();
     let alloc =
         tsl_diagnostics::timing::part("bytecode: regalloc", || crate::regalloc::allocate(f));
+    if tsl_diagnostics::timing::enabled() && started.elapsed().as_millis() >= 100 {
+        eprintln!(
+            "timing   slow regalloc: {} ms, `{}`: {} vars, {} blocks, {} instructions",
+            started.elapsed().as_millis(),
+            f.name.chars().take(60).collect::<String>(),
+            f.vars.len(),
+            f.blocks.len(),
+            f.blocks.iter().map(|b| b.insts.len()).sum::<usize>()
+        );
+    }
     if alloc.n_regs >= NO_REG as u32 {
         return Err(CodegenError(format!(
             "function `{}` needs {} registers; the limit is {}",

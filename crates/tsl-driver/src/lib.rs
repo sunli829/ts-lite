@@ -1371,13 +1371,70 @@ impl Timings {
             e.1 += insts;
         }
         let mut kinds: Vec<_> = kinds.into_iter().collect();
-        kinds.sort_by_key(|k| std::cmp::Reverse(k.1 .0));
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.1 .1));
         eprintln!(
             "timing {} functions {when}, by the end of their names:",
             mir.funcs.len()
         );
         for (k, (n, insts)) in kinds.iter().take(12) {
             eprintln!("timing   {n} ({insts} instructions) {k}");
+        }
+        // By declaration place: the copies and their instructions.
+        let mut places: std::collections::HashMap<(u32, u32), (usize, usize)> = Default::default();
+        for f in &mir.funcs {
+            let e = places.entry((f.source.file, f.source.line)).or_default();
+            e.0 += 1;
+            e.1 += f.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+        }
+        let mut places: Vec<_> = places.into_iter().collect();
+        places.sort_by_key(|p| std::cmp::Reverse(p.1 .1));
+        eprintln!("timing   by place (file:line copies instructions):");
+        for ((file, line), (n, insts)) in places.iter().take(25) {
+            let name = mir
+                .source_files
+                .get(*file as usize)
+                .map_or("?", |s| s.as_str());
+            let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            eprintln!("timing     {name}:{line} {n} {insts}");
+        }
+        // (`TSL_WHO_REFS=<file name>:<line>`: what refers to the functions
+        // declared there.)
+        if let Some(want) = std::env::var("TSL_WHO_REFS")
+            .ok()
+            .filter(|_| when == "lowered")
+        {
+            let at = |f: &tsl_mir::Function| {
+                let name = mir
+                    .source_files
+                    .get(f.source.file as usize)
+                    .map_or("?", |s| s.as_str());
+                let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                format!("{name}:{}", f.source.line)
+            };
+            let targets: std::collections::HashSet<u32> = (0..mir.funcs.len() as u32)
+                .filter(|&i| at(&mir.funcs[i as usize]) == want)
+                .collect();
+            let mut shown = 0;
+            for (i, f) in mir.funcs.iter().enumerate() {
+                for b in &f.blocks {
+                    for inst in &b.insts {
+                        let (tsl_mir::Inst::Call { func, .. }
+                        | tsl_mir::Inst::NewClosure { func, .. }) = inst
+                        else {
+                            continue;
+                        };
+                        if targets.contains(&func.0) && shown < 80 {
+                            shown += 1;
+                            eprintln!(
+                                "timing   ref {} <- {i} {} ({})",
+                                func.0,
+                                f.name.chars().take(50).collect::<String>(),
+                                at(f)
+                            );
+                        }
+                    }
+                }
+            }
         }
         *self.0.as_mut().expect("on") = std::time::Instant::now();
     }
@@ -1411,6 +1468,16 @@ pub fn compile_project(
     }
     let mut mir = tsl_mir::lower_program_with_sources(&hir, Some(sources));
     t.lap("lower");
+    let roots: Vec<tsl_mir::FuncId> = hir
+        .exports
+        .iter()
+        .map(|e| tsl_mir::FuncId(e.func.0))
+        .collect();
+    let stripped = tsl_mir::strip_unreachable_functions(&mut mir, &roots);
+    if tsl_diagnostics::timing::enabled() {
+        eprintln!("timing {stripped} unreachable functions stripped");
+    }
+    t.lap("strip_unreachable_functions");
     t.functions(&mir, "lowered");
     tsl_mir::insert_null_checks(&mut mir);
     t.lap("insert_null_checks");
@@ -1438,15 +1505,17 @@ pub fn compile_project(
     // `i = i + 1`, the form the narrowing passes recognize.
     tsl_mir::propagate_copies(&mut mir);
     t.lap("propagate_copies");
-    let narrowed = tsl_mir::narrow_int_loops(&mut mir);
-    let (versioned, fallbacks) = tsl_mir::version_int_loops(&mut mir);
-    let int_versions = tsl_mir::version_int_params(&mut mir, &fallbacks);
-    if tsl_mir::integer_arithmetic(&mut mir, &int_versions)
-        || versioned
-        || narrowed
-        || !int_versions.is_empty()
-    {
-        tsl_mir::fold_constants(&mut mir);
+    use tsl_diagnostics::timing::part;
+    let narrowed = part("narrow_int_loops", || tsl_mir::narrow_int_loops(&mut mir));
+    let (versioned, fallbacks) = part("version_int_loops", || tsl_mir::version_int_loops(&mut mir));
+    let int_versions = part("version_int_params", || {
+        tsl_mir::version_int_params(&mut mir, &fallbacks)
+    });
+    let changed = part("integer_arithmetic", || {
+        tsl_mir::integer_arithmetic(&mut mir, &int_versions)
+    });
+    if changed || versioned || narrowed || !int_versions.is_empty() {
+        part("fold_constants", || tsl_mir::fold_constants(&mut mir));
     }
     t.lap("integer passes");
     tsl_mir::eliminate_bounds_checks(&mut mir);
