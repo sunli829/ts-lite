@@ -1,0 +1,29 @@
+error[TSL3003]: a namespace merged with `late` must come after it
+ --> namespace_merging.ts:6:16
+  |
+6 |   export const x = 1;
+  |                ^^^^^
+
+error[TSL3003]: a namespace merged with `Later` must come after it
+  --> namespace_merging.ts:11:19
+   |
+11 |   export function make(): number {
+   |                   ^^^^
+
+error[TSL3003]: `x` is declared more than once
+  --> namespace_merging.ts:19:10
+   |
+19 |   static x = 1;
+   |          ^
+
+error[TSL3003]: `f` is declared more than once
+  --> namespace_merging.ts:20:10
+   |
+20 |   static f(): void {}
+   |          ^
+
+error[TSL3003]: `A` is declared more than once
+  --> namespace_merging.ts:28:3
+   |
+28 |   A,
+   |   ^

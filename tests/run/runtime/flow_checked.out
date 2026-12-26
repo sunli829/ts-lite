@@ -1,0 +1,6 @@
+console.log: true cannot convert a string to `"a" | "b"`
+console.log: 8
+console.log: true cannot convert a string to `number`
+console.log: cannot convert an object to `string[]`
+console.log: cannot convert an object to `string[]` null
+console.log: true

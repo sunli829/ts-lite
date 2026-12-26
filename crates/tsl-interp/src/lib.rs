@@ -7,10 +7,13 @@ mod dynamic;
 mod inspect;
 mod json;
 mod native;
+mod read;
 
 pub use native::helper_table;
 use native::Env;
+pub use read::{ValueRef, ValueView};
 use tsl_bytecode::{ConvOp, ExtOp, Op, PrimKind, Program, Reg, TypeTest, NO_REG};
+use tsl_mir::{ClassKind, ElemKind};
 use tsl_runtime::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
     array_get_unchecked, array_len, array_pop, array_set, array_set_u32_unchecked,
@@ -177,6 +180,15 @@ impl HostCx<'_> {
         self.env().heap
     }
 
+    /// Reads `raw`, an argument of a parameter of type `any` (or of
+    /// another reference type), in place.
+    pub fn value(&mut self, raw: Raw) -> ValueRef<'_> {
+        let env = self.env();
+        // SAFETY: arguments are live during the call, and the borrow keeps
+        // the heap from changing.
+        unsafe { ValueRef::new(env.heap, env.prog, env.first_class, ElemKind::Ref, raw) }
+    }
+
     /// The VM's pins, for keeping objects alive after the call.
     pub fn pins(&mut self) -> SharedPins {
         self.env().pins.clone()
@@ -285,12 +297,15 @@ pub struct Options {
     /// Compile each function on its first call (with the functions it
     /// calls directly) instead of all when the module is loaded.
     pub jit_lazy: bool,
-    /// Tiered compilation (with `jit_lazy`): a function without loops is
+    /// Tiered compilation (with `jit_lazy`): a function is
     /// interpreted for its first `jit_tier_calls` calls from interpreted
     /// code or the host before it is compiled (0: compile on the first
-    /// call). Functions with loops, and calls from native code, compile
-    /// at once.
+    /// call). Calls from native code compile at once.
     pub jit_tier_calls: u32,
+    /// How many times interpreted code goes round the loops of a function
+    /// before it goes on in native code (and the function's next call is
+    /// native).
+    pub jit_loop_rounds: u32,
     /// Chooses the functions to compile by index and name (all when not
     /// set); the others are interpreted. For testing calls between native
     /// and interpreted code.
@@ -304,9 +319,6 @@ pub struct Options {
     /// Allow stopping execution from another thread
     /// (`Vm::interrupt_handle`).
     pub interruptible: bool,
-    /// Reject programs that use the dynamic layer: P2 performance
-    /// warnings become errors (design doc 1.2.4).
-    pub deny_dynamic: bool,
 }
 
 impl Options {
@@ -325,8 +337,8 @@ impl Default for Options {
             jit: true,
             jit_lazy: true,
             jit_tier_calls: 100,
+            jit_loop_rounds: 2000,
             jit_select: None,
-            deny_dynamic: false,
             fuel: None,
             max_heap: None,
             interruptible: false,
@@ -336,7 +348,7 @@ impl Default for Options {
 
 /// One program loaded into an interpreter.
 pub struct Machine {
-    prog: Program,
+    prog: std::sync::Arc<Program>,
     heap: Heap,
     globals: Vec<Raw>,
     /// Indices of globals that hold references.
@@ -365,7 +377,8 @@ pub struct Machine {
     ctx: VmCtx,
     /// Packed `(func, loc)` entries of native frames of the last native error.
     trace: Box<[u64; TRACE_CAP]>,
-    /// Packed `(func, loc)` entries of native frames that may call the interpreter.
+    /// Packed `(func, loc)` entries of native frames that may call the
+    /// interpreter.
     fstack: Box<[u64]>,
     /// Suspended native segments (see `VmCtx::segs`).
     segs: Box<[usize]>,
@@ -437,6 +450,12 @@ const NATIVE_STACK_BUDGET: usize = 512 << 10;
 /// below the lowest point native code may reach.
 pub(crate) const RED_ZONE: usize = 128 << 10;
 
+/// Stack a nested interpreter run may use itself before the native code it
+/// calls checks the limit (the frame of `run` is large in unoptimized
+/// builds; without this, native code entered from a run that started with
+/// little stack left found itself below the limit at once).
+pub(crate) const RUN_FRAME: usize = 256 << 10;
+
 /// Size of the stack segments allocated when native code calls the
 /// interpreter with little stack left.
 pub(crate) const STACK_SEGMENT: usize = 4 << 20;
@@ -466,6 +485,17 @@ fn call_native(
     args: &[Raw],
 ) -> Option<Result<Raw, Unwind>> {
     let entry = native.as_ref()?.entry(func)?;
+    Some(call_entry(entry, ctx, env, globals, args))
+}
+
+/// Calls the native code `entry`; see [`call_native`].
+fn call_entry(
+    entry: tsl_runtime::native::NativeFn,
+    ctx: *mut VmCtx,
+    env: &mut Env<'_>,
+    globals: &mut [Raw],
+    args: &[Raw],
+) -> Result<Raw, Unwind> {
     // SAFETY: `ctx` is the machine's context; no native code runs above
     // this point while it is borrowed.
     let c = unsafe { &mut *ctx };
@@ -509,21 +539,21 @@ fn call_native(
             let trace = unsafe { std::slice::from_raw_parts(c.trace, c.trace_len as usize) };
             err.stack = trace
                 .iter()
-                .map(|&entry| {
+                .flat_map(|&entry| {
                     let (f, loc) = tsl_runtime::native::unpack_frame(entry);
-                    env.prog
-                        .format_frame(f, tsl_bytecode::SourceLoc::unpack(loc))
+                    env.prog.frames(f, tsl_bytecode::SourceLoc::unpack(loc))
                 })
                 .collect();
             Err(Unwind::Error(err))
         }
     };
     (c.env, c.globals, c.stack_limit, c.trace_len) = saved;
-    Some(result)
+    result
 }
 
 /// Appends the formatted frames (`func (file:line)`) below a run (innermost
-/// first): native frames recorded on the frame stack and the interpreter segments.
+/// first): native frames recorded on the frame stack and the interpreter
+/// segments.
 fn outer_names(
     prog: &Program,
     ctx: *const VmCtx,
@@ -537,15 +567,15 @@ fn outer_names(
         let fstack = unsafe { std::slice::from_raw_parts((*ctx).fstack, end as usize) };
         for &entry in fstack[s.fbase as usize..].iter().rev() {
             let (f, loc) = tsl_runtime::native::unpack_frame(entry);
-            out.push(prog.format_frame(f, tsl_bytecode::SourceLoc::unpack(loc)));
+            prog.push_frames(f, tsl_bytecode::SourceLoc::unpack(loc), out);
         }
         if let Some((c, _, pc)) = s.cur {
             let loc = prog.funcs[c as usize].loc_at(pc.saturating_sub(1) as u32);
-            out.push(prog.format_frame(c, loc));
+            prog.push_frames(c, loc, out);
         }
         for f in s.frames.iter().rev() {
             let loc = prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32);
-            out.push(prog.format_frame(f.func, loc));
+            prog.push_frames(f.func, loc, out);
         }
         at = s.entered_at;
         seg = s.parent;
@@ -554,17 +584,22 @@ fn outer_names(
 
 impl Machine {
     /// Prepares `prog` for execution. `hosts` must match `prog.hosts`.
-    pub fn new(prog: Program, hosts: Vec<HostFn>, options: Options) -> Self {
+    pub fn new(
+        prog: impl Into<std::sync::Arc<Program>>,
+        hosts: Vec<HostFn>,
+        options: Options,
+    ) -> Self {
         Self::with_native(prog, hosts, options, None)
     }
 
     /// Like [`Machine::new`], with natively compiled functions.
     pub fn with_native(
-        prog: Program,
+        prog: impl Into<std::sync::Arc<Program>>,
         hosts: Vec<HostFn>,
         options: Options,
         native: Option<NativeCode>,
     ) -> Self {
+        let prog: std::sync::Arc<Program> = prog.into();
         assert_eq!(prog.hosts.len(), hosts.len(), "host functions do not match");
         let mut heap = Heap::new(options.gc);
         heap.ics = vec![[u32::MAX, 0]; prog.n_ics as usize];
@@ -606,6 +641,7 @@ impl Machine {
             .iter()
             .enumerate()
             .all(|(i, t)| t.0 == first_class + i as u32));
+        heap.register_array_types(prog.array_types.len() as u32);
         let closure_type_ids: Box<[u32]> = closure_types
             .iter()
             .map(|t| t.map_or(0, |id| id.0))
@@ -621,7 +657,7 @@ impl Machine {
             n_classes: prog.classes.len() as u32,
             vt_stride: dispatch.2,
             n_ifaces: prog.n_ifaces,
-            it_stride: dispatch.3,
+            array_types: heap.array_types_base(),
             direct: native.as_ref().map_or(std::ptr::null(), |n| n.direct_ptr()),
             alloc_runs: heap.runs_ptr(),
             ics: heap.ics_ptr(),
@@ -791,13 +827,19 @@ impl Machine {
         let pins = self.pins.lock().expect("pins lock");
         self.heap.collect(|m| {
             for &g in ptr_globals {
-                m.mark(globals[g as usize]);
+                // SAFETY: marked values are live objects or below
+                // `MIN_ADDRESS`.
+                unsafe { m.mark(globals[g as usize]) };
             }
             for &s in strings {
-                m.mark(s);
+                // SAFETY: marked values are live objects or below
+                // `MIN_ADDRESS`.
+                unsafe { m.mark(s) };
             }
             for &r in pins.slots.iter() {
-                m.mark(r);
+                // SAFETY: marked values are live objects or below
+                // `MIN_ADDRESS`.
+                unsafe { m.mark(r) };
             }
         });
     }
@@ -1088,12 +1130,12 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         ($exc:expr) => {{
             let exc: Raw = $exc;
             if let Some(info) = prog.errors.as_ref().filter(|i| !has_stack(i, exc)) {
-                let mut names = vec![prog.format_frame(
+                let mut names = prog.frames(
                     cur,
                     prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-                )];
-                names.extend(frames.iter().rev().map(|f| {
-                    prog.format_frame(
+                );
+                names.extend(frames.iter().rev().flat_map(|f| {
+                    prog.frames(
                         f.func,
                         prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
                     )
@@ -1128,22 +1170,20 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         ($e:expr) => {{
             let mut err: RuntimeError = $e;
             match &prog.errors {
-                Some(info) if !err.is_interrupt() => {
+                Some(info) if !err.is_uncatchable() => {
                     let exc = make_error(heap, prog, class_types, info, &err);
                     throw_value!(exc)
                 }
                 _ => {
                     // Without error classes, and for interrupts (which
                     // handlers do not catch): back to the host.
-                    err.stack.push(prog.format_frame(
+                    prog.push_frames(
                         cur,
-                        prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-                    ));
+                        prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32), &mut err.stack);
                     for f in frames.iter().rev() {
-                        err.stack.push(prog.format_frame(
+                        prog.push_frames(
                             f.func,
-                            prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
-                        ));
+                            prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32), &mut err.stack);
                     }
                     outer_names(prog, ctx, entered_at, outer, &mut err.stack);
                     return Err(Unwind::Error(err));
@@ -1167,6 +1207,20 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             }
         };
     }
+    // How many jumps back there are between two looks at whether a loop
+    // should go on in native code (`round!`).
+    let slice = native.as_ref().map_or(u32::MAX, |n| n.slice());
+    let mut rounds = slice;
+    // After a jump back: from time to time, whether the loop should go on in
+    // native code.
+    macro_rules! round {
+        () => {
+            rounds -= 1;
+            if rounds == 0 {
+                break;
+            }
+        };
+    }
     macro_rules! jmp_rel {
         ($rel:expr) => {{
             let __rel: i16 = $rel;
@@ -1174,6 +1228,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 tick!();
             }
             pc = pc.wrapping_add_signed(__rel as isize);
+            if __rel < 0 {
+                round!();
+            }
         }};
     }
     // Calls `callee`: natively compiled functions run directly (their
@@ -1188,10 +1245,12 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             } else {
                 let n = prog.funcs[callee_id as usize].n_params as usize;
                 // Compiles the callee on its first call (when lazy).
-                let compiled = native
-                    .as_ref()
-                    .is_some_and(|c| c.entry_tiered(callee_id).is_some());
-                if compiled && n <= 16 {
+                let compiled = native.as_ref().and_then(|c| c.entry_tiered(callee_id));
+                if let Some(entry) = compiled.filter(|_| n <= 16) {
+                    let mut argv = [0 as Raw; 16];
+                    for (i, slot) in argv.iter_mut().enumerate().take(n) {
+                        *slot = regs[base + func.arg_pool[args as usize + i] as usize];
+                    }
                     match invoke_native_slow(
                         prog,
                         heap,
@@ -1204,7 +1263,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         limits,
                         &regs[..],
                         &frames,
-                        (cur, base, pc),
+                        Some((cur, base, pc)),
                         entered_at,
                         outer,
                         class_types,
@@ -1214,10 +1273,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         native,
                         ctx,
                         gc_stress,
-                        func,
-                        callee_id,
-                        args,
-                        n,
+                        entry,
+                        &argv[..n],
                     ) {
                         Ok(v) => {
                             if d != NO_REG {
@@ -1234,981 +1291,1143 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         }};
     }
 
-    loop {
-        debug_assert!(pc < code.len());
-        // SAFETY: bytecode always terminates with Ret/RetVoid/Throw/Unreachable
-        // and all jump targets are validated at codegen time.
-        let op = unsafe { *code.get_unchecked(pc) };
-        pc += 1;
-        match op {
-            Op::ConstI32 { d, v } => set_i32!(d, v),
-            Op::ConstK { d, k } => set!(d, unsafe { *prog.consts.get_unchecked(k as usize) }),
-            Op::ConstStr { d, s } => set!(d, unsafe { *strings.get_unchecked(s as usize) }),
-            Op::Mov { d, s } => set!(d, r!(s)),
-
-            Op::AddI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_add(i32_!(b))),
-            Op::AddI32Imm { d, a, imm } => set_i32!(d, i32_!(a).wrapping_add(imm as i32)),
-            Op::SubI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_sub(i32_!(b))),
-            Op::MulI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_mul(i32_!(b))),
-            Op::DivI32 { d, a, b } => {
-                let y = i32_!(b);
-                if y == 0 {
-                    fail!(RuntimeError::range("integer division by zero"));
+    // The value of `$call`, a call of a function of `native` that may run
+    // TypeScript code and leaves errors pending (with the environment such
+    // functions need); a pending error is thrown.
+    macro_rules! in_native {
+        ($call:expr) => {{
+            // SAFETY: `ctx` is the machine's context.
+            let fbase = unsafe { (*ctx).fstack_top };
+            let mut env = Env {
+                prog,
+                heap: &mut *heap,
+                ptr_globals,
+                strings,
+                hosts,
+                data: &mut *data,
+                pins,
+                limits: &mut *limits,
+                seg: Outer {
+                    regs: &regs[..],
+                    frames: &frames,
+                    cur: Some((cur, base, pc)),
+                    fbase,
+                    entered_at,
+                    parent: outer,
+                },
+                class_types,
+                first_class,
+                closure_types,
+                closure_range,
+                native,
+                gc_stress,
+                error: None,
+                thrown: 0,
+            };
+            let r = in_env(ctx, &mut env, globals, || {
+                // SAFETY: the environment is set for this call.
+                #[allow(unused_unsafe)]
+                unsafe {
+                    $call
                 }
-                set_i32!(d, i32_!(a).wrapping_div(y));
-            }
-            Op::RemI32 { d, a, b } => {
-                let y = i32_!(b);
-                if y == 0 {
-                    fail!(RuntimeError::range("integer remainder by zero"));
-                }
-                set_i32!(d, i32_!(a).wrapping_rem(y));
-            }
-            Op::ShlI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_shl(i32_!(b) as u32)),
-            Op::ShrI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_shr(i32_!(b) as u32)),
-            Op::UShrI32 { d, a, b } => {
-                set_i32!(d, (i32_!(a) as u32).wrapping_shr(i32_!(b) as u32) as i32)
-            }
-            Op::AndI32 { d, a, b } => set_i32!(d, i32_!(a) & i32_!(b)),
-            Op::OrI32 { d, a, b } => set_i32!(d, i32_!(a) | i32_!(b)),
-            Op::XorI32 { d, a, b } => set_i32!(d, i32_!(a) ^ i32_!(b)),
-            Op::NegI32 { d, s } => set_i32!(d, i32_!(s).wrapping_neg()),
-            Op::BitNotI32 { d, s } => set_i32!(d, !i32_!(s)),
-
-            Op::AddI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_add(i64_!(b))),
-            Op::SubI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_sub(i64_!(b))),
-            Op::MulI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_mul(i64_!(b))),
-            Op::DivI64 { d, a, b } => {
-                let y = i64_!(b);
-                if y == 0 {
-                    fail!(RuntimeError::range("integer division by zero"));
-                }
-                set_i64!(d, i64_!(a).wrapping_div(y));
-            }
-            Op::RemI64 { d, a, b } => {
-                let y = i64_!(b);
-                if y == 0 {
-                    fail!(RuntimeError::range("integer remainder by zero"));
-                }
-                set_i64!(d, i64_!(a).wrapping_rem(y));
-            }
-            Op::ShlI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_shl(i64_!(b) as u32)),
-            Op::ShrI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_shr(i64_!(b) as u32)),
-            Op::UShrI64 { d, a, b } => {
-                set_i64!(d, (i64_!(a) as u64).wrapping_shr(i64_!(b) as u32) as i64)
-            }
-            Op::AndI64 { d, a, b } => set_i64!(d, i64_!(a) & i64_!(b)),
-            Op::OrI64 { d, a, b } => set_i64!(d, i64_!(a) | i64_!(b)),
-            Op::XorI64 { d, a, b } => set_i64!(d, i64_!(a) ^ i64_!(b)),
-            Op::NegI64 { d, s } => set_i64!(d, i64_!(s).wrapping_neg()),
-            Op::BitNotI64 { d, s } => set_i64!(d, !i64_!(s)),
-
-            Op::AddF64 { d, a, b } => set_f64!(d, f64_!(a) + f64_!(b)),
-            Op::Math { d, op, a, b } => set_f64!(d, tsl_mir::eval_math(op, f64_!(a), f64_!(b))),
-            Op::SubF64 { d, a, b } => set_f64!(d, f64_!(a) - f64_!(b)),
-            Op::MulF64 { d, a, b } => set_f64!(d, f64_!(a) * f64_!(b)),
-            Op::DivF64 { d, a, b } => set_f64!(d, f64_!(a) / f64_!(b)),
-            Op::RemF64 { d, a, b } => set_f64!(d, f64_!(a) % f64_!(b)),
-            Op::PowF64 { d, a, b } => set_f64!(d, num::js_pow(f64_!(a), f64_!(b))),
-            Op::NegF64 { d, s } => set_f64!(d, -f64_!(s)),
-
-            Op::AddF32 { d, a, b } => set_f32!(d, f32_!(a) + f32_!(b)),
-            Op::SubF32 { d, a, b } => set_f32!(d, f32_!(a) - f32_!(b)),
-            Op::MulF32 { d, a, b } => set_f32!(d, f32_!(a) * f32_!(b)),
-            Op::DivF32 { d, a, b } => set_f32!(d, f32_!(a) / f32_!(b)),
-            Op::RemF32 { d, a, b } => set_f32!(d, f32_!(a) % f32_!(b)),
-            Op::PowF32 { d, a, b } => {
-                set_f32!(d, num::js_pow(f32_!(a) as f64, f32_!(b) as f64) as f32)
-            }
-            Op::NegF32 { d, s } => set_f32!(d, -f32_!(s)),
-
-            Op::NotBool { d, s } => set_bool!(d, r!(s) == 0),
-
-            Op::EqI32 { d, a, b } => set_bool!(d, i32_!(a) == i32_!(b)),
-            Op::NeI32 { d, a, b } => set_bool!(d, i32_!(a) != i32_!(b)),
-            Op::LtI32 { d, a, b } => set_bool!(d, i32_!(a) < i32_!(b)),
-            Op::LeI32 { d, a, b } => set_bool!(d, i32_!(a) <= i32_!(b)),
-            Op::EqI64 { d, a, b } => set_bool!(d, i64_!(a) == i64_!(b)),
-            Op::NeI64 { d, a, b } => set_bool!(d, i64_!(a) != i64_!(b)),
-            Op::LtI64 { d, a, b } => set_bool!(d, i64_!(a) < i64_!(b)),
-            Op::LeI64 { d, a, b } => set_bool!(d, i64_!(a) <= i64_!(b)),
-            Op::EqF64 { d, a, b } => set_bool!(d, f64_!(a) == f64_!(b)),
-            Op::NeF64 { d, a, b } => set_bool!(d, f64_!(a) != f64_!(b)),
-            Op::LtF64 { d, a, b } => set_bool!(d, f64_!(a) < f64_!(b)),
-            Op::LeF64 { d, a, b } => set_bool!(d, f64_!(a) <= f64_!(b)),
-            Op::EqF32 { d, a, b } => set_bool!(d, f32_!(a) == f32_!(b)),
-            Op::NeF32 { d, a, b } => set_bool!(d, f32_!(a) != f32_!(b)),
-            Op::LtF32 { d, a, b } => set_bool!(d, f32_!(a) < f32_!(b)),
-            Op::LeF32 { d, a, b } => set_bool!(d, f32_!(a) <= f32_!(b)),
-            // SAFETY (string operations): string registers hold live
-            // strings of `heap`.
-            Op::EqStr { d, a, b } => set_bool!(d, unsafe { str_eq(r!(a), r!(b)) }),
-            Op::NeStr { d, a, b } => set_bool!(d, !unsafe { str_eq(r!(a), r!(b)) }),
-            Op::LtStr { d, a, b } => set_bool!(d, unsafe { str_cmp(r!(a), r!(b)) }.is_lt()),
-            Op::LeStr { d, a, b } => set_bool!(d, unsafe { str_cmp(r!(a), r!(b)) }.is_le()),
-
-            Op::Conv { op, d, s } => {
-                let v = r!(s);
-                set!(d, convert(op, v, heap));
-                if matches!(
-                    op,
-                    ConvOp::BoolToStr
-                        | ConvOp::I32ToStr
-                        | ConvOp::I64ToStr
-                        | ConvOp::F32ToStr
-                        | ConvOp::F64ToStr
-                        | ConvOp::UnionToStr
-                ) {
-                    safepoint!();
-                }
-            }
-            Op::StrLen { d, s } => set_i32!(d, unsafe { str_len(r!(s)) } as i32),
-            Op::StrIndex { d, s, i } => match unsafe { heap.str_index(r!(s), i32_!(i) as f64) } {
-                Ok(c) => {
-                    set!(d, c);
-                    safepoint!();
-                }
-                Err(e) => fail!(e),
-            },
-            Op::StrCodeUnit { d, s, i } => {
-                set_f64!(d, unsafe { heap.char_code_at(r!(s), f64_!(i)) })
-            }
-            Op::StrCharAt { d, s, i } => match unsafe { heap.code_point_string(r!(s), i32_!(i)) } {
-                Ok(c) => {
-                    set!(d, c);
-                    safepoint!();
-                }
-                Err(e) => fail!(e),
-            },
-            Op::StrCharLen { d, s, i } => match unsafe { heap.code_point_len(r!(s), i32_!(i)) } {
-                Ok(n) => set_i32!(d, n),
-                Err(e) => fail!(e),
-            },
-            Op::ToIndex { d, s } => {
-                let x = f64_!(s);
-                if x.fract() != 0.0 || !(i32::MIN as f64..=i32::MAX as f64).contains(&x) {
-                    fail!(RuntimeError::range(format!(
-                        "index {} is not a valid integer index",
-                        num::f64_to_string(x)
-                    )));
-                }
-                set_i32!(d, x as i32);
-            }
-            // SAFETY (array ops): reference registers hold live objects of
-            // `heap`; the type checker guarantees they are arrays.
-            Op::ArrLen { d, a } => set_i32!(d, unsafe { array_len(r!(a)) } as i32),
-            Op::ArrGet { d, a, i } => {
-                let index = i32_!(i) as i64;
-                match unsafe { array_get(r!(a), index) } {
-                    Some(v) => set!(d, v),
-                    None => fail!(array_index_error(r!(a), index)),
-                }
-            }
-            Op::ArrGetU8Fast { d, a, i } => {
-                set!(d, unsafe { array_get_u8_unchecked(r!(a), i32_!(i) as u32) });
-            }
-            Op::ArrGetI32Fast { d, a, i } => {
-                set!(d, unsafe {
-                    array_get_u32_unchecked(r!(a), i32_!(i) as u32)
-                });
-            }
-            Op::ArrGetF64Fast { d, a, i } => {
-                set!(d, unsafe {
-                    array_get_u64_unchecked(r!(a), i32_!(i) as u32)
-                });
-            }
-            Op::ArrGetRefFast { d, a, i } => {
-                set!(d, unsafe { array_get_unchecked(r!(a), i32_!(i) as u32) });
-            }
-            Op::ArrSet { a, i, v } => {
-                let index = i32_!(i) as i64;
-                let arr = r!(a);
-                let value = r!(v);
-                if !unsafe { heap.array_set_shaded(arr, index, value) } {
-                    if index == unsafe { array_len(arr) } as i64 {
-                        unsafe { heap.array_push(arr, value) };
-                        safepoint!();
-                    } else {
-                        fail!(array_index_error(arr, index));
-                    }
-                }
-            }
-            Op::ArrSetU8Fast { a, i, v } => {
-                unsafe { array_set_u8_unchecked(r!(a), i32_!(i) as u32, r!(v)) };
-            }
-            Op::ArrSetI32Fast { a, i, v } => {
-                unsafe { array_set_u32_unchecked(r!(a), i32_!(i) as u32, r!(v)) };
-            }
-            Op::ArrSetF64Fast { a, i, v } => {
-                unsafe { array_set_u64_unchecked(r!(a), i32_!(i) as u32, r!(v)) };
-            }
-            Op::ArrSetRefFast { a, i, v } => {
-                unsafe { heap.array_set_unchecked_shaded(r!(a), i32_!(i) as u32, r!(v)) };
-            }
-            Op::ArrPush { d, a, v } => {
-                let len = unsafe { heap.array_push(r!(a), r!(v)) };
-                if d != NO_REG {
-                    set_i32!(d, len as i32);
-                }
-                safepoint!();
-            }
-            Op::ArrPop { d, a } => match unsafe { array_pop(r!(a)) } {
-                Some(v) => set!(d, v),
-                None => fail!(RuntimeError::nullish()),
-            },
-            Op::StrIndexF64 { d, s, i } => match unsafe { heap.str_index(r!(s), f64_!(i)) } {
-                Ok(c) => {
-                    set!(d, c);
-                    safepoint!();
-                }
-                Err(e) => fail!(e),
-            },
-
-            Op::GlobalGet { d, g } => set!(d, unsafe { *globals.get_unchecked(g as usize) }),
-            Op::GlobalSet { g, s } => {
-                let v = r!(s);
-                unsafe { *globals.get_unchecked_mut(g as usize) = v };
-            }
-
-            Op::Call {
-                d,
-                func: callee_id,
-                args,
-            } => invoke!(d, callee_id as u32, args as u32),
-            Op::CallVirt { d, slot, args } => {
-                let receiver = r!(unsafe { *func.arg_pool.get_unchecked(args as usize) });
-                // SAFETY: the receiver is a live object of `heap`.
-                let class = unsafe { type_id_of(receiver) } - first_class;
-                let callee = unsafe {
-                    *prog
-                        .classes
-                        .get_unchecked(class as usize)
-                        .vtable
-                        .get_unchecked(slot as usize)
-                };
-                invoke!(d, callee, args as u32)
-            }
-            Op::New { d, class } => {
-                let c = unsafe { prog.classes.get_unchecked(class as usize) };
-                let obj = heap.alloc_object(
-                    unsafe { *class_types.get_unchecked(class as usize) },
-                    c.size,
-                );
-                set!(d, obj);
-                safepoint!();
-            }
-            // SAFETY (field ops): reference registers hold live objects of
-            // `heap`, and the compiler only emits offsets inside the
-            // object's class layout.
-            Op::FGet8 { d, o, off } => set!(d, unsafe { field::<u8>(r!(o), off) } as Raw),
-            Op::FGet32 { d, o, off } => set!(d, unsafe { field::<u32>(r!(o), off) } as Raw),
-            Op::FGet64 { d, o, off } => set!(d, unsafe { field::<u64>(r!(o), off) }),
-            Op::FGetRef { d, o, off } => {
-                let v = unsafe { read_ref_field(r!(o), off) };
-                if v == 0 {
-                    fail!(RuntimeError::new(
-                        ErrorKind::TypeError,
-                        "a field was read before it was initialized"
-                    ));
-                }
-                set!(d, v);
-            }
-            Op::FGetRefNull { d, o, off } => set!(d, unsafe { read_ref_field(r!(o), off) }),
-            Op::FSet8 { o, off, v } => unsafe { set_field::<u8>(r!(o), off, r!(v) as u8) },
-            Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(r!(o), off, r!(v) as u32) },
-            Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(r!(o), off, r!(v)) },
-            Op::FSetRef { o, off, v } => {
-                let obj = r!(o);
-                let val = r!(v);
-                heap.write_barrier(obj, val);
-                unsafe { write_ref_field(obj, off, val) }
-            }
-            Op::BoxNew { d, is_ref } => {
-                let b = heap.alloc_box(is_ref);
-                set!(d, b);
-                safepoint!();
-            }
-            // SAFETY (boxes and closures): reference registers hold live
-            // objects of `heap` of the kind the compiler expects.
-            Op::BoxGet { d, b } => set!(d, unsafe { field::<u64>(r!(b), 8) }),
-            Op::BoxSet { b, v } => unsafe { set_field::<u64>(r!(b), 8, r!(v)) },
-            Op::BoxSetRef { b, v } => {
-                let obj = r!(b);
-                let val = r!(v);
-                heap.write_barrier(obj, val);
-                unsafe { set_field::<u64>(obj, 8, val) }
-            }
-            Op::CapGet { d, env, idx } => {
-                set!(d, unsafe { field::<u64>(r!(env), 8 + 8 * idx) });
-            }
-            Op::CapSet { env, idx, v } => {
-                unsafe { set_field::<u64>(r!(env), 8 + 8 * idx, r!(v)) };
-            }
-            Op::CapSetRef { env, idx, v } => {
-                let obj = r!(env);
-                let val = r!(v);
-                heap.write_barrier(obj, val);
-                unsafe { set_field::<u64>(obj, 8 + 8 * idx, val) };
-            }
-            Op::CallClo { d, args } => {
-                let closure = r!(unsafe { *func.arg_pool.get_unchecked(args as usize) });
-                let callee = unsafe { aux_of(closure) };
-                invoke!(d, callee, args)
-            }
-            Op::BoxPrim { d, s, kind } => {
-                let p = heap.alloc_prim(prim_index(kind), r!(s));
-                set!(d, p);
-                safepoint!();
-            }
-            // SAFETY (union ops): union registers hold 0 or live objects.
-            Op::UnboxPrim { d, s } => set!(d, unsafe { field::<u64>(r!(s), 8) }),
-            Op::TypeOf { d, s } => {
-                let tag = typeof_tag(
-                    prog,
-                    first_class,
-                    unsafe { heap.kind_of(r!(s)) },
-                    closure_range,
-                );
-                let st = heap.alloc_str(tag);
-                set!(d, st);
-                safepoint!();
-            }
-            Op::ValueEq { d, a, b, equal } => {
-                let eq = unsafe { value_eq(heap, r!(a), r!(b)) };
-                set_bool!(d, eq == equal);
-            }
-            Op::DynIndex { d, o, i } => {
-                // SAFETY: `any` registers hold 0 or live objects.
-                match unsafe { dynamic::dyn_index(heap, prog, first_class, r!(o), r!(i)) } {
-                    Ok(v) => {
-                        set!(d, v);
-                        safepoint!();
-                    }
-                    Err(e) => fail!(e),
-                }
-            }
-            Op::DynSetIndex { o, i, v } => {
-                // SAFETY: as above.
-                match unsafe {
-                    dynamic::dyn_set_index(heap, prog, first_class, r!(o), r!(i), r!(v))
-                } {
-                    Ok(()) => safepoint!(),
-                    Err(e) => fail!(e),
-                }
-            }
-            // SAFETY (dictionary ops): the type checker guarantees a live
-            // dictionary and a string key.
-            Op::DictGet { d, o, k } => {
-                let v = unsafe { dynamic::dict_get(heap, r!(o), r!(k)) };
-                set!(d, v);
-                safepoint!();
-            }
-            Op::DictSet { o, k, v } => {
-                unsafe { dynamic::dict_set(heap, r!(o), r!(k), r!(v)) };
-                safepoint!();
-            }
-            Op::DictDelete { d, o, k } => {
-                let key = unsafe { heap.units(r!(k)) };
-                set_bool!(d, unsafe { tsl_runtime::dict_delete(r!(o), key) });
-            }
-            Op::DictHas { d, o, k } => {
-                let key = unsafe { heap.units(r!(k)) };
-                set_bool!(d, unsafe { tsl_runtime::dict_get(r!(o), key) }.is_some());
-            }
-            Op::ToError { d, s } => {
-                // SAFETY: the thrown value is 0 or a live object.
-                let err = unsafe { dynamic::to_error(heap, prog, class_types, first_class, r!(s)) };
-                set!(d, err);
-                safepoint!();
-            }
-            Op::DictKeys { d, o } => {
-                let ks = unsafe { heap.dict_keys(r!(o)) };
-                set!(d, ks);
-                safepoint!();
-            }
+            });
             // SAFETY: as above.
-            Op::DynAdd { d, a, b } => match unsafe { dynamic::dyn_add(heap, r!(a), r!(b)) } {
-                Ok(v) => {
-                    set!(d, v);
-                    safepoint!();
+            let c = unsafe { &mut *ctx };
+            let code_p = std::mem::take(&mut c.pending);
+            c.trace_len = 0;
+            let (thrown, error) = (env.thrown, env.error.take());
+            match code_p {
+                0 => r,
+                tsl_runtime::native::pending::THROWN => throw_value!(thrown),
+                tsl_runtime::native::pending::ERROR | tsl_runtime::native::pending::INTERRUPTED => {
+                    fail!(error.expect("a recorded error"))
                 }
-                Err(e) => fail!(e),
-            },
-            Op::CheckNonNull { s } => {
-                if is_nullish(r!(s)) {
-                    fail!(RuntimeError::nullish());
+                code_p => fail!(tsl_runtime::native::pending_error(code_p)),
+            }
+        }};
+    }
+
+    // The object of an array or field instruction (`Op::checks_null`):
+    // `undefined` / `null` fails as the null check fused into it would.
+    macro_rules! obj {
+        ($o:expr) => {{
+            let __v = r!($o);
+            if is_nullish(__v) {
+                fail!(fused_null_error(
+                    prog,
+                    func,
+                    (pc - 1) as u32,
+                    __v,
+                    &regs[base..]
+                ));
+            }
+            __v
+        }};
+    }
+
+    // (The inner loop ends only at a jump back: `round!`.)
+    loop {
+        if rounds == 0 {
+            rounds = slice;
+            let at = native.as_ref().and_then(|n| {
+                let l = func
+                    .loops
+                    .binary_search_by_key(&(pc as u32), |l| l.pc)
+                    .ok()?;
+                let l = &func.loops[l];
+                let entry =
+                    n.entry_at(cur, slice, l.block, || l.live.iter().map(|v| v.0).collect())?;
+                Some((entry, l))
+            });
+            if let Some((entry, l)) = at {
+                let args: Vec<Raw> = l.live.iter().map(|v| r!(v.1)).collect();
+                // The native code takes the place of the frame: what it returns
+                // or throws goes to the caller.
+                let done = invoke_native_slow(
+                    prog,
+                    heap,
+                    globals,
+                    ptr_globals,
+                    strings,
+                    hosts,
+                    data,
+                    pins,
+                    limits,
+                    &regs[..],
+                    &frames,
+                    None,
+                    entered_at,
+                    outer,
+                    class_types,
+                    first_class,
+                    closure_types,
+                    closure_range,
+                    native,
+                    ctx,
+                    gc_stress,
+                    entry,
+                    &args,
+                );
+                let returns = func.ret.is_some();
+                let done = match done {
+                    Ok(v) => Ok(v),
+                    Err(Unwind::Thrown(exc)) => Err(exc),
+                    Err(e) => return Err(e),
+                };
+                let Some(f) = frames.pop() else {
+                    return match done {
+                        Ok(v) => Ok(returns.then_some(v)),
+                        Err(exc) => Err(Unwind::Thrown(exc)),
+                    };
+                };
+                cur = f.func;
+                func = &prog.funcs[cur as usize];
+                code = func.code.as_slice();
+                pc = f.pc;
+                base = f.base;
+                match done {
+                    Ok(v) if returns && f.ret_dst != NO_REG => set!(f.ret_dst, v),
+                    Ok(_) => {}
+                    Err(exc) => throw_value!(exc),
                 }
             }
+        }
+        loop {
+            debug_assert!(pc < code.len());
+            // SAFETY: bytecode always terminates with Ret/RetVoid/Throw/Unreachable
+            // and all jump targets are validated at codegen time.
+            let op = unsafe { *code.get_unchecked(pc) };
+            pc += 1;
+            match op {
+                Op::ConstI32 { d, v } => set_i32!(d, v),
+                Op::ConstK { d, k } => set!(d, unsafe { *prog.consts.get_unchecked(k as usize) }),
+                Op::ConstStr { d, s } => set!(d, unsafe { *strings.get_unchecked(s as usize) }),
+                Op::Mov { d, s } => set!(d, r!(s)),
 
-            Op::Ext { idx } => match unsafe { *func.ext.get_unchecked(idx as usize) } {
-                ExtOp::Intrinsic { d, op, args, n } => {
-                    let mut argv = [0 as Raw; 8];
-                    for (i, slot) in argv.iter_mut().enumerate().take(n as usize) {
-                        *slot = r!(func.arg_pool[args as usize + i]);
+                Op::AddI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_add(i32_!(b))),
+                Op::AddI32Imm { d, a, imm } => set_i32!(d, i32_!(a).wrapping_add(imm as i32)),
+                Op::SubI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_sub(i32_!(b))),
+                Op::MulI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_mul(i32_!(b))),
+                Op::DivI32 { d, a, b } => {
+                    let y = i32_!(b);
+                    if y == 0 {
+                        fail!(RuntimeError::range("integer division by zero"));
                     }
-                    let console = data
-                        .get_mut(&std::any::TypeId::of::<tsl_runtime::Console>())
-                        .and_then(|b| b.downcast_mut::<tsl_runtime::Console>());
-                    let argv = &argv[..n as usize];
-                    // SAFETY: the checker gives the arguments their types.
-                    let result =
-                        match unsafe { json::program_intrinsic(op, heap, prog, first_class, argv) }
-                        {
-                            Some(r) => r,
-                            None => unsafe { heap.intrinsic(op, argv, console) },
-                        };
-                    match result {
-                        Ok(v) => {
-                            if d != NO_REG {
-                                set!(d, v);
-                            }
+                    set_i32!(d, i32_!(a).wrapping_div(y));
+                }
+                Op::RemI32 { d, a, b } => {
+                    let y = i32_!(b);
+                    if y == 0 {
+                        fail!(RuntimeError::range("integer remainder by zero"));
+                    }
+                    set_i32!(d, i32_!(a).wrapping_rem(y));
+                }
+                Op::ShlI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_shl(i32_!(b) as u32)),
+                Op::ShrI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_shr(i32_!(b) as u32)),
+                Op::UShrI32 { d, a, b } => {
+                    set_i32!(d, (i32_!(a) as u32).wrapping_shr(i32_!(b) as u32) as i32)
+                }
+                Op::AndI32 { d, a, b } => set_i32!(d, i32_!(a) & i32_!(b)),
+                Op::OrI32 { d, a, b } => set_i32!(d, i32_!(a) | i32_!(b)),
+                Op::XorI32 { d, a, b } => set_i32!(d, i32_!(a) ^ i32_!(b)),
+                Op::NegI32 { d, s } => set_i32!(d, i32_!(s).wrapping_neg()),
+                Op::BitNotI32 { d, s } => set_i32!(d, !i32_!(s)),
+
+                Op::AddI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_add(i64_!(b))),
+                Op::SubI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_sub(i64_!(b))),
+                Op::MulI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_mul(i64_!(b))),
+                Op::DivI64 { d, a, b } => {
+                    let y = i64_!(b);
+                    if y == 0 {
+                        fail!(RuntimeError::range("integer division by zero"));
+                    }
+                    set_i64!(d, i64_!(a).wrapping_div(y));
+                }
+                Op::RemI64 { d, a, b } => {
+                    let y = i64_!(b);
+                    if y == 0 {
+                        fail!(RuntimeError::range("integer remainder by zero"));
+                    }
+                    set_i64!(d, i64_!(a).wrapping_rem(y));
+                }
+                Op::ShlI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_shl(i64_!(b) as u32)),
+                Op::ShrI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_shr(i64_!(b) as u32)),
+                Op::UShrI64 { d, a, b } => {
+                    set_i64!(d, (i64_!(a) as u64).wrapping_shr(i64_!(b) as u32) as i64)
+                }
+                Op::AndI64 { d, a, b } => set_i64!(d, i64_!(a) & i64_!(b)),
+                Op::OrI64 { d, a, b } => set_i64!(d, i64_!(a) | i64_!(b)),
+                Op::XorI64 { d, a, b } => set_i64!(d, i64_!(a) ^ i64_!(b)),
+                Op::NegI64 { d, s } => set_i64!(d, i64_!(s).wrapping_neg()),
+                Op::BitNotI64 { d, s } => set_i64!(d, !i64_!(s)),
+
+                Op::AddF64 { d, a, b } => set_f64!(d, f64_!(a) + f64_!(b)),
+                Op::Math { d, op, a, b } => set_f64!(d, tsl_mir::eval_math(op, f64_!(a), f64_!(b))),
+                Op::SubF64 { d, a, b } => set_f64!(d, f64_!(a) - f64_!(b)),
+                Op::MulF64 { d, a, b } => set_f64!(d, f64_!(a) * f64_!(b)),
+                Op::DivF64 { d, a, b } => set_f64!(d, f64_!(a) / f64_!(b)),
+                Op::RemF64 { d, a, b } => set_f64!(d, f64_!(a) % f64_!(b)),
+                Op::PowF64 { d, a, b } => set_f64!(d, num::js_pow(f64_!(a), f64_!(b))),
+                Op::NegF64 { d, s } => set_f64!(d, -f64_!(s)),
+
+                Op::AddF32 { d, a, b } => set_f32!(d, f32_!(a) + f32_!(b)),
+                Op::SubF32 { d, a, b } => set_f32!(d, f32_!(a) - f32_!(b)),
+                Op::MulF32 { d, a, b } => set_f32!(d, f32_!(a) * f32_!(b)),
+                Op::DivF32 { d, a, b } => set_f32!(d, f32_!(a) / f32_!(b)),
+                Op::RemF32 { d, a, b } => set_f32!(d, f32_!(a) % f32_!(b)),
+                Op::PowF32 { d, a, b } => {
+                    set_f32!(d, num::js_pow(f32_!(a) as f64, f32_!(b) as f64) as f32)
+                }
+                Op::NegF32 { d, s } => set_f32!(d, -f32_!(s)),
+
+                // (A boolean is true when its low bit is set: `undefined` and
+                // `null` in a boolean slot are even.)
+                Op::NotBool { d, s } => set_bool!(d, r!(s) & 1 == 0),
+
+                Op::EqI32 { d, a, b } => set_bool!(d, i32_!(a) == i32_!(b)),
+                Op::NeI32 { d, a, b } => set_bool!(d, i32_!(a) != i32_!(b)),
+                Op::LtI32 { d, a, b } => set_bool!(d, i32_!(a) < i32_!(b)),
+                Op::LeI32 { d, a, b } => set_bool!(d, i32_!(a) <= i32_!(b)),
+                Op::EqI64 { d, a, b } => set_bool!(d, i64_!(a) == i64_!(b)),
+                Op::NeI64 { d, a, b } => set_bool!(d, i64_!(a) != i64_!(b)),
+                Op::LtI64 { d, a, b } => set_bool!(d, i64_!(a) < i64_!(b)),
+                Op::LeI64 { d, a, b } => set_bool!(d, i64_!(a) <= i64_!(b)),
+                Op::EqF64 { d, a, b } => set_bool!(d, num::f64_eq(f64_!(a), f64_!(b))),
+                Op::NeF64 { d, a, b } => set_bool!(d, !num::f64_eq(f64_!(a), f64_!(b))),
+                Op::LtF64 { d, a, b } => set_bool!(d, f64_!(a) < f64_!(b)),
+                Op::LeF64 { d, a, b } => set_bool!(d, f64_!(a) <= f64_!(b)),
+                Op::EqF32 { d, a, b } => set_bool!(d, f32_!(a) == f32_!(b)),
+                Op::NeF32 { d, a, b } => set_bool!(d, f32_!(a) != f32_!(b)),
+                Op::LtF32 { d, a, b } => set_bool!(d, f32_!(a) < f32_!(b)),
+                Op::LeF32 { d, a, b } => set_bool!(d, f32_!(a) <= f32_!(b)),
+                // SAFETY (string operations): string registers hold live
+                // strings of `heap`.
+                Op::EqStr { d, a, b } => set_bool!(d, unsafe { str_eq(r!(a), r!(b)) }),
+                Op::NeStr { d, a, b } => set_bool!(d, !unsafe { str_eq(r!(a), r!(b)) }),
+                Op::LtStr { d, a, b } => set_bool!(d, unsafe { str_cmp(r!(a), r!(b)) }.is_lt()),
+                Op::LeStr { d, a, b } => set_bool!(d, unsafe { str_cmp(r!(a), r!(b)) }.is_le()),
+
+                Op::Conv { op, d, s } => {
+                    let v = r!(s);
+                    set!(d, convert(op, v, heap));
+                    if matches!(
+                        op,
+                        ConvOp::BoolToStr
+                            | ConvOp::I32ToStr
+                            | ConvOp::I64ToStr
+                            | ConvOp::F32ToStr
+                            | ConvOp::F64ToStr
+                            | ConvOp::UnionToStr
+                    ) {
+                        safepoint!();
+                    }
+                }
+                Op::StrLen { d, s } => set_i32!(d, unsafe { str_len(r!(s)) } as i32),
+                Op::StrIndex { d, s, i } => match unsafe { heap.str_index(r!(s), i32_!(i) as f64) }
+                {
+                    Ok(c) => {
+                        set!(d, c);
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
+                },
+                Op::StrCodeUnit { d, s, i } => {
+                    set_f64!(d, unsafe { heap.char_code_at(r!(s), f64_!(i)) })
+                }
+                Op::StrCodePointStr { d, s, i } => {
+                    match unsafe { heap.code_point_string(r!(s), i32_!(i)) } {
+                        Ok(c) => {
+                            set!(d, c);
+                            safepoint!();
                         }
                         Err(e) => fail!(e),
                     }
-                    safepoint!();
                 }
-                ExtOp::ArrNew {
-                    d,
-                    size,
-                    is_ref,
-                    prim,
-                    args,
-                    n,
-                } => {
-                    let arr = heap.alloc_array(ElemLayout { size, is_ref, prim }, n as u32);
-                    for k in 0..n as usize {
-                        let v = r!(func.arg_pool[args as usize + k]);
-                        // SAFETY: `arr` was just allocated with `n` elements.
-                        unsafe { array_set(arr, k as i64, v) };
+                Op::StrCharLen { d, s, i } => match unsafe { heap.code_point_len(r!(s), i32_!(i)) }
+                {
+                    Ok(n) => set_i32!(d, n),
+                    Err(e) => fail!(e),
+                },
+                Op::ToIndex { d, s } => {
+                    set_i32!(d, tsl_runtime::num::f64_to_index(f64_!(s)));
+                }
+                // SAFETY (array ops): reference registers hold live objects of
+                // `heap`; the type checker guarantees they are arrays.
+                Op::ArrLen { d, a } => set_i32!(d, unsafe { array_len(obj!(a)) } as i32),
+                Op::ArrGet { d, a, i } => {
+                    let index = i32_!(i) as i64;
+                    match unsafe { array_get(obj!(a), index) } {
+                        Some(v) => set!(d, v),
+                        None => match unsafe { missing_elem_of(r!(a)) } {
+                            Some(v) => set!(d, v),
+                            None => fail!(array_index_error(r!(a), index)),
+                        },
                     }
-                    set!(d, arr);
+                }
+                Op::ArrGetU8Fast { d, a, i } => {
+                    set!(d, unsafe {
+                        array_get_u8_unchecked(obj!(a), i32_!(i) as u32)
+                    });
+                }
+                Op::ArrGetI32Fast { d, a, i } => {
+                    set!(d, unsafe {
+                        array_get_u32_unchecked(obj!(a), i32_!(i) as u32)
+                    });
+                }
+                Op::ArrGetF64Fast { d, a, i } => {
+                    set!(d, unsafe {
+                        array_get_u64_unchecked(obj!(a), i32_!(i) as u32)
+                    });
+                }
+                Op::ArrGetRefFast { d, a, i } => {
+                    set!(d, unsafe { array_get_unchecked(obj!(a), i32_!(i) as u32) });
+                }
+                Op::ArrSet { a, i, v } => {
+                    let index = i32_!(i) as i64;
+                    let arr = obj!(a);
+                    let value = r!(v);
+                    if !unsafe { heap.array_set_shaded(arr, index, value) } {
+                        match unsafe { heap.array_set_grow(arr, index, value) } {
+                            Ok(true) => safepoint!(),
+                            Ok(false) => fail!(array_index_error(arr, index)),
+                            Err(e) => fail!(e),
+                        }
+                    }
+                }
+                Op::ArrSetU8Fast { a, i, v } => {
+                    unsafe { array_set_u8_unchecked(obj!(a), i32_!(i) as u32, r!(v)) };
+                }
+                Op::ArrSetI32Fast { a, i, v } => {
+                    unsafe { array_set_u32_unchecked(obj!(a), i32_!(i) as u32, r!(v)) };
+                }
+                Op::ArrSetF64Fast { a, i, v } => {
+                    unsafe { array_set_u64_unchecked(obj!(a), i32_!(i) as u32, r!(v)) };
+                }
+                Op::BytesGet { d, b, o, kind } => {
+                    let (op, little) = tsl_bytecode::bytes_op(kind);
+                    let args = [r!(b), r!(o), little as Raw];
+                    // SAFETY: the checker gives the arguments their types.
+                    match unsafe { tsl_runtime::bytes::bytes_op(op, &args) } {
+                        Ok(v) => set!(d, v),
+                        Err(e) => fail!(e),
+                    }
+                }
+                Op::BytesSet { b, o, v, kind } => {
+                    let (op, little) = tsl_bytecode::bytes_op(kind);
+                    let args = [r!(b), r!(o), r!(v), little as Raw];
+                    // SAFETY: as above.
+                    if let Err(e) = unsafe { tsl_runtime::bytes::bytes_op(op, &args) } {
+                        fail!(e);
+                    }
+                }
+                Op::ElemIndex { d, i, len } => {
+                    match tsl_runtime::bytes::elem_index(f64::from_bits(r!(i) as u64), i32_!(len)) {
+                        Ok(k) => set_i32!(d, k),
+                        Err(e) => fail!(e),
+                    }
+                }
+                Op::ElemSlot { d, i, len } => {
+                    let k =
+                        tsl_runtime::bytes::elem_index(f64::from_bits(r!(i) as u64), i32_!(len));
+                    set_i32!(d, k.unwrap_or(-1));
+                }
+                Op::ArrSetRefFast { a, i, v } => {
+                    unsafe { heap.array_set_unchecked_shaded(obj!(a), i32_!(i) as u32, r!(v)) };
+                }
+                Op::ArrPush { d, a, v } => {
+                    let len = match unsafe { heap.array_push(r!(a), r!(v)) } {
+                        Ok(len) => len,
+                        Err(e) => fail!(e),
+                    };
+                    if d != NO_REG {
+                        set_i32!(d, len as i32);
+                    }
                     safepoint!();
                 }
-                ExtOp::Call {
+                // (An empty array gives `undefined`.)
+                Op::ArrPop { d, a } => match unsafe { array_pop(r!(a)) } {
+                    Some(v) => set!(d, v),
+                    None => match unsafe { missing_elem_of(r!(a)) } {
+                        Some(m) => set!(d, m),
+                        None => fail!(RuntimeError::nullish()),
+                    },
+                },
+                Op::StrIndexF64 { d, s, i } => match unsafe { heap.str_index(r!(s), f64_!(i)) } {
+                    Ok(c) => {
+                        set!(d, c);
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
+                },
+
+                Op::GlobalGet { d, g } => set!(d, unsafe { *globals.get_unchecked(g as usize) }),
+                Op::GlobalSet { g, s } => {
+                    let v = r!(s);
+                    unsafe { *globals.get_unchecked_mut(g as usize) = v };
+                }
+
+                Op::Call {
                     d,
                     func: callee_id,
                     args,
-                } => invoke!(d, callee_id, args),
-                ExtOp::CallVirt { d, slot, args } => {
-                    let receiver = r!(func.arg_pool[args as usize]);
+                } => invoke!(d, callee_id as u32, args as u32),
+                Op::CallVirt { d, slot, args } => {
+                    let receiver = r!(unsafe { *func.arg_pool.get_unchecked(args as usize) });
                     // SAFETY: the receiver is a live object of `heap`.
                     let class = unsafe { type_id_of(receiver) } - first_class;
-                    let callee = prog.classes[class as usize].vtable[slot as usize];
+                    let callee = unsafe {
+                        *prog
+                            .classes
+                            .get_unchecked(class as usize)
+                            .vtable
+                            .get_unchecked(slot as usize)
+                    };
+                    invoke!(d, callee, args as u32)
+                }
+                Op::New { d, class } => {
+                    let c = unsafe { prog.classes.get_unchecked(class as usize) };
+                    let obj = heap.alloc_object(
+                        unsafe { *class_types.get_unchecked(class as usize) },
+                        c.size,
+                    );
+                    if !c.init.is_empty() {
+                        unsafe { init_fields(obj, &c.init) };
+                    }
+                    set!(d, obj);
+                    safepoint!();
+                }
+                // SAFETY (field ops): reference registers hold live objects of
+                // `heap`, and the compiler only emits offsets inside the
+                // object's class layout.
+                Op::FGet8 { d, o, off } => set!(d, unsafe { field::<u8>(obj!(o), off) } as Raw),
+                Op::FGet32 { d, o, off } => set!(d, unsafe { field::<u32>(obj!(o), off) } as Raw),
+                Op::FGet64 { d, o, off } => set!(d, unsafe { field::<u64>(obj!(o), off) }),
+                Op::FGetRef { d, o, off } => set!(d, unsafe { read_ref_field(obj!(o), off) }),
+                Op::FSet8 { o, off, v } => unsafe { set_field::<u8>(obj!(o), off, r!(v) as u8) },
+                Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(obj!(o), off, r!(v) as u32) },
+                Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(obj!(o), off, r!(v)) },
+                Op::FSetRef { o, off, v } => {
+                    let obj = obj!(o);
+                    let val = r!(v);
+                    // SAFETY: the object and the stored value are live (or `null` /
+                    // `undefined`).
+                    unsafe { heap.write_barrier(obj, val) };
+                    unsafe { write_ref_field(obj, off, val) }
+                }
+                Op::BoxNew { d, is_ref } => {
+                    let b = heap.alloc_box(is_ref);
+                    set!(d, b);
+                    safepoint!();
+                }
+                // SAFETY (boxes and closures): reference registers hold live
+                // objects of `heap` of the kind the compiler expects.
+                Op::BoxGet { d, b } => set!(d, unsafe { field::<u64>(r!(b), 8) }),
+                Op::BoxSet { b, v } => unsafe { set_field::<u64>(r!(b), 8, r!(v)) },
+                Op::BoxSetRef { b, v } => {
+                    let obj = r!(b);
+                    let val = r!(v);
+                    // SAFETY: as above.
+                    unsafe { heap.write_barrier(obj, val) };
+                    unsafe { set_field::<u64>(obj, 8, val) }
+                }
+                Op::CapGet { d, env, idx } => {
+                    set!(d, unsafe { field::<u64>(r!(env), 8 + 8 * idx) });
+                }
+                Op::CapSet { env, idx, v } => {
+                    unsafe { set_field::<u64>(r!(env), 8 + 8 * idx, r!(v)) };
+                }
+                Op::CapSetRef { env, idx, v } => {
+                    let obj = r!(env);
+                    let val = r!(v);
+                    // SAFETY: as above.
+                    unsafe { heap.write_barrier(obj, val) };
+                    unsafe { set_field::<u64>(obj, 8 + 8 * idx, val) };
+                }
+                Op::CallClo { d, args } => {
+                    let closure = r!(unsafe { *func.arg_pool.get_unchecked(args as usize) });
+                    let callee = unsafe { aux_of(closure) };
                     invoke!(d, callee, args)
                 }
-                ExtOp::Concat { d, args, n } => {
-                    let pool = &func.arg_pool[args as usize..];
-                    let mut parts = [0; 16];
-                    let kinds =
-                        (0..4).fold(0u64, |k, i| k | (pool[n as usize + i] as u64) << (16 * i));
-                    let r = if n as usize <= parts.len() {
-                        for (i, p) in parts.iter_mut().enumerate().take(n as usize) {
-                            *p = r!(pool[i]);
-                        }
-                        // SAFETY: string operands are live strings.
-                        unsafe { heap.concat(&parts[..n as usize], kinds) }
-                    } else {
-                        let all: Vec<Raw> = (0..n as usize).map(|i| r!(pool[i])).collect();
-                        // SAFETY: as above.
-                        unsafe { heap.concat(&all, kinds) }
+                Op::BoxPrim { d, s, kind } => {
+                    let p = heap.alloc_prim(kind.tag(), r!(s));
+                    set!(d, p);
+                    safepoint!();
+                }
+                // SAFETY (union ops): union registers hold 0 or live objects.
+                Op::UnboxPrim { d, s, kind } => {
+                    set!(d, unsafe { tsl_runtime::unbox_prim(kind.tag(), r!(s)) })
+                }
+                Op::TypeOf { d, s, prim } => {
+                    let tag = match prim {
+                        Some(k) => prim_typeof(k, r!(s)),
+                        None => typeof_tag(
+                            prog,
+                            first_class,
+                            unsafe { heap.kind_of(r!(s)) },
+                            closure_range,
+                        ),
                     };
-                    match r {
-                        Ok(s) => {
-                            set!(d, s);
+                    let st = heap.alloc_str(tag);
+                    set!(d, st);
+                    safepoint!();
+                }
+                Op::ValueEq { d, a, b, equal } => {
+                    let eq = unsafe { value_eq(heap, r!(a), r!(b)) };
+                    set_bool!(d, eq == equal);
+                }
+                Op::DynIndex { d, o, i } => {
+                    // SAFETY: `any` registers hold 0 or live objects.
+                    match unsafe { dynamic::dyn_index(heap, prog, first_class, r!(o), r!(i)) } {
+                        Ok(v) => {
+                            set!(d, v);
                             safepoint!();
                         }
                         Err(e) => fail!(e),
                     }
                 }
-                ExtOp::IGet {
-                    d,
-                    o,
-                    iface,
-                    member,
-                } => {
-                    let obj = r!(o);
-                    let Some(t) = itable(prog, obj, first_class, iface) else {
-                        fail!(no_itable());
-                    };
-                    let (off, size, check_init, is_ref) = t.fields[member as usize];
-                    // SAFETY: the itable gives a field of the object's class.
-                    let v = unsafe {
-                        if is_ref {
-                            read_ref_field(obj, off)
-                        } else {
-                            match size {
-                                1 => field::<u8>(obj, off) as Raw,
-                                4 => field::<u32>(obj, off) as Raw,
-                                _ => field::<u64>(obj, off),
-                            }
-                        }
-                    };
-                    if check_init && v == 0 {
-                        fail!(RuntimeError::new(
-                            ErrorKind::TypeError,
-                            "a field was read before it was initialized"
-                        ));
-                    }
+                // SAFETY (dictionary ops): the type checker guarantees a live
+                // dictionary and a string key.
+                Op::DictGet { d, o, k } => {
+                    let v = unsafe { dynamic::dict_get(heap, r!(o), r!(k)) };
                     set!(d, v);
-                }
-                ExtOp::ISet {
-                    o,
-                    iface,
-                    member,
-                    v,
-                } => {
-                    let obj = r!(o);
-                    let Some(t) = itable(prog, obj, first_class, iface) else {
-                        fail!(no_itable());
-                    };
-                    let (off, size, _, is_ref) = t.fields[member as usize];
-                    let value = r!(v);
-                    // SAFETY: as above.
-                    unsafe {
-                        if is_ref {
-                            heap.write_barrier(obj, value);
-                            write_ref_field(obj, off, value);
-                        } else {
-                            match size {
-                                1 => set_field::<u8>(obj, off, value as u8),
-                                4 => set_field::<u32>(obj, off, value as u32),
-                                _ => set_field::<u64>(obj, off, value),
-                            }
-                        }
-                    }
-                }
-                ExtOp::ICall {
-                    d,
-                    iface,
-                    method,
-                    args,
-                } => {
-                    let receiver = r!(func.arg_pool[args as usize]);
-                    let Some(t) = itable(prog, receiver, first_class, iface) else {
-                        fail!(no_itable());
-                    };
-                    let callee = t.methods[method as usize];
-                    invoke!(d, callee, args)
-                }
-                ExtOp::NewClo {
-                    d,
-                    func: f,
-                    args,
-                    n,
-                } => {
-                    let ty = closure_types[f as usize].expect("closure function");
-                    let obj = heap.alloc_object_aux(ty, 8 + 8 * n as u32, f);
-                    for k in 0..n as usize {
-                        let v = r!(func.arg_pool[args as usize + k]);
-                        unsafe { set_field::<u64>(obj, 8 + 8 * k as u16, v) };
-                    }
-                    set!(d, obj);
                     safepoint!();
                 }
-                ExtOp::TypeTest { d, s, test } => {
+                Op::DictSet { o, k, v } => {
+                    unsafe { dynamic::dict_set(heap, r!(o), r!(k), r!(v)) };
+                    safepoint!();
+                }
+                Op::DictDelete { d, o, k } => {
+                    let key = unsafe { heap.units(r!(k)) };
+                    set_bool!(d, unsafe { tsl_runtime::dict_delete(r!(o), key) });
+                }
+                Op::DictHas { d, o, k } => {
+                    let key = unsafe { heap.units(r!(k)) };
+                    set_bool!(d, unsafe { tsl_runtime::dict_get(r!(o), key) }.is_some());
+                }
+                Op::DictKeys { d, o } => {
+                    let ks = unsafe { heap.dict_keys(r!(o)) };
+                    set!(d, ks);
+                    safepoint!();
+                }
+                Op::NullTest { d, s, test } => {
                     let v = r!(s);
-                    let kind = unsafe { heap.kind_of(v) };
-                    let is_closure = |t: u32| t >= closure_range.0 && t < closure_range.1;
-                    let ok = match test {
-                        TypeTest::Null => kind == ValueKind::Null,
-                        TypeTest::Undefined => kind == ValueKind::Undefined,
-                        TypeTest::Nullish => is_nullish(v),
-                        TypeTest::Prim(p) => kind == ValueKind::Prim(prim_index(p)),
-                        TypeTest::Str => kind == ValueKind::Str,
-                        TypeTest::Array => kind == ValueKind::Array,
-                        TypeTest::Function => {
-                            matches!(kind, ValueKind::Object(t) if is_closure(t))
+                    set_bool!(
+                        d,
+                        match test {
+                            0 => v == tsl_runtime::UNDEFINED,
+                            1 => v == tsl_runtime::NULL,
+                            _ => is_nullish(v),
                         }
-                        TypeTest::Class(c) => instance_of(prog, v, first_class, n_classes, c),
-                        TypeTest::Object => {
-                            matches!(kind, ValueKind::Object(t) if !is_closure(t))
-                        }
-                    };
-                    set_bool!(d, ok);
+                    )
                 }
-                ExtOp::JsonParse { d, s, t } => {
-                    // SAFETY: `s` holds a live string.
-                    let r = unsafe {
-                        json::parse_into(
-                            heap,
-                            prog,
-                            first_class,
-                            r!(s),
-                            &prog.json_types[t as usize],
-                        )
-                    };
-                    match r {
-                        Ok(v) => {
-                            set!(d, v);
-                            safepoint!();
-                        }
-                        Err(e) => fail!(e),
+                Op::CheckNonNull { s, what, aux } => {
+                    let v = r!(s);
+                    if is_nullish(v) {
+                        // (`aux` is a register only for the index keys.)
+                        let index = if what >> 2 == tsl_runtime::null_use::KEY_NAME {
+                            0
+                        } else {
+                            r!(aux)
+                        };
+                        fail!(null_use_error(prog, v, what, aux, index));
                     }
                 }
-                ExtOp::CheckedCast { d, s, t } => {
-                    // SAFETY: `any` registers hold 0 or live objects.
-                    let r = unsafe {
-                        dynamic::checked_cast(
-                            heap,
-                            prog,
-                            first_class,
-                            r!(s),
-                            &prog.casts[t as usize],
-                        )
-                    };
-                    match r {
-                        Ok(v) => {
-                            set!(d, v);
-                            safepoint!();
-                        }
-                        Err(e) => fail!(e),
-                    }
-                }
-                ExtOp::DynGet { d, o, name, ic } => {
-                    // SAFETY: as above.
-                    let r = unsafe {
-                        dynamic::dyn_get(
-                            heap,
-                            prog,
-                            first_class,
-                            r!(o),
-                            &prog.strings[name as usize],
-                            ic,
-                        )
-                    };
-                    match r {
-                        Ok(v) => {
-                            set!(d, v);
-                            safepoint!();
-                        }
-                        Err(e) => fail!(e),
-                    }
-                }
-                ExtOp::DynSet { o, name, v, ic } => {
-                    // SAFETY: `any` registers hold 0 or live objects.
-                    let r = unsafe {
-                        dynamic::dyn_set(
-                            heap,
-                            prog,
-                            first_class,
-                            r!(o),
-                            &prog.strings[name as usize],
-                            r!(v),
-                            ic,
-                        )
-                    };
-                    match r {
-                        Ok(()) => safepoint!(),
-                        Err(e) => fail!(e),
-                    }
-                }
-                ExtOp::DynObject { d, keys, args, n } => {
-                    let keys: Vec<&str> = prog.key_lists[keys as usize]
-                        .iter()
-                        .map(|k| prog.strings[*k as usize].as_str())
-                        .collect();
-                    let values: Vec<Raw> = (0..n as usize)
-                        .map(|i| r!(func.arg_pool[args as usize + i]))
-                        .collect();
-                    let obj = dynamic::dyn_new(heap, &keys, &values);
-                    set!(d, obj);
-                    safepoint!();
-                }
-                ExtOp::DictNew {
-                    d,
-                    size,
-                    is_ref,
-                    prim,
-                    keys,
-                    args,
-                    n,
-                } => {
-                    let keys: Vec<Raw> = prog.key_lists[keys as usize]
-                        .iter()
-                        .map(|k| strings[*k as usize])
-                        .collect();
-                    let values: Vec<Raw> = (0..n as usize)
-                        .map(|i| r!(func.arg_pool[args as usize + i]))
-                        .collect();
-                    let layout = ElemLayout { size, is_ref, prim };
-                    let dict = dynamic::dict_new(heap, layout, &keys, &values);
-                    set!(d, dict);
-                    safepoint!();
-                }
-                ExtOp::DynDelete { d, o, name } => {
-                    // SAFETY: as above.
-                    match unsafe { dynamic::dyn_delete(heap, r!(o), &prog.strings[name as usize]) }
-                    {
-                        Ok(b) => {
-                            set_bool!(d, b);
-                            safepoint!();
-                        }
-                        Err(e) => fail!(e),
-                    }
-                }
-                ExtOp::DynCall { d, args, n, name } => {
-                    let argv: Vec<Raw> = (0..n as usize)
-                        .map(|i| r!(func.arg_pool[args as usize + i]))
-                        .collect();
-                    // SAFETY: `ctx` is the machine's context.
-                    let fbase = unsafe { (*ctx).fstack_top };
-                    let mut env = Env {
-                        prog,
-                        heap: &mut *heap,
-                        ptr_globals,
-                        strings,
-                        hosts,
-                        data: &mut *data,
-                        pins,
-                        limits: &mut *limits,
-                        seg: Outer {
-                            regs: &regs[..],
-                            frames: &frames,
-                            cur: Some((cur, base, pc)),
-                            fbase,
-                            entered_at,
-                            parent: outer,
-                        },
-                        class_types,
-                        first_class,
-                        closure_types,
-                        closure_range,
-                        native,
-                        gc_stress,
-                        error: None,
-                        thrown: 0,
-                    };
-                    let name = (name != u32::MAX).then(|| prog.strings[name as usize].as_str());
-                    let r = in_env(ctx, &mut env, globals, || {
-                        // SAFETY: the environment is set for this call.
-                        unsafe { native::dyn_call(ctx, name, &argv) }
-                    });
-                    // SAFETY: as above.
-                    let c = unsafe { &mut *ctx };
-                    let code_p = std::mem::take(&mut c.pending);
-                    c.trace_len = 0;
-                    let (thrown, error) = (env.thrown, env.error.take());
-                    match code_p {
-                        0 => set!(d, r),
-                        tsl_runtime::native::pending::THROWN => throw_value!(thrown),
-                        tsl_runtime::native::pending::ERROR
-                        | tsl_runtime::native::pending::INTERRUPTED => {
-                            fail!(error.expect("a recorded error"))
-                        }
-                        code_p => fail!(tsl_runtime::native::pending_error(code_p)),
-                    }
-                }
-                ExtOp::InstOf { d, o, class } => {
-                    set_bool!(d, instance_of(prog, r!(o), first_class, n_classes, class));
-                }
-                ExtOp::CallHost { d, host, args } => {
-                    let sig = &prog.hosts[host as usize];
-                    let mut argv: [Raw; 8] = [0; 8];
-                    let n = sig.params.len();
-                    let mut big = Vec::new();
-                    let argv: &[Raw] = if n <= argv.len() {
-                        for (i, slot) in argv.iter_mut().enumerate().take(n) {
+
+                Op::Ext { idx } => match unsafe { *func.ext.get_unchecked(idx as usize) } {
+                    ExtOp::Intrinsic { d, op, args, n } => {
+                        let mut argv = [0 as Raw; tsl_bytecode::MAX_INTRINSIC_ARGS];
+                        for (i, slot) in argv.iter_mut().enumerate().take(n as usize) {
                             *slot = r!(func.arg_pool[args as usize + i]);
                         }
-                        &argv[..n]
-                    } else {
-                        big.extend((0..n).map(|i| r!(func.arg_pool[args as usize + i])));
-                        &big
-                    };
-                    // SAFETY: `ctx` is the machine's context.
-                    let fbase = unsafe { (*ctx).fstack_top };
-                    let mut env = Env {
-                        prog,
-                        heap: &mut *heap,
-                        ptr_globals,
-                        strings,
-                        hosts,
-                        data: &mut *data,
-                        pins,
-                        limits: &mut *limits,
-                        seg: Outer {
-                            regs: &regs[..],
-                            frames: &frames,
-                            cur: Some((cur, base, pc)),
-                            fbase,
-                            entered_at,
-                            parent: outer,
-                        },
-                        class_types,
-                        first_class,
-                        closure_types,
-                        closure_range,
-                        native,
-                        gc_stress,
-                        error: None,
-                        thrown: 0,
-                    };
-                    let result = host_call(ctx, &mut env, globals, host, argv);
-                    match result {
-                        Ok(v) => {
-                            if d != NO_REG {
-                                set!(d, v);
+                        let console = data
+                            .get_mut(&std::any::TypeId::of::<tsl_runtime::Console>())
+                            .and_then(|b| b.downcast_mut::<tsl_runtime::Console>());
+                        let argv = &argv[..n as usize];
+                        // SAFETY: the checker gives the arguments their types.
+                        let result = match unsafe {
+                            json::program_intrinsic(op, heap, prog, first_class, argv)
+                        } {
+                            Some(r) => r,
+                            None => unsafe { heap.intrinsic(op, argv, console) },
+                        };
+                        match result {
+                            Ok(v) => {
+                                if d != NO_REG {
+                                    set!(d, v);
+                                }
+                            }
+                            Err(e) => fail!(e),
+                        }
+                        safepoint!();
+                    }
+                    ExtOp::ArrNew {
+                        d,
+                        size,
+                        is_ref,
+                        prim,
+                        args,
+                        n,
+                        ty,
+                    } => {
+                        let arr = heap.alloc_array(ElemLayout { size, is_ref, prim }, n as u32);
+                        // SAFETY: `arr` was just allocated with `n` elements.
+                        unsafe {
+                            tsl_runtime::set_array_type(arr, heap.array_type_id(ty));
+                            for k in 0..n as usize {
+                                let v = r!(func.arg_pool[args as usize + k]);
+                                array_set(arr, k as i64, v);
                             }
                         }
-                        Err(e) => fail!(e),
+                        set!(d, arr);
+                        safepoint!();
                     }
-                    safepoint!();
-                }
-            },
+                    ExtOp::ArrTag { a, ty } => {
+                        // SAFETY: array registers hold live arrays.
+                        unsafe { tsl_runtime::set_array_type(r!(a), heap.array_type_id(ty)) };
+                    }
+                    ExtOp::ArrStoreCheck { a, i, v, ty } => {
+                        // SAFETY: array registers hold live arrays, reference
+                        // registers 0 or live objects.
+                        let r = unsafe {
+                            dynamic::array_store_check(
+                                heap,
+                                prog,
+                                first_class,
+                                r!(a),
+                                r!(i) as i32 as i64,
+                                r!(v),
+                                ty,
+                            )
+                        };
+                        if let Err(e) = r {
+                            fail!(e);
+                        }
+                    }
+                    ExtOp::Call {
+                        d,
+                        func: callee_id,
+                        args,
+                    } => invoke!(d, callee_id, args),
+                    ExtOp::CallVirt { d, slot, args } => {
+                        let receiver = r!(func.arg_pool[args as usize]);
+                        // SAFETY: the receiver is a live object of `heap`.
+                        let class = unsafe { type_id_of(receiver) } - first_class;
+                        let callee = prog.classes[class as usize].vtable[slot as usize];
+                        invoke!(d, callee, args)
+                    }
+                    ExtOp::Concat { d, args, n } => {
+                        let pool = &func.arg_pool[args as usize..];
+                        let mut parts = [0; 16];
+                        let kinds =
+                            (0..4).fold(0u64, |k, i| k | (pool[n as usize + i] as u64) << (16 * i));
+                        let r = if n as usize <= parts.len() {
+                            for (i, p) in parts.iter_mut().enumerate().take(n as usize) {
+                                *p = r!(pool[i]);
+                            }
+                            // SAFETY: string operands are live strings.
+                            unsafe { heap.concat(&parts[..n as usize], kinds) }
+                        } else {
+                            let all: Vec<Raw> = (0..n as usize).map(|i| r!(pool[i])).collect();
+                            // SAFETY: as above.
+                            unsafe { heap.concat(&all, kinds) }
+                        };
+                        match r {
+                            Ok(s) => {
+                                set!(d, s);
+                                safepoint!();
+                            }
+                            Err(e) => fail!(e),
+                        }
+                    }
+                    ExtOp::IGet {
+                        d,
+                        o,
+                        iface,
+                        member,
+                    } => {
+                        // SAFETY: interface registers hold live objects.
+                        match unsafe { iface_read(prog, heap, first_class, r!(o), iface, member) } {
+                            Ok(Some(v)) => set!(d, v),
+                            Ok(None) => {
+                                let obj = r!(o);
+                                let v = in_native!(native::iface_get_dyn(
+                                    ctx,
+                                    obj,
+                                    iface as u32,
+                                    member as u32
+                                ));
+                                set!(d, v);
+                            }
+                            Err(e) => fail!(e),
+                        }
+                    }
+                    ExtOp::ISet {
+                        o,
+                        iface,
+                        member,
+                        v,
+                    } => {
+                        // SAFETY: as above.
+                        let r = unsafe {
+                            iface_write(prog, heap, first_class, r!(o), iface, member, r!(v))
+                        };
+                        match r {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let (obj, val) = (r!(o), r!(v));
+                                in_native!({
+                                    native::iface_set_dyn(
+                                        ctx,
+                                        obj,
+                                        iface as u32,
+                                        member as u32,
+                                        val,
+                                    );
+                                    0
+                                });
+                            }
+                            Err(e) => fail!(e),
+                        }
+                    }
+                    ExtOp::ICall {
+                        d,
+                        iface,
+                        method,
+                        args,
+                    } => {
+                        let receiver = r!(func.arg_pool[args as usize]);
+                        let Some(t) = itable(prog, heap, receiver, first_class, iface) else {
+                            let n = prog
+                                .ifaces
+                                .get(iface as usize)
+                                .and_then(|m| m.methods.get(method as usize))
+                                .map_or(1, |m| m.params.len() + 1);
+                            let argv: Vec<Raw> = (0..n)
+                                .map(|i| r!(func.arg_pool[args as usize + i]))
+                                .collect();
+                            let r = in_native!(native::call_iface_dyn(
+                                ctx,
+                                iface as u32,
+                                method as u32,
+                                &argv
+                            ));
+                            if d != NO_REG {
+                                set!(d, r);
+                            }
+                            continue;
+                        };
+                        let callee = t.methods[method as usize];
+                        invoke!(d, callee, args)
+                    }
+                    ExtOp::NewClo {
+                        d,
+                        func: f,
+                        args,
+                        n,
+                    } => {
+                        let ty = closure_types[f as usize].expect("closure function");
+                        let obj = heap.alloc_object_aux(ty, 8 + 8 * n as u32, f);
+                        for k in 0..n as usize {
+                            let v = r!(func.arg_pool[args as usize + k]);
+                            unsafe { set_field::<u64>(obj, 8 + 8 * k as u16, v) };
+                        }
+                        set!(d, obj);
+                        safepoint!();
+                    }
+                    ExtOp::TypeTest { d, s, test, prim } => {
+                        let ok = match prim {
+                            Some(k) => prim_type_test(k, r!(s), test),
+                            // SAFETY: tested registers hold 0 or live objects.
+                            None => unsafe {
+                                type_test(prog, heap, first_class, closure_range, r!(s), test)
+                            },
+                        };
+                        set_bool!(d, ok);
+                    }
+                    ExtOp::CheckedCast { d, s, t } => {
+                        // SAFETY: `any` registers hold 0 or live objects.
+                        let r = unsafe {
+                            dynamic::checked_cast(
+                                heap,
+                                prog,
+                                first_class,
+                                r!(s),
+                                &prog.casts[t as usize],
+                            )
+                        };
+                        match r {
+                            Ok(v) => {
+                                set!(d, v);
+                                safepoint!();
+                            }
+                            Err(e) => fail!(e),
+                        }
+                    }
+                    ExtOp::DictNew {
+                        d,
+                        size,
+                        is_ref,
+                        prim,
+                        keys,
+                        args,
+                        n,
+                    } => {
+                        let keys: Vec<Raw> = prog.key_lists[keys as usize]
+                            .iter()
+                            .map(|k| strings[*k as usize])
+                            .collect();
+                        let values: Vec<Raw> = (0..n as usize)
+                            .map(|i| r!(func.arg_pool[args as usize + i]))
+                            .collect();
+                        let layout = ElemLayout { size, is_ref, prim };
+                        let dict = dynamic::dict_new(heap, layout, &keys, &values);
+                        set!(d, dict);
+                        safepoint!();
+                    }
+                    op @ (ExtOp::DynCall { d, .. } | ExtOp::DynGet { d, .. }) => {
+                        if let ExtOp::DynGet { o, name, ic, .. } = op {
+                            let name = &prog.strings[name as usize];
+                            // SAFETY: as above.
+                            let field = unsafe {
+                                dynamic::dyn_get_field(heap, prog, first_class, r!(o), name, ic)
+                            };
+                            if let Some(v) = field {
+                                set!(d, v);
+                                safepoint!();
+                                continue;
+                            }
+                        }
+                        let argv: Vec<Raw> = match op {
+                            ExtOp::DynCall { args, n, .. } => (0..n as usize)
+                                .map(|i| r!(func.arg_pool[args as usize + i]))
+                                .collect(),
+                            ExtOp::DynGet { o, .. } => vec![r!(o)],
+                            _ => unreachable!(),
+                        };
+                        // SAFETY: `ctx` is the machine's context.
+                        let fbase = unsafe { (*ctx).fstack_top };
+                        let mut env = Env {
+                            prog,
+                            heap: &mut *heap,
+                            ptr_globals,
+                            strings,
+                            hosts,
+                            data: &mut *data,
+                            pins,
+                            limits: &mut *limits,
+                            seg: Outer {
+                                regs: &regs[..],
+                                frames: &frames,
+                                cur: Some((cur, base, pc)),
+                                fbase,
+                                entered_at,
+                                parent: outer,
+                            },
+                            class_types,
+                            first_class,
+                            closure_types,
+                            closure_range,
+                            native,
+                            gc_stress,
+                            error: None,
+                            thrown: 0,
+                        };
+                        let r = in_env(ctx, &mut env, globals, || {
+                            // SAFETY: the environment is set for this call.
+                            unsafe {
+                                match op {
+                                    ExtOp::DynGet { name, ic, .. } => {
+                                        let name = &prog.strings[name as usize];
+                                        native::dyn_get_ic(ctx, argv[0], name, ic)
+                                    }
+                                    ExtOp::DynCall { name, .. } => {
+                                        let name = (name != u32::MAX)
+                                            .then(|| prog.strings[name as usize].as_str());
+                                        native::dyn_call(ctx, name, &argv)
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            }
+                        });
+                        // SAFETY: as above.
+                        let c = unsafe { &mut *ctx };
+                        let code_p = std::mem::take(&mut c.pending);
+                        c.trace_len = 0;
+                        let (thrown, error) = (env.thrown, env.error.take());
+                        match code_p {
+                            0 => set!(d, r),
+                            tsl_runtime::native::pending::THROWN => throw_value!(thrown),
+                            tsl_runtime::native::pending::ERROR
+                            | tsl_runtime::native::pending::INTERRUPTED => {
+                                fail!(error.expect("a recorded error"))
+                            }
+                            code_p => fail!(tsl_runtime::native::pending_error(code_p)),
+                        }
+                    }
+                    ExtOp::InstOf { d, o, class } => {
+                        set_bool!(d, instance_of(prog, r!(o), first_class, n_classes, class));
+                    }
+                    ExtOp::CallHost { d, host, args } => {
+                        let sig = &prog.hosts[host as usize];
+                        let mut argv: [Raw; 8] = [0; 8];
+                        let n = sig.params.len();
+                        let mut big = Vec::new();
+                        let argv: &[Raw] = if n <= argv.len() {
+                            for (i, slot) in argv.iter_mut().enumerate().take(n) {
+                                *slot = r!(func.arg_pool[args as usize + i]);
+                            }
+                            &argv[..n]
+                        } else {
+                            big.extend((0..n).map(|i| r!(func.arg_pool[args as usize + i])));
+                            &big
+                        };
+                        // SAFETY: `ctx` is the machine's context.
+                        let fbase = unsafe { (*ctx).fstack_top };
+                        let mut env = Env {
+                            prog,
+                            heap: &mut *heap,
+                            ptr_globals,
+                            strings,
+                            hosts,
+                            data: &mut *data,
+                            pins,
+                            limits: &mut *limits,
+                            seg: Outer {
+                                regs: &regs[..],
+                                frames: &frames,
+                                cur: Some((cur, base, pc)),
+                                fbase,
+                                entered_at,
+                                parent: outer,
+                            },
+                            class_types,
+                            first_class,
+                            closure_types,
+                            closure_range,
+                            native,
+                            gc_stress,
+                            error: None,
+                            thrown: 0,
+                        };
+                        let result = host_call(ctx, &mut env, globals, host, argv);
+                        match result {
+                            Ok(v) => {
+                                if d != NO_REG {
+                                    set!(d, v);
+                                }
+                            }
+                            Err(e) => fail!(e),
+                        }
+                        safepoint!();
+                    }
+                },
 
-            Op::Jmp { t } => {
-                if (t as usize) < pc {
-                    tick!();
-                }
-                pc = t as usize
-            }
-            Op::JmpIf { c, t } => {
-                if r!(c) != 0 {
-                    if (t as usize) < pc {
+                Op::Jmp { t } => {
+                    let back = (t as usize) < pc;
+                    if back {
                         tick!();
                     }
                     pc = t as usize;
-                }
-            }
-            Op::JmpIfNot { c, t } => {
-                if r!(c) == 0 {
-                    if (t as usize) < pc {
-                        tick!();
+                    if back {
+                        round!();
                     }
-                    pc = t as usize;
                 }
-            }
-            Op::JmpLtI32 { a, b, rel } => {
-                if i32_!(a) < i32_!(b) {
-                    jmp_rel!(rel);
+                Op::JmpIf { c, t } => {
+                    if r!(c) & 1 != 0 {
+                        let back = (t as usize) < pc;
+                        if back {
+                            tick!();
+                        }
+                        pc = t as usize;
+                        if back {
+                            round!();
+                        }
+                    }
                 }
-            }
-            Op::JmpLeI32 { a, b, rel } => {
-                if i32_!(a) <= i32_!(b) {
-                    jmp_rel!(rel);
+                Op::JmpIfNot { c, t } => {
+                    if r!(c) & 1 == 0 {
+                        let back = (t as usize) < pc;
+                        if back {
+                            tick!();
+                        }
+                        pc = t as usize;
+                        if back {
+                            round!();
+                        }
+                    }
                 }
-            }
-            Op::JmpGeI32 { a, b, rel } => {
-                if i32_!(a) >= i32_!(b) {
-                    jmp_rel!(rel);
+                Op::JmpLtI32 { a, b, rel } => {
+                    if i32_!(a) < i32_!(b) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpGtI32 { a, b, rel } => {
-                if i32_!(a) > i32_!(b) {
-                    jmp_rel!(rel);
+                Op::JmpLeI32 { a, b, rel } => {
+                    if i32_!(a) <= i32_!(b) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpEqI32 { a, b, rel } => {
-                if i32_!(a) == i32_!(b) {
-                    jmp_rel!(rel);
+                Op::JmpGeI32 { a, b, rel } => {
+                    if i32_!(a) >= i32_!(b) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpNeI32 { a, b, rel } => {
-                if i32_!(a) != i32_!(b) {
-                    jmp_rel!(rel);
+                Op::JmpGtI32 { a, b, rel } => {
+                    if i32_!(a) > i32_!(b) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpLtF64 { a, b, rel } => {
-                if f64_!(a) < f64_!(b) {
-                    jmp_rel!(rel);
+                Op::JmpEqI32 { a, b, rel } => {
+                    if i32_!(a) == i32_!(b) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpNotLtF64 { a, b, rel } => {
-                let cond = f64_!(a) < f64_!(b);
-                if !cond {
-                    jmp_rel!(rel);
+                Op::JmpNeI32 { a, b, rel } => {
+                    if i32_!(a) != i32_!(b) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpLeF64 { a, b, rel } => {
-                if f64_!(a) <= f64_!(b) {
-                    jmp_rel!(rel);
+                Op::JmpLtF64 { a, b, rel } => {
+                    if f64_!(a) < f64_!(b) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpNotLeF64 { a, b, rel } => {
-                let cond = f64_!(a) <= f64_!(b);
-                if !cond {
-                    jmp_rel!(rel);
+                Op::JmpNotLtF64 { a, b, rel } => {
+                    let cond = f64_!(a) < f64_!(b);
+                    if !cond {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpLtI32Imm { a, imm, rel } => {
-                if i32_!(a) < imm as i32 {
-                    jmp_rel!(rel);
+                Op::JmpLeF64 { a, b, rel } => {
+                    if f64_!(a) <= f64_!(b) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpLeI32Imm { a, imm, rel } => {
-                if i32_!(a) <= imm as i32 {
-                    jmp_rel!(rel);
+                Op::JmpNotLeF64 { a, b, rel } => {
+                    let cond = f64_!(a) <= f64_!(b);
+                    if !cond {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpGeI32Imm { a, imm, rel } => {
-                if i32_!(a) >= imm as i32 {
-                    jmp_rel!(rel);
+                Op::JmpLtI32Imm { a, imm, rel } => {
+                    if i32_!(a) < imm as i32 {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::JmpGtI32Imm { a, imm, rel } => {
-                if i32_!(a) > imm as i32 {
-                    jmp_rel!(rel);
+                Op::JmpLeI32Imm { a, imm, rel } => {
+                    if i32_!(a) <= imm as i32 {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::IncLtJmpI32 { i, lim, rel } => {
-                let next = i32_!(i).wrapping_add(1);
-                set_i32!(i, next);
-                if next < i32_!(lim) {
-                    jmp_rel!(rel);
+                Op::JmpGeI32Imm { a, imm, rel } => {
+                    if i32_!(a) >= imm as i32 {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::IncLeJmpI32 { i, lim, rel } => {
-                let next = i32_!(i).wrapping_add(1);
-                set_i32!(i, next);
-                if next <= i32_!(lim) {
-                    jmp_rel!(rel);
+                Op::JmpGtI32Imm { a, imm, rel } => {
+                    if i32_!(a) > imm as i32 {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::IncLtJmpI32Imm { i, imm, rel } => {
-                let next = i32_!(i).wrapping_add(1);
-                set_i32!(i, next);
-                if next < imm as i32 {
-                    jmp_rel!(rel);
+                Op::IncLtJmpI32 { i, lim, rel } => {
+                    let next = i32_!(i).wrapping_add(1);
+                    set_i32!(i, next);
+                    if next < i32_!(lim) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::IncLeJmpI32Imm { i, imm, rel } => {
-                let next = i32_!(i).wrapping_add(1);
-                set_i32!(i, next);
-                if next <= imm as i32 {
-                    jmp_rel!(rel);
+                Op::IncLeJmpI32 { i, lim, rel } => {
+                    let next = i32_!(i).wrapping_add(1);
+                    set_i32!(i, next);
+                    if next <= i32_!(lim) {
+                        jmp_rel!(rel);
+                    }
                 }
-            }
-            Op::Ret { s } => {
-                let v = r!(s);
-                match frames.pop() {
-                    None => return Ok(Some(v)),
+                Op::IncLtJmpI32Imm { i, imm, rel } => {
+                    let next = i32_!(i).wrapping_add(1);
+                    set_i32!(i, next);
+                    if next < imm as i32 {
+                        jmp_rel!(rel);
+                    }
+                }
+                Op::IncLeJmpI32Imm { i, imm, rel } => {
+                    let next = i32_!(i).wrapping_add(1);
+                    set_i32!(i, next);
+                    if next <= imm as i32 {
+                        jmp_rel!(rel);
+                    }
+                }
+                Op::Ret { s } => {
+                    let v = r!(s);
+                    match frames.pop() {
+                        None => return Ok(Some(v)),
+                        Some(f) => {
+                            cur = f.func;
+                            func = unsafe { prog.funcs.get_unchecked(cur as usize) };
+                            code = func.code.as_slice();
+                            pc = f.pc;
+                            base = f.base;
+                            if f.ret_dst != NO_REG {
+                                set!(f.ret_dst, v);
+                            }
+                        }
+                    }
+                }
+                Op::RetVoid => match frames.pop() {
+                    None => return Ok(None),
                     Some(f) => {
                         cur = f.func;
                         func = unsafe { prog.funcs.get_unchecked(cur as usize) };
                         code = func.code.as_slice();
                         pc = f.pc;
                         base = f.base;
-                        if f.ret_dst != NO_REG {
-                            set!(f.ret_dst, v);
-                        }
                     }
-                }
+                },
+                Op::Throw { s } => throw_value!(r!(s)),
+                Op::Unreachable => fail!(RuntimeError::new(
+                    ErrorKind::InternalError,
+                    "reached unreachable code"
+                )),
             }
-            Op::RetVoid => match frames.pop() {
-                None => return Ok(None),
-                Some(f) => {
-                    cur = f.func;
-                    func = unsafe { prog.funcs.get_unchecked(cur as usize) };
-                    code = func.code.as_slice();
-                    pc = f.pc;
-                    base = f.base;
-                }
-            },
-            Op::Throw { s } => throw_value!(r!(s)),
-            Op::Unreachable => fail!(RuntimeError::new(
-                ErrorKind::InternalError,
-                "reached unreachable code"
-            )),
         }
     }
 }
@@ -2273,7 +2492,8 @@ fn invoke_native_slow(
     limits: &mut Limits,
     regs: &[Raw],
     frames: &[Frame],
-    cur_frame: (u32, usize, usize),
+    // (`None`: `callee` takes the place of the current frame.)
+    cur_frame: Option<(u32, usize, usize)>,
     entered_at: Option<u32>,
     outer: Option<&Outer<'_>>,
     class_types: &[tsl_runtime::GcTypeId],
@@ -2283,16 +2503,9 @@ fn invoke_native_slow(
     native: &Option<NativeCode>,
     ctx: *mut VmCtx,
     gc_stress: bool,
-    func: &tsl_bytecode::Function,
-    callee_id: u32,
-    args: u32,
-    n: usize,
+    callee: tsl_runtime::native::NativeFn,
+    args: &[Raw],
 ) -> Result<Raw, Unwind> {
-    let (cur, base, pc) = cur_frame;
-    let mut argv = [0 as Raw; 16];
-    for (i, slot) in argv.iter_mut().enumerate().take(n) {
-        *slot = regs[base + func.arg_pool[args as usize + i] as usize];
-    }
     // SAFETY: `ctx` is the machine's context.
     let fbase = unsafe { (*ctx).fstack_top };
     let mut env = Env {
@@ -2307,7 +2520,7 @@ fn invoke_native_slow(
         seg: Outer {
             regs,
             frames,
-            cur: Some(cur_frame),
+            cur: cur_frame,
             fbase,
             entered_at,
             parent: outer,
@@ -2321,40 +2534,31 @@ fn invoke_native_slow(
         error: None,
         thrown: 0,
     };
-    let res = call_native(native, ctx, &mut env, globals, callee_id, &argv[..n]);
-    match res.expect("native entry") {
+    match call_entry(callee, ctx, &mut env, globals, args) {
         Ok(v) => Ok(v),
         Err(Unwind::Thrown(exc)) => Err(Unwind::Thrown(exc)),
         Err(Unwind::Error(err)) => {
-            let Some(info) = prog.errors.as_ref().filter(|_| !err.is_interrupt()) else {
+            // The frames of the stack trace below the native ones.
+            let below = |names: &mut Vec<String>| {
+                let callers = frames.iter().rev().map(|f| (f.func, f.pc));
+                for (f, pc) in cur_frame
+                    .map(|(f, _, pc)| (f, pc))
+                    .into_iter()
+                    .chain(callers)
+                {
+                    let loc = prog.funcs[f as usize].loc_at(pc.saturating_sub(1) as u32);
+                    prog.push_frames(f, loc, names);
+                }
+                outer_names(prog, ctx, entered_at, outer, names);
+            };
+            let Some(info) = prog.errors.as_ref().filter(|_| !err.is_uncatchable()) else {
                 let mut err = err;
-                let mut names = vec![prog.format_frame(
-                    cur,
-                    prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-                )];
-                names.extend(frames.iter().rev().map(|f| {
-                    prog.format_frame(
-                        f.func,
-                        prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
-                    )
-                }));
-                outer_names(prog, ctx, entered_at, outer, &mut names);
-                err.stack.extend(names);
+                below(&mut err.stack);
                 return Err(Unwind::Error(err));
             };
             let exc = make_error(heap, prog, class_types, info, &err);
             let mut names: Vec<String> = err.stack;
-            names.push(prog.format_frame(
-                cur,
-                prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-            ));
-            names.extend(frames.iter().rev().map(|f| {
-                prog.format_frame(
-                    f.func,
-                    prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
-                )
-            }));
-            outer_names(prog, ctx, entered_at, outer, &mut names);
+            below(&mut names);
             fill_stack(heap, info, exc, &names);
             Err(Unwind::Thrown(exc))
         }
@@ -2416,6 +2620,22 @@ pub(crate) fn call_host_fn(
     }
 }
 
+const _: () = assert!(tsl_mir::UNDEFINED_F64_BITS == tsl_runtime::UNDEFINED_F64);
+
+/// Gives the fields of new object `obj` their initial values (`init`: the
+/// class's [`tsl_bytecode::Class::init`]).
+///
+/// # Safety
+///
+/// `obj` must be a new object of the class.
+#[inline(never)]
+pub(crate) unsafe fn init_fields(obj: Raw, init: &[(u32, u64)]) {
+    for &(off, w) in init {
+        // SAFETY: guaranteed by the caller.
+        unsafe { *((obj as *mut u8).add(off as usize) as *mut u64) = w };
+    }
+}
+
 /// Creates a TypeScript error object for a runtime error.
 fn make_error(
     heap: &mut Heap,
@@ -2427,7 +2647,7 @@ fn make_error(
     let class = match err.kind {
         ErrorKind::RangeError => info.range_error,
         ErrorKind::TypeError => info.type_error,
-        _ if err.name == "SyntaxError" => info.syntax_error,
+        ErrorKind::SyntaxError => info.syntax_error,
         _ => info.error,
     };
     // Subclasses of `Error` keep its fields at the same offsets.
@@ -2507,19 +2727,31 @@ fn error_of_object(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> RuntimeError {
     }
 }
 
-fn prim_index(k: PrimKind) -> u8 {
-    match k {
-        PrimKind::F64 => 0,
-        PrimKind::F32 => 1,
-        PrimKind::I32 => 2,
-        PrimKind::I64 => 3,
-        PrimKind::U8 => 4,
-        PrimKind::Bool => 5,
+/// JavaScript's `typeof` of a value of `kind`; closures have GC type ids in
+/// `closures`.
+/// `typeof` of a primitive of kind `k` (raw `raw`).
+#[inline(never)]
+pub(crate) fn prim_typeof(k: PrimKind, raw: u64) -> &'static str {
+    match tsl_runtime::prim_missing(k.tag(), raw) {
+        Some(tsl_runtime::UNDEFINED) => "undefined",
+        Some(_) => "object",
+        None if k == PrimKind::Bool => "boolean",
+        None => "number",
     }
 }
 
-/// JavaScript's `typeof` of a value of `kind`; closures have GC type ids in
-/// `closures`.
+/// A type test on a primitive of kind `k` (raw `raw`).
+#[inline(never)]
+pub(crate) fn prim_type_test(k: PrimKind, raw: u64, test: TypeTest) -> bool {
+    match (tsl_runtime::prim_missing(k.tag(), raw), test) {
+        (None, test) => test.on_prim(k),
+        (Some(m), TypeTest::Undefined) => m == tsl_runtime::UNDEFINED,
+        (Some(m), TypeTest::Null) => m == tsl_runtime::NULL,
+        (Some(_), TypeTest::Nullish) => true,
+        (Some(_), _) => false,
+    }
+}
+
 fn typeof_tag(
     prog: &Program,
     first_class: u32,
@@ -2529,17 +2761,26 @@ fn typeof_tag(
     match kind {
         ValueKind::Undefined => "undefined",
         ValueKind::Str => "string",
-        ValueKind::Prim(5) => "boolean",
+        ValueKind::Prim(BOOL_TAG) => "boolean",
         ValueKind::Prim(_) => "number",
-        ValueKind::Object(t) if t >= closures.0 && t < closures.1 => "function",
-        ValueKind::Object(t)
-            if t >= first_class
-                && ((t - first_class) as usize) < prog.classes.len()
-                && prog.classes[(t - first_class) as usize]
-                    .name
-                    .starts_with("#class:") =>
-        {
-            "function"
+        ValueKind::Object(t) if is_closure_type(closures, t) => "function",
+        ValueKind::Object(t) if t >= first_class => {
+            match prog.classes.get((t - first_class) as usize).map(|c| c.kind) {
+                Some(ClassKind::ClassValue) => "function",
+                // The prelude's classes for the `bigint` and `symbol`
+                // primitives.
+                Some(ClassKind::BigInt) => "bigint",
+                Some(ClassKind::Symbol) => "symbol",
+                // A function with properties (its function is `#call`).
+                _ if prog.classes[(t - first_class) as usize]
+                    .fields
+                    .iter()
+                    .any(|f| f.0 == "#call") =>
+                {
+                    "function"
+                }
+                _ => "object",
+            }
         }
         ValueKind::Null | ValueKind::Array | ValueKind::Object(_) => "object",
     }
@@ -2592,13 +2833,13 @@ unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
             (ValueKind::Prim(x), ValueKind::Prim(y)) if x == y => {
                 let (va, vb) = (field::<u64>(a, 8), field::<u64>(b, 8));
                 match x {
-                    0 => f64::from_bits(va) == f64::from_bits(vb),
-                    1 => f32::from_bits(va as u32) == f32::from_bits(vb as u32),
+                    F64_TAG => f64::from_bits(va) == f64::from_bits(vb),
+                    F32_TAG => f32::from_bits(va as u32) == f32::from_bits(vb as u32),
                     _ => va == vb,
                 }
             }
             // Numbers of different kinds (from `any`) compare by value.
-            (ValueKind::Prim(x), ValueKind::Prim(y)) if x != 5 && y != 5 => {
+            (ValueKind::Prim(x), ValueKind::Prim(y)) if x != BOOL_TAG && y != BOOL_TAG => {
                 dynamic::to_f64(x, field::<u64>(a, 8)) == dynamic::to_f64(y, field::<u64>(b, 8))
             }
             _ => false,
@@ -2675,6 +2916,10 @@ pub(crate) unsafe fn array_to_string(heap: &Heap, v: Raw, seen: &mut Vec<Raw>) -
                 out.push(',');
             }
             let x = array_get(v, i).unwrap_or(0);
+            if p != tsl_runtime::PRIM_REF && tsl_runtime::prim_missing(p, x).is_some() {
+                // (`undefined` and `null` join as nothing.)
+                continue;
+            }
             match p {
                 tsl_runtime::PRIM_REF => match heap.kind_of(x) {
                     ValueKind::Undefined | ValueKind::Null => {}
@@ -2686,7 +2931,7 @@ pub(crate) unsafe fn array_to_string(heap: &Heap, v: Raw, seen: &mut Vec<Raw>) -
                 2 => out.push_str(&(x as u32 as i32).to_string()),
                 3 => out.push_str(&(x as i64).to_string()),
                 4 => out.push_str(&(x as u8).to_string()),
-                _ => out.push_str(if x & 1 != 0 { "true" } else { "false" }),
+                _ => out.push_str(tsl_runtime::bool_text(x)),
             }
         }
         seen.pop();
@@ -2724,49 +2969,237 @@ unsafe fn union_truthy(heap: &Heap, v: Raw) -> bool {
     }
 }
 
-/// The itable of the object's class for interface `iface`.
-fn itable(prog: &Program, obj: Raw, first_class: u32, iface: u16) -> Option<&tsl_bytecode::ITable> {
+/// The itable of the object's class (or built-in type: strings and arrays)
+/// for interface `iface`.
+fn itable<'p>(
+    prog: &'p Program,
+    heap: &Heap,
+    obj: Raw,
+    first_class: u32,
+    iface: u16,
+) -> Option<&'p tsl_bytecode::ITable> {
     // SAFETY: interface registers hold live objects.
-    let class = unsafe { type_id_of(obj) }.checked_sub(first_class)?;
-    let i = *prog
-        .itable_index
-        .get((class * prog.n_ifaces + iface as u32) as usize)?;
+    let tid = unsafe { type_id_of(obj) };
+    let n_classes = prog.classes.len() as u32;
+    let array_type = heap.array_type_index(tid);
+    let row = match tid.checked_sub(first_class) {
+        Some(class) if class < n_classes => class,
+        _ if array_type.is_some() => n_classes + tsl_mir::BUILTIN_ROWS + array_type.unwrap_or(0),
+        Some(_) => return None,
+        None if tsl_runtime::string::is_str_type(tid) => n_classes + tsl_mir::STR_ROW,
+        // SAFETY: as above.
+        None if tid == tsl_runtime::ARRAY_TY => {
+            n_classes + tsl_mir::array_row(unsafe { tsl_runtime::array_prim(obj) })
+        }
+        None => return None,
+    };
+    let lookup = |row: u32| prog.itable_index.get(row, iface as u32);
+    // An array without a row of its own type (used as another array type
+    // the checker did not see, e.g. through `any`): the row of its element
+    // representation, if all such arrays implement the interface alike.
+    let i = lookup(row).or_else(|| {
+        array_type?;
+        // SAFETY: as above.
+        lookup(n_classes + tsl_mir::array_row(unsafe { tsl_runtime::array_prim(obj) }))
+    })?;
     prog.itables.get(i as usize)
 }
 
-/// Flat method tables for native code: `(vtables, itables, vt_stride,
-/// it_stride)` (see [`VmCtx::vtables`] and [`VmCtx::itables`]). Never
-/// empty, so that clamped lookups stay in bounds.
-fn dispatch_tables(prog: &Program) -> (Box<[u32]>, Box<[u32]>, u32, u32) {
-    let vt_stride = prog
-        .classes
-        .iter()
-        .map(|c| c.vtable.len())
-        .max()
-        .unwrap_or(0)
-        .max(1);
+/// Tags of boxed primitives (see [`PrimKind::tag`]), for patterns.
+pub(crate) const F64_TAG: u8 = PrimKind::F64.tag();
+pub(crate) const F32_TAG: u8 = PrimKind::F32.tag();
+pub(crate) const BOOL_TAG: u8 = PrimKind::Bool.tag();
+
+/// Whether GC type id `t` is a closure's (closures have the type ids in
+/// `closures`, a half-open range).
+fn is_closure_type(closures: (u32, u32), t: u32) -> bool {
+    t >= closures.0 && t < closures.1
+}
+
+/// Reads member `member` of interface `iface` from `obj` (the interpreter's
+/// and native code's interface field read); `None` when the object's class
+/// has no itable for it (see `native::iface_get_dyn`).
+///
+/// # Safety
+///
+/// `obj` must be a live object of `heap`.
+unsafe fn iface_read(
+    prog: &Program,
+    heap: &Heap,
+    first_class: u32,
+    obj: Raw,
+    iface: u16,
+    member: u16,
+) -> Result<Option<Raw>, RuntimeError> {
+    // (No itable: an object an `as` gave the type, read by name.)
+    let Some(t) = itable(prog, heap, obj, first_class, iface) else {
+        return Ok(None);
+    };
+    let (off, size, is_ref) = t.fields[member as usize];
+    if size == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the itable gives a field of the object's class.
+    let v = unsafe {
+        if is_ref {
+            read_ref_field(obj, off)
+        } else {
+            match size {
+                1 => field::<u8>(obj, off) as Raw,
+                4 => field::<u32>(obj, off) as Raw,
+                _ => field::<u64>(obj, off),
+            }
+        }
+    };
+    Ok(Some(v))
+}
+
+/// Writes `v` to member `member` of interface `iface` of `obj`; `false`
+/// when the object's class has no itable for it (see
+/// `native::iface_set_dyn`).
+///
+/// # Safety
+///
+/// `obj` must be a live object of `heap`, and `v` a value of the member's
+/// type.
+unsafe fn iface_write(
+    prog: &Program,
+    heap: &mut Heap,
+    first_class: u32,
+    obj: Raw,
+    iface: u16,
+    member: u16,
+    v: Raw,
+) -> Result<bool, RuntimeError> {
+    let Some(t) = itable(prog, heap, obj, first_class, iface) else {
+        return Ok(false);
+    };
+    let (off, size, is_ref) = t.fields[member as usize];
+    if size == 0 {
+        return Ok(false);
+    }
+    // SAFETY: as above.
+    unsafe {
+        if is_ref {
+            heap.write_barrier(obj, v);
+            write_ref_field(obj, off, v);
+        } else {
+            match size {
+                1 => set_field::<u8>(obj, off, v as u8),
+                4 => set_field::<u32>(obj, off, v as u32),
+                _ => set_field::<u64>(obj, off, v),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `v` passes `test`; closures have GC type ids in `closures`.
+///
+/// # Safety
+///
+/// `v` must be 0 or a live object of `heap`.
+unsafe fn type_test(
+    prog: &Program,
+    heap: &Heap,
+    first_class: u32,
+    closures: (u32, u32),
+    v: Raw,
+    test: TypeTest,
+) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let kind = unsafe { heap.kind_of(v) };
+    let is_closure = |t: u32| is_closure_type(closures, t);
+    let is_object = matches!(kind, ValueKind::Object(t) if !is_closure(t));
+    match test {
+        TypeTest::Null => kind == ValueKind::Null,
+        TypeTest::Undefined => kind == ValueKind::Undefined,
+        TypeTest::Nullish => is_nullish(v),
+        TypeTest::Prim(p) => kind == ValueKind::Prim(p.tag()),
+        TypeTest::Number => matches!(kind, ValueKind::Prim(t) if t != BOOL_TAG),
+        TypeTest::Str => kind == ValueKind::Str,
+        TypeTest::Array => kind == ValueKind::Array,
+        // SAFETY: an array of the heap.
+        TypeTest::RefArray => {
+            kind == ValueKind::Array
+                && unsafe { tsl_runtime::array_prim(v) } == tsl_runtime::PRIM_REF
+        }
+        TypeTest::Function => matches!(kind, ValueKind::Object(t) if is_closure(t)),
+        TypeTest::TypeOf(t) => typeof_tag(prog, first_class, kind, closures) == t.name(),
+        TypeTest::FnType(i) => {
+            // SAFETY: a closure's word names its function.
+            matches!(kind, ValueKind::Object(t) if is_closure(t))
+                && prog.funcs[unsafe { aux_of(v) } as usize]
+                    .dyn_sig
+                    .types
+                    .contains(&i)
+        }
+        TypeTest::Class(c) => instance_of(prog, v, first_class, prog.classes.len() as u32, c),
+        TypeTest::Object => is_object,
+        TypeTest::Iface(i) => {
+            (is_object || matches!(kind, ValueKind::Str | ValueKind::Array))
+                && itable(prog, heap, v, first_class, i as u16).is_some()
+        }
+    }
+}
+
+/// Method tables for native code: `(vtables, itables, vt_stride)` (see
+/// [`VmCtx::vtables`] and [`VmCtx::itables`]). Never empty, so that clamped
+/// lookups stay in bounds. Only the rows of classes: native code dispatches
+/// on strings and arrays through the runtime.
+fn dispatch_tables(prog: &Program) -> (Box<[u32]>, Box<[u32]>, u32) {
+    let vt_stride = tsl_mir::table_stride(prog.classes.iter().map(|c| c.vtable.len())) as usize;
     let mut vt = vec![u32::MAX; prog.classes.len().max(1) * vt_stride];
     for (c, class) in prog.classes.iter().enumerate() {
         vt[c * vt_stride..c * vt_stride + class.vtable.len()].copy_from_slice(&class.vtable);
     }
-    let it_stride = prog
-        .itables
-        .iter()
-        .map(|t| t.methods.len())
-        .max()
-        .unwrap_or(0)
-        .max(1);
-    let mut it = vec![u32::MAX; prog.itable_index.len().max(1) * it_stride];
-    for (k, &i) in prog.itable_index.iter().enumerate() {
-        if let Some(t) = prog.itables.get(i as usize) {
-            it[k * it_stride..k * it_stride + t.methods.len()].copy_from_slice(&t.methods);
-        }
+    // By class, where its row of `itable_index` starts; then the slots, each
+    // of two words (its class, and where the entries of its itable are);
+    // then the entries, itable after itable: its methods, then its fields
+    // (`tsl_runtime::native::field_code`); and `u32::MAX`s for the free
+    // slots, as many as the longest itable has entries.
+    // (Native code clamps the class index to a class, 0 when there is none.)
+    let index = &prog.itable_index;
+    let n_classes = prog.classes.len();
+    let heads = n_classes.max(1);
+    let len = |t: &tsl_bytecode::ITable| t.methods.len() + t.fields.len();
+    let longest = prog.itables.iter().map(len).max().unwrap_or(0).max(1);
+    let entries: usize = prog.itables.iter().map(len).sum();
+    let slots = index.slots();
+    let mut it = Vec::with_capacity(heads + slots.len() * 2 + entries + longest);
+    it.extend(
+        index.bases()[..n_classes]
+            .iter()
+            .map(|b| heads as u32 + b * 2),
+    );
+    it.resize(heads, heads as u32);
+    let first_entry = heads + slots.len() * 2;
+    let mut places = Vec::with_capacity(prog.itables.len());
+    let mut at = first_entry;
+    for t in &prog.itables {
+        places.push(at as u32);
+        at += len(t);
     }
+    for &(class, itable) in slots {
+        it.push(class);
+        it.push(match class {
+            tsl_bytecode::ItableIndex::FREE => at as u32,
+            _ => places[itable as usize],
+        });
+    }
+    for t in &prog.itables {
+        it.extend_from_slice(&t.methods);
+        it.extend(
+            t.fields
+                .iter()
+                .map(|&(off, size, is_ref)| tsl_runtime::native::field_code(off, size, is_ref)),
+        );
+    }
+    it.resize(at + longest, u32::MAX);
     (
         vt.into_boxed_slice(),
         it.into_boxed_slice(),
         vt_stride as u32,
-        it_stride as u32,
     )
 }
 
@@ -2820,16 +3253,20 @@ fn collect(
 ) {
     let roots = |m: &mut tsl_runtime::Marker<'_>| {
         for &s in strings {
-            m.mark(s);
+            // SAFETY: marked values are live objects or below `MIN_ADDRESS`.
+            unsafe { m.mark(s) };
         }
         for &g in ptr_globals {
-            m.mark(globals[g as usize]);
+            // SAFETY: marked values are live objects or below `MIN_ADDRESS`.
+            unsafe { m.mark(globals[g as usize]) };
         }
         let mut next = Some(seg);
         while let Some(s) = next {
             let mut frame = |func: u32, base: usize| {
                 for &r in &prog.funcs[func as usize].ptr_regs {
-                    m.mark(s.regs[base + r as usize]);
+                    // SAFETY: marked values are live objects or below
+                    // `MIN_ADDRESS`.
+                    unsafe { m.mark(s.regs[base + r as usize]) };
                 }
             };
             for f in s.frames {
@@ -2842,7 +3279,9 @@ fn collect(
         }
         for roots in extra {
             for &r in *roots {
-                m.mark(r);
+                // SAFETY: marked values are live objects or below
+                // `MIN_ADDRESS`.
+                unsafe { m.mark(r) };
             }
         }
     };
@@ -2853,6 +3292,58 @@ fn collect(
     }
 }
 
+/// The error of an array or field instruction at `pc` whose object is
+/// `undefined` / `null` `v` (a null check fused into it, see `obj!`);
+/// `regs` are the frame's registers.
+#[cold]
+#[inline(never)]
+fn fused_null_error(
+    prog: &Program,
+    func: &tsl_bytecode::Function,
+    pc: u32,
+    v: Raw,
+    regs: &[Raw],
+) -> RuntimeError {
+    let i = func.null_sites.partition_point(|s| s.0 < pc);
+    let (_, what, aux) = func.null_sites.get(i).copied().unwrap_or((pc, 0, 0));
+    let index = if what >> 2 == tsl_runtime::null_use::KEY_NAME {
+        0
+    } else {
+        regs[aux as usize]
+    };
+    null_use_error(prog, v, what, aux, index)
+}
+
+/// The error of a read or call of `undefined` / `null` value `v`
+/// (`tsl_bytecode::Op::CheckNonNull`; `index` is the value of register
+/// `aux` for the index keys).
+#[cold]
+#[inline(never)]
+fn null_use_error(prog: &Program, v: Raw, what: u8, aux: u32, index: Raw) -> RuntimeError {
+    use tsl_runtime::null_use as null_key;
+    let key = match what >> 2 {
+        null_key::KEY_NAME => Some(prog.strings[aux as usize].clone()),
+        null_key::KEY_INDEX_I32 => Some((index as i32).to_string()),
+        null_key::KEY_INDEX_F64 => Some(num::f64_to_string(f64::from_bits(index))),
+        _ => None,
+    };
+    RuntimeError::null_use(v, what & 3, key.as_deref())
+}
+
+/// The missing element of array `arr` (a read past its end), if its
+/// elements can hold one.
+///
+/// # Safety
+///
+/// `arr` must be a live array.
+#[cold]
+#[inline(never)]
+unsafe fn missing_elem_of(arr: Raw) -> Option<Raw> {
+    // SAFETY: guaranteed by the caller.
+    tsl_runtime::missing_elem(unsafe { tsl_runtime::layout_of(arr) }.prim)
+}
+
+#[cold]
 fn array_index_error(arr: Raw, index: i64) -> RuntimeError {
     // SAFETY: reference registers hold live arrays.
     let len = unsafe { array_len(arr) };
@@ -2884,6 +3375,7 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
         ConvOp::WrapU8 => v & 0xff,
         ConvOp::BoolToI32 => v,
         ConvOp::RefToBool => !is_nullish(v) as u64,
+        ConvOp::NullSafeAddr => tsl_runtime::null_safe_addr(v),
         // SAFETY: union registers hold 0 or live objects of `heap`.
         ConvOp::UnionToStr => unsafe { union_to_str(heap, v) },
         // SAFETY: union registers hold 0 or live objects of `heap`.
@@ -2899,13 +3391,13 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
             (x != 0.0 && !x.is_nan()) as u64
         }
         // SAFETY: string registers hold references from `heap`.
-        ConvOp::StrToBool => (unsafe { str_len(v) } != 0) as u64,
-        ConvOp::BoolToStr => heap.prim_string(5, v),
-        ConvOp::I32ToStr => heap.prim_string(1, v),
-        ConvOp::I64ToStr => heap.prim_string(2, v),
-        ConvOp::F32ToStr => heap.prim_string(4, v),
-        ConvOp::F64ToStr => heap.prim_string(3, v),
+        ConvOp::StrToBool => (unsafe { tsl_runtime::string::str_truthy(v) }) as u64,
+        ConvOp::BoolToStr => heap.prim_string(PrimKind::Bool.tag() as u64 + 1, v),
+        ConvOp::I32ToStr => heap.prim_string(PrimKind::I32.tag() as u64 + 1, v),
+        ConvOp::I64ToStr => heap.prim_string(PrimKind::I64.tag() as u64 + 1, v),
+        ConvOp::F32ToStr => heap.prim_string(PrimKind::F32.tag() as u64 + 1, v),
+        ConvOp::F64ToStr => heap.prim_string(PrimKind::F64.tag() as u64 + 1, v),
         // SAFETY: string registers hold references from `heap`.
-        ConvOp::StrToF64 => num::str_to_f64(&unsafe { str_ref(v) }).to_bits(),
+        ConvOp::StrToF64 => unsafe { tsl_runtime::string::str_number(v) }.to_bits(),
     }
 }

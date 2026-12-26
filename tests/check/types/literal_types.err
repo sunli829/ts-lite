@@ -1,0 +1,53 @@
+error[TSL2001]: expected `"down" | "up"`, found `"left"`
+ --> literal_types.ts:3:16
+  |
+3 | const e: Dir = "left";
+  |                ^^^^^^
+
+error[TSL2001]: this comparison is always false: `"down" | "up"` and `"left"` have no value in common
+ --> literal_types.ts:4:5
+  |
+4 | if (d === "left") {
+  |     ^^^^^^^^^^^^
+
+error[TSL2008]: function `f` must return a value of type `number` on every path
+ --> literal_types.ts:6:10
+  |
+6 | function f(x: Dir): number {
+  |          ^
+
+error[TSL2001]: expected `"down" | "up"`, found `"left"`
+  --> literal_types.ts:12:27
+   |
+12 | const arr: Dir[] = ["up", "left"];
+   |                           ^^^^^^
+
+error[TSL2001]: expected `"a"`, found `"b"`
+  --> literal_types.ts:13:28
+   |
+13 | const o: { k: "a" } = { k: "b" };
+   |                            ^^^
+
+error[TSL2001]: expected `0 | 1`, found `2`
+  --> literal_types.ts:15:5
+   |
+15 | n = 2;
+   |     ^
+
+error[TSL2001]: expected `"down" | "up"`, found `string`
+  --> literal_types.ts:17:16
+   |
+17 | const v: Dir = w;
+   |                ^
+
+error[TSL2001]: expected `"down"`, found `"up"`
+  --> literal_types.ts:20:23
+   |
+20 |     const y: "down" = x;
+   |                       ^
+
+error[TSL2001]: expected `true`, found `false`
+  --> literal_types.ts:23:15
+   |
+23 | let t: true = false;
+   |               ^^^^^

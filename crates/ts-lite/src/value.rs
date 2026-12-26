@@ -100,57 +100,64 @@ impl TsValue for f64 {
     }
 }
 
+/// TypeScript `number`, rounded to `f32` when read.
 impl TsValue for f32 {
-    const PRIM: Option<u8> = Some(1);
-    const ELEM_SIZE: u8 = 4;
-
-    fn ts_type() -> Type {
-        Type::F32
-    }
-
-    fn to_raw(self, _: &mut Heap) -> Raw {
-        self.to_bits() as Raw
-    }
-
-    fn from_raw(raw: Raw) -> Self {
-        f32::from_bits(raw as u32)
-    }
-}
-
-impl TsValue for i32 {
-    const PRIM: Option<u8> = Some(2);
-    const ELEM_SIZE: u8 = 4;
-
-    fn ts_type() -> Type {
-        Type::I32
-    }
-
-    fn to_raw(self, _: &mut Heap) -> Raw {
-        self as u32 as Raw
-    }
-
-    fn from_raw(raw: Raw) -> Self {
-        raw as u32 as i32
-    }
-}
-
-impl TsValue for i64 {
-    const PRIM: Option<u8> = Some(3);
+    const PRIM: Option<u8> = Some(0);
     const ELEM_SIZE: u8 = 8;
 
     fn ts_type() -> Type {
-        Type::I64
+        Type::F64
     }
 
     fn to_raw(self, _: &mut Heap) -> Raw {
-        self as Raw
+        (self as f64).to_bits()
     }
 
     fn from_raw(raw: Raw) -> Self {
-        raw as i64
+        f64::from_bits(raw) as f32
     }
 }
 
+/// TypeScript `number`, converted at the boundary (`ToInt32`-style
+/// truncation and wrapping for integers).
+impl TsValue for i32 {
+    const PRIM: Option<u8> = Some(0);
+    const ELEM_SIZE: u8 = 8;
+
+    fn ts_type() -> Type {
+        Type::F64
+    }
+
+    fn to_raw(self, _: &mut Heap) -> Raw {
+        (self as f64).to_bits()
+    }
+
+    fn from_raw(raw: Raw) -> Self {
+        tsl_runtime::num::f64_to_i32(f64::from_bits(raw))
+    }
+}
+
+/// TypeScript `number`, converted at the boundary (`ToInt32`-style
+/// truncation and wrapping for integers).
+impl TsValue for i64 {
+    const PRIM: Option<u8> = Some(0);
+    const ELEM_SIZE: u8 = 8;
+
+    fn ts_type() -> Type {
+        Type::F64
+    }
+
+    fn to_raw(self, _: &mut Heap) -> Raw {
+        (self as f64).to_bits()
+    }
+
+    fn from_raw(raw: Raw) -> Self {
+        tsl_runtime::num::f64_to_i64(f64::from_bits(raw))
+    }
+}
+
+/// A byte: `u8` stays a compact byte type so that byte arrays (`Vec<u8>`,
+/// `&[u8]`) keep their layout; TypeScript code passes numbers to it.
 impl TsValue for u8 {
     const PRIM: Option<u8> = Some(4);
     const ELEM_SIZE: u8 = 1;
@@ -198,6 +205,60 @@ impl TsValue for String {
         // SAFETY: string results come from the VM's heap, which is alive
         // while the result is converted.
         unsafe { str_ref(raw) }.to_string()
+    }
+}
+
+/// A parameter of type `any` of a host function: the value as it is, not
+/// copied. [`AnyValue::read`] looks into it during the call.
+///
+/// ```
+/// use ts_lite::{AnyValue, HostCx, HostModule, ValueView, Vm};
+///
+/// let mut vm = Vm::new();
+/// vm.register_module(HostModule::new("host:props").func(
+///     "keys",
+///     |cx: &mut HostCx, v: AnyValue| -> String {
+///         let mut out = Vec::new();
+///         v.read(cx).each_field(|k, v| {
+///             if v.view() != ValueView::Undefined {
+///                 out.push(k.to_owned());
+///             }
+///         });
+///         out.join(" ")
+///     },
+/// ))
+/// .unwrap();
+/// vm.load(
+///     "keys.ts",
+///     r#"
+/// import { keys } from "host:props";
+/// export function run(): string { return keys({ a: 1, b: "x", c: undefined }); }
+/// "#,
+/// )
+/// .unwrap();
+/// let run = vm.get_func::<(), String>("run").unwrap();
+/// assert_eq!(run.call(&mut vm, ()).unwrap(), "a b");
+/// ```
+#[derive(Clone, Copy)]
+pub struct AnyValue(Raw, std::marker::PhantomData<*const ()>);
+
+impl AnyValue {
+    pub fn read<'a>(&self, cx: &'a mut crate::HostCx<'_>) -> tsl_interp::ValueRef<'a> {
+        cx.value(self.0)
+    }
+}
+
+impl TsValue for AnyValue {
+    fn ts_type() -> Type {
+        Type::Any
+    }
+
+    fn to_raw(self, _: &mut Heap) -> Raw {
+        self.0
+    }
+
+    fn from_raw(raw: Raw) -> Self {
+        Self(raw, std::marker::PhantomData)
     }
 }
 
@@ -273,13 +334,13 @@ pub mod __derive {
     use super::TsValue;
     use crate::Type;
 
-    /// TypeScript type of a derived struct (`Record<string, any>`).
+    /// TypeScript type of a derived struct (`Record<string, unknown>`).
     pub fn struct_ts_type() -> Type {
-        Type::dict(Type::Any)
+        Type::dict(Type::Unknown)
     }
 
-    /// Converts a `TsValue` into a boxed `any` raw value suitable for storing
-    /// in a `Record<string, any>` dictionary.
+    /// Converts a `TsValue` into a boxed `unknown` raw value suitable for
+    /// storing in a `Record<string, unknown>` dictionary.
     pub fn to_any_raw<T: TsValue>(value: T, heap: &mut Heap) -> Raw {
         let raw = value.to_raw(heap);
         match T::PRIM {
@@ -288,14 +349,16 @@ pub mod __derive {
         }
     }
 
-    /// Converts a boxed `any` raw value (or `UNDEFINED` when absent) back into `T`.
+    /// Converts a boxed `unknown` raw value (or `UNDEFINED` when absent) back
+    /// into `T`.
     pub fn from_any_raw<T: TsValue>(raw: Raw) -> T {
         match T::PRIM {
             Some(_) => {
                 if tsl_runtime::is_nullish(raw) {
                     T::from_raw(0)
                 } else {
-                    // SAFETY: boxed primitive holds its raw payload at offset 8.
+                    // SAFETY: boxed primitive holds its raw payload at offset
+                    // 8.
                     let payload = unsafe { *((raw as *const u8).add(8) as *const u64) };
                     T::from_raw(payload)
                 }
@@ -304,7 +367,8 @@ pub mod __derive {
         }
     }
 
-    /// Allocates a `Record<string, any>` dictionary populated with `entries`.
+    /// Allocates a `Record<string, unknown>` dictionary populated with
+    /// `entries`.
     pub fn alloc_struct_dict(heap: &mut Heap, entries: &[(&str, Raw)]) -> Raw {
         let layout = ElemLayout {
             size: REF_SIZE,
@@ -315,14 +379,14 @@ pub mod __derive {
         for &(name, val) in entries {
             let k = heap.alloc_str(name);
             // SAFETY: `d` is a freshly allocated dictionary, `k` a live string,
-            // and `val` a valid `any` raw value.
+            // and `val` a valid `unknown` raw value.
             unsafe { heap.dict_set(d, k, val) };
         }
         d
     }
 
-    /// Reads field `name` from a `Record<string, any>` dictionary (`UNDEFINED`
-    /// if missing or if `dict` is nullish).
+    /// Reads field `name` from a `Record<string, unknown>` dictionary
+    /// (`UNDEFINED` if missing or if `dict` is nullish).
     pub fn read_struct_field(dict: Raw, name: &str) -> Raw {
         if tsl_runtime::is_nullish(dict) {
             return UNDEFINED;

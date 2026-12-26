@@ -1,0 +1,32 @@
+// Buffer is a Uint8Array: views share memory; Uint8Array methods dispatch to its overrides.
+import { Buffer } from "buffer";
+const b = Buffer.from("hello world");
+console.log(b.length, b.byteLength, b.toString(), b.toString("hex", 0, 2));
+const s = b.slice(6);
+s[0] = 87;
+console.log(b.toString(), s.toString(), s.byteOffset - b.byteOffset, s instanceof Uint8Array, Buffer.isBuffer(s));
+console.log(b.indexOf("o"), b.lastIndexOf(111), b.includes("World"));
+const u: Uint8Array = b;
+console.log(u.indexOf(111), u.toString(), u.includes(32));
+u.fill(65, 0, 2);
+console.log(b.toString(), b[0], b.at(-1));
+const c = Buffer.alloc(8);
+c.writeUInt32BE(0xdeadbeef, 0);
+c.writeInt16LE(-2, 4);
+console.log(c.toString("hex"), c.readUInt32BE(0), c.readInt16LE(4), c.readUInt16BE(4));
+const d = c.subarray(4);
+d.writeUInt8(9, 3);
+console.log(c.toString("hex"), d.readUInt8(3), d.byteLength);
+console.log(JSON.stringify(Buffer.from([1, 2])), Buffer.concat([b, new Uint8Array([33])]).toString());
+console.log(Buffer.from(new Uint8Array([1, 2, 3]).buffer, 1, 2).toString("hex"));
+console.log(b.equals(Buffer.from(b)), Buffer.compare(b, Buffer.from("A")));
+const m = b.map((x) => x + 1);
+console.log(m instanceof Buffer, [...Buffer.from("ab")], Buffer.from("ab").toJSON());
+console.log(b);
+console.log(Buffer.alloc(53), [Buffer.from("ab")], { b: Buffer.from("x") }, Buffer.alloc(0));
+let threw = "";
+try { d.readUInt32LE(2); } catch (e) { threw = (e as Error).name; }
+console.log(threw, c.readBigUInt64BE(0));
+const la: Buffer[] = [Buffer.from("ab"), Buffer.from("c")];
+const lu: Uint8Array[] = [new Uint8Array([100]), Buffer.from("e")];
+console.log(Buffer.concat(la).toString(), Buffer.concat(lu).toString(), Buffer.concat(la, 2).toString());

@@ -128,7 +128,7 @@ export async function _lookupOneAsync(
       family = Math.trunc(options.family);
     }
   }
-  const flat = await _net.dnsLookup(hostname, i32(family));
+  const flat = await _net.dnsLookup(hostname, f64(family));
   return { address: flat[0], family: Number(flat[1]) };
 }
 
@@ -138,7 +138,7 @@ export async function _lookupAllAsync(
   family?: number
 ): Promise<LookupAddress[]> {
   const fam = family !== undefined ? Math.trunc(family) : 0;
-  const flat = await _net.dnsLookup(hostname, i32(fam));
+  const flat = await _net.dnsLookup(hostname, f64(fam));
   const out: LookupAddress[] = [];
   for (let i = 0; i + 1 < flat.length; i += 2) {
     out.push({ address: flat[i], family: Number(flat[i + 1]) });
@@ -146,11 +146,34 @@ export async function _lookupAllAsync(
   return out;
 }
 
+/** The records of {@link resolve} for a resource record type not known statically. */
+export type ResolveRecords =
+  | Promise<string[]>
+  | Promise<MxRecord[]>
+  | Promise<string[][]>
+  | Promise<SrvRecord[]>
+  | Promise<SoaRecord>
+  | Promise<CaaRecord[]>;
+
+/** Records of a type known only at run time, boxed (for the callback API). */
+async function _resolveBoxedAsync(hostname: string, rt: string): Promise<unknown> {
+  if (rt === "MX") return await _resolveMxAsync(hostname);
+  if (rt === "TXT") return await _resolveTxtAsync(hostname);
+  if (rt === "SRV") return await _resolveSrvAsync(hostname);
+  if (rt === "SOA") return await _resolveSoaAsync(hostname);
+  if (rt === "CAA") return await _resolveCaaAsync(hostname);
+  return await _resolveStringListAsync(hostname, rt);
+}
+
 /** @internal */
-export async function _resolveAsync(hostname: string, rrtype?: string): Promise<any> {
+export function _resolveAsync(hostname: string, rrtype?: string): ResolveRecords {
   const rt = rrtype !== undefined ? rrtype : "A";
-  const raw = await _net.dnsResolve(hostname, rt);
-  return JSON.parse(raw);
+  if (rt === "MX") return _resolveMxAsync(hostname);
+  if (rt === "TXT") return _resolveTxtAsync(hostname);
+  if (rt === "SRV") return _resolveSrvAsync(hostname);
+  if (rt === "SOA") return _resolveSoaAsync(hostname);
+  if (rt === "CAA") return _resolveCaaAsync(hostname);
+  return _resolveStringListAsync(hostname, rt);
 }
 
 /** @internal */
@@ -291,11 +314,11 @@ export function lookup(
  */
 export function resolve(
   hostname: string,
-  rrtypeOrCb: string | DnsResultCallback<any>,
-  maybeCb?: DnsResultCallback<any>
+  rrtypeOrCb: string | DnsResultCallback<unknown>,
+  maybeCb?: DnsResultCallback<unknown>
 ): void {
   let rrtype = "A";
-  let cb: DnsResultCallback<any> | undefined = undefined;
+  let cb: DnsResultCallback<unknown> | undefined = undefined;
   if (typeof rrtypeOrCb === "function") {
     cb = rrtypeOrCb;
   } else {
@@ -303,12 +326,12 @@ export function resolve(
     cb = maybeCb;
   }
   const callback = cb;
-  _resolveAsync(hostname, rrtype)
-    .then((res: any) => {
+  _resolveBoxedAsync(hostname, rrtype)
+    .then((res: unknown) => {
       if (callback !== undefined) callback!(null, res);
     })
     .catch((err: Error) => {
-      const empty: any[] = [];
+      const empty: unknown[] = [];
       if (callback !== undefined) callback!(err, empty);
     });
 }
@@ -716,7 +739,14 @@ export class DnsPromises {
    * console.log(records);
    * ```
    */
-  resolve(hostname: string, rrtype?: string): Promise<any> {
+  resolve(hostname: string, rrtype?: "A" | "AAAA" | "CNAME" | "NS" | "PTR"): Promise<string[]>;
+  resolve(hostname: string, rrtype: "MX"): Promise<MxRecord[]>;
+  resolve(hostname: string, rrtype: "TXT"): Promise<string[][]>;
+  resolve(hostname: string, rrtype: "SRV"): Promise<SrvRecord[]>;
+  resolve(hostname: string, rrtype: "SOA"): Promise<SoaRecord>;
+  resolve(hostname: string, rrtype: "CAA"): Promise<CaaRecord[]>;
+  resolve(hostname: string, rrtype?: string): ResolveRecords;
+  resolve(hostname: string, rrtype?: string): ResolveRecords {
     return _resolveAsync(hostname, rrtype);
   }
   /**
@@ -853,8 +883,8 @@ class DnsModule {
   }
   resolve(
     hostname: string,
-    rrtypeOrCb: string | DnsResultCallback<any>,
-    maybeCb?: DnsResultCallback<any>
+    rrtypeOrCb: string | DnsResultCallback<unknown>,
+    maybeCb?: DnsResultCallback<unknown>
   ): void {
     resolve(hostname, rrtypeOrCb, maybeCb);
   }

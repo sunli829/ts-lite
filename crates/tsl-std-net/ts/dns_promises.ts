@@ -20,6 +20,7 @@ import {
   SrvRecord,
   SoaRecord,
   CaaRecord,
+  ResolveRecords,
   promises,
   _lookupOneAsync,
   _lookupAllAsync,
@@ -35,7 +36,7 @@ import {
   _reverseAsync,
 } from "dns";
 
-export { LookupAddress, LookupOptions, MxRecord, SrvRecord, SoaRecord, CaaRecord };
+export { LookupAddress, LookupOptions, MxRecord, SrvRecord, SoaRecord, CaaRecord, ResolveRecords };
 
 /**
  * Resolves a hostname into the first matching IPv4 or IPv6 address using the OS resolver.
@@ -112,7 +113,14 @@ export function lookupAll(
  * console.log(ips, mx);
  * ```
  */
-export function resolve(hostname: string, rrtype?: string): Promise<any> {
+export function resolve(hostname: string, rrtype?: "A" | "AAAA" | "CNAME" | "NS" | "PTR"): Promise<string[]>;
+export function resolve(hostname: string, rrtype: "MX"): Promise<MxRecord[]>;
+export function resolve(hostname: string, rrtype: "TXT"): Promise<string[][]>;
+export function resolve(hostname: string, rrtype: "SRV"): Promise<SrvRecord[]>;
+export function resolve(hostname: string, rrtype: "SOA"): Promise<SoaRecord>;
+export function resolve(hostname: string, rrtype: "CAA"): Promise<CaaRecord[]>;
+export function resolve(hostname: string, rrtype?: string): ResolveRecords;
+export function resolve(hostname: string, rrtype?: string): ResolveRecords {
   return _resolveAsync(hostname, rrtype);
 }
 

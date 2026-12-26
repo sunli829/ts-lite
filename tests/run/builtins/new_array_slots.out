@@ -1,0 +1,7 @@
+console.log: A,BB,CCC 3
+console.log: true 5 3
+console.log: ,7
+console.log: 2 undefined
+console.log: TypeError
+console.log: x
+console.log: undefined

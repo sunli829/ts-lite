@@ -8,12 +8,12 @@
 //! This pass finds local `MTy::Ref` variables whose definitions and uses are
 //! closed under a single [`PrimKind`], changes their type to the unboxed
 //! primitive [`MTy`], and lowers `BoxPrim`, `UnboxPrim`, `CheckedCast`,
-//! `DynAdd`, `ValueEq`, `TypeTest`, `UnionToBool`, `RefToBool`, `UnionToStr`,
+//! `ValueEq`, `TypeTest`, `UnionToBool`, `RefToBool`, `UnionToStr`,
 //! and `CheckNonNull` to direct unboxed primitive instructions.
 
 use crate::{
-    live, BinOp, CastTarget, CmpOp, Const, ConvOp, Function, Inst, MTy, PrimKind, Program,
-    SourceLoc, StrId, TypeTest, Var,
+    live, CastTarget, CmpOp, Const, ConvOp, Function, Inst, MTy, PrimKind, Program, SourceLoc,
+    StrId, TypeTest, Var,
 };
 
 /// Unboxes local `any` / union variables that provably hold a single
@@ -48,37 +48,13 @@ fn prim_typeof(kind: PrimKind) -> &'static str {
     }
 }
 
-fn prim_mty(kind: PrimKind) -> MTy {
-    match kind {
-        PrimKind::F64 => MTy::F64,
-        PrimKind::F32 => MTy::F32,
-        PrimKind::I32 | PrimKind::U8 => MTy::I32,
-        PrimKind::I64 => MTy::I64,
-        PrimKind::Bool => MTy::Bool,
-    }
-}
-
-fn fold_typetest(kind: PrimKind, test: TypeTest) -> bool {
-    match test {
-        TypeTest::Prim(k) => k == kind,
-        TypeTest::Null
-        | TypeTest::Undefined
-        | TypeTest::Nullish
-        | TypeTest::Str
-        | TypeTest::Array
-        | TypeTest::Function
-        | TypeTest::Class(_)
-        | TypeTest::Object => false,
-    }
-}
-
 /// Checks if a `CheckedCast` from localized `src_kind` to `casts[target]`
 /// producing `dst_mty` can be lowered without boxing.
 fn cast_lowering(src_kind: PrimKind, target: &CastTarget, dst_mty: MTy) -> Option<Option<ConvOp>> {
     let CastTarget::Prim(dst_kind) = *target else {
         return None;
     };
-    if dst_mty != prim_mty(dst_kind) {
+    if dst_mty != dst_kind.mty() {
         return None;
     }
     if src_kind == dst_kind {
@@ -138,27 +114,85 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
         });
     }
 
-    let assign_kind =
-        |v: Var, k: PrimKind, kind: &mut [Option<PrimKind>], banned: &mut [bool]| -> bool {
-            let idx = v.0 as usize;
-            if banned[idx] {
-                return false;
-            }
-            match kind[idx] {
-                None => {
-                    kind[idx] = Some(k);
-                    true
-                }
-                Some(prev) if prev == k => false,
-                Some(_) => {
-                    banned[idx] = true;
-                    true
-                }
-            }
-        };
-
     // Pass 1: inspect definitions and seed initial kinds; ban any variable
     // with an unsupported definition or use shape.
+    seed_kinds(f, casts, &mut kind, &mut banned, &mut has_def);
+
+    for i in 0..n {
+        if !has_def[i] {
+            banned[i] = true;
+        }
+    }
+
+    // Pass 2: propagate kinds forward across `Copy` until fixpoint.
+    propagate_copy_kinds(f, &mut kind, &mut banned);
+
+    // Any variable that still has no inferred kind cannot be localized.
+    for i in 0..n {
+        if kind[i].is_none() {
+            banned[i] = true;
+        }
+    }
+
+    // Pass 3: fixpoint consistency pruning. Every surviving variable must have
+    // all its definitions and all its uses compatible with the surviving set.
+    prune_inconsistent(f, casts, &kind, &mut banned);
+
+    let loc_kind = |v: Var| -> Option<PrimKind> {
+        if banned[v.0 as usize] {
+            None
+        } else {
+            kind[v.0 as usize]
+        }
+    };
+
+    let mut any = false;
+    for (i, slot) in f.vars.iter_mut().enumerate().take(n) {
+        if let Some(k) = loc_kind(Var(i as u32)) {
+            *slot = k.mty();
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+
+    // Pass 4: rewrite instructions touching localized variables.
+    rewrite_localized(f, casts, strings, loc_kind);
+
+    true
+}
+
+/// Records kind `k` for `v`; bans `v` on a conflicting kind. Returns whether
+/// anything changed.
+fn assign_kind(v: Var, k: PrimKind, kind: &mut [Option<PrimKind>], banned: &mut [bool]) -> bool {
+    let idx = v.0 as usize;
+    if banned[idx] {
+        return false;
+    }
+    match kind[idx] {
+        None => {
+            kind[idx] = Some(k);
+            true
+        }
+        Some(prev) if prev == k => false,
+        Some(_) => {
+            banned[idx] = true;
+            true
+        }
+    }
+}
+
+/// Pass 1 of [`localize_func`]: inspects the definitions, seeding the kinds
+/// of boxed primitives and banning variables with an unsupported definition or
+/// use shape; records which variables are defined.
+fn seed_kinds(
+    f: &Function,
+    casts: &[CastTarget],
+    kind: &mut [Option<PrimKind>],
+    banned: &mut [bool],
+    has_def: &mut [bool],
+) {
     for block in &f.blocks {
         for inst in &block.insts {
             if let Some(d) = inst.def() {
@@ -166,18 +200,14 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             }
             match *inst {
                 Inst::BoxPrim { dst, kind: pk, src } => {
-                    if f.vars[src.0 as usize] == prim_mty(pk) {
-                        assign_kind(dst, pk, &mut kind, &mut banned);
+                    if f.vars[src.0 as usize] == pk.mty() {
+                        assign_kind(dst, pk, kind, banned);
                     } else {
                         banned[dst.0 as usize] = true;
                     }
                 }
                 Inst::Copy { .. } => {
                     // Propagated iteratively below.
-                }
-                Inst::DynAdd { dst, .. } => {
-                    // `dyn_add` on two F64 primitives yields a boxed F64.
-                    assign_kind(dst, PrimKind::F64, &mut kind, &mut banned);
                 }
                 Inst::UnboxPrim { dst, src } => {
                     banned[dst.0 as usize] = true;
@@ -224,14 +254,11 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             }
         }
     }
+}
 
-    for i in 0..n {
-        if !has_def[i] {
-            banned[i] = true;
-        }
-    }
-
-    // Pass 2: propagate kinds forward across `Copy` until fixpoint.
+/// Pass 2 of [`localize_func`]: propagates kinds forward across `Copy` until a
+/// fixpoint.
+fn propagate_copy_kinds(f: &Function, kind: &mut [Option<PrimKind>], banned: &mut [bool]) {
     loop {
         let mut progress = false;
         for block in &f.blocks {
@@ -243,7 +270,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                             progress = true;
                         }
                     } else if let Some(k) = kind[src.0 as usize] {
-                        if assign_kind(dst, k, &mut kind, &mut banned) {
+                        if assign_kind(dst, k, kind, banned) {
                             progress = true;
                         }
                     }
@@ -254,16 +281,16 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             break;
         }
     }
+}
 
-    // Any variable that still has no inferred kind cannot be localized.
-    for i in 0..n {
-        if kind[i].is_none() {
-            banned[i] = true;
-        }
-    }
-
-    // Pass 3: fixpoint consistency pruning. Every surviving variable must have
-    // all its definitions and all its uses compatible with the surviving set.
+/// Pass 3 of [`localize_func`]: bans, to a fixpoint, the variables with a
+/// definition or use incompatible with the surviving set.
+fn prune_inconsistent(
+    f: &Function,
+    casts: &[CastTarget],
+    kind: &[Option<PrimKind>],
+    banned: &mut [bool],
+) {
     loop {
         let mut progress = false;
         for block in &f.blocks {
@@ -281,22 +308,6 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                             progress = true;
                         }
                     }
-                    Inst::DynAdd { dst, lhs, rhs } => {
-                        let all_f64 = !banned[dst.0 as usize]
-                            && !banned[lhs.0 as usize]
-                            && !banned[rhs.0 as usize]
-                            && kind[dst.0 as usize] == Some(PrimKind::F64)
-                            && kind[lhs.0 as usize] == Some(PrimKind::F64)
-                            && kind[rhs.0 as usize] == Some(PrimKind::F64);
-                        if !all_f64 {
-                            for v in [dst, lhs, rhs] {
-                                if !banned[v.0 as usize] {
-                                    banned[v.0 as usize] = true;
-                                    progress = true;
-                                }
-                            }
-                        }
-                    }
                     Inst::UnboxPrim { dst, src } => {
                         if !banned[src.0 as usize] {
                             let Some(sk) = kind[src.0 as usize] else {
@@ -304,7 +315,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                                 progress = true;
                                 continue;
                             };
-                            if f.vars[dst.0 as usize] != prim_mty(sk) {
+                            if f.vars[dst.0 as usize] != sk.mty() {
                                 banned[src.0 as usize] = true;
                                 progress = true;
                             }
@@ -349,27 +360,16 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             break;
         }
     }
+}
 
-    let loc_kind = |v: Var| -> Option<PrimKind> {
-        if banned[v.0 as usize] {
-            None
-        } else {
-            kind[v.0 as usize]
-        }
-    };
-
-    let mut any = false;
-    for (i, slot) in f.vars.iter_mut().enumerate().take(n) {
-        if let Some(k) = loc_kind(Var(i as u32)) {
-            *slot = prim_mty(k);
-            any = true;
-        }
-    }
-    if !any {
-        return false;
-    }
-
-    // Pass 4: rewrite instructions touching localized variables.
+/// Pass 4 of [`localize_func`]: rewrites the instructions touching localized
+/// variables (`loc_kind` gives the kind of a localized variable).
+fn rewrite_localized(
+    f: &mut Function,
+    casts: &[CastTarget],
+    strings: &mut Vec<String>,
+    loc_kind: impl Fn(Var) -> Option<PrimKind>,
+) {
     for block in &mut f.blocks {
         let old_locs = std::mem::take(&mut block.locs);
         let mut new_insts = Vec::with_capacity(block.insts.len());
@@ -392,15 +392,6 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                         Some(op) => new_insts.push(Inst::Convert { dst, op, src }),
                     }
                 }
-                Inst::DynAdd { dst, lhs, rhs } if loc_kind(dst).is_some() => {
-                    new_insts.push(Inst::Binary {
-                        dst,
-                        op: BinOp::Add,
-                        ty: MTy::F64,
-                        lhs,
-                        rhs,
-                    });
-                }
                 Inst::ValueEq {
                     dst,
                     lhs,
@@ -411,17 +402,27 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                     new_insts.push(Inst::Compare {
                         dst,
                         op: if equal { CmpOp::Eq } else { CmpOp::Ne },
-                        ty: prim_mty(k),
+                        ty: k.mty(),
                         lhs,
                         rhs,
                     });
+                }
+                // (A `number` or `boolean` may be `undefined` / `null` in
+                // its representation: tested on the primitive.)
+                Inst::TypeTest { dst, src, test }
+                    if loc_kind(src).is_some_and(PrimKind::holds_missing) =>
+                {
+                    new_insts.push(Inst::TypeTest { dst, src, test });
                 }
                 Inst::TypeTest { dst, src, test } if loc_kind(src).is_some() => {
                     let k = loc_kind(src).unwrap();
                     new_insts.push(Inst::Const {
                         dst,
-                        value: Const::Bool(fold_typetest(k, test)),
+                        value: Const::Bool(test.on_prim(k)),
                     });
+                }
+                Inst::TypeOf { dst, src } if loc_kind(src).is_some_and(PrimKind::holds_missing) => {
+                    new_insts.push(Inst::TypeOf { dst, src });
                 }
                 Inst::TypeOf { dst, src } if loc_kind(src).is_some() => {
                     let k = loc_kind(src).unwrap();
@@ -434,6 +435,11 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                 Inst::Convert { dst, op, src } if loc_kind(src).is_some() => {
                     let k = loc_kind(src).unwrap();
                     match op {
+                        ConvOp::RefToBool if k.holds_missing() => new_insts.push(Inst::TypeTest {
+                            dst,
+                            src,
+                            test: TypeTest::Prim(k),
+                        }),
                         ConvOp::RefToBool => new_insts.push(Inst::Const {
                             dst,
                             value: Const::Bool(true),
@@ -474,7 +480,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                         _ => unreachable!("non-union convert banned above"),
                     }
                 }
-                Inst::CheckNonNull { src } if loc_kind(src).is_some() => {
+                Inst::CheckNonNull { src, .. } if loc_kind(src).is_some() => {
                     // Boxed primitives are guaranteed non-null; drop the check.
                 }
                 other => new_insts.push(other),
@@ -484,14 +490,12 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
         block.insts = new_insts;
         block.locs = new_locs;
     }
-
-    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Block, BlockId, DynRet, DynSig, FuncId, Terminator};
+    use crate::{BinOp, Block, BlockId, DynRet, DynSig, FuncId, Terminator};
 
     fn empty_prog(f: Function, casts: Vec<CastTarget>) -> Program {
         Program {
@@ -499,25 +503,29 @@ mod tests {
             errors: None,
             classes: vec![],
             n_ifaces: 0,
+            ifaces: Vec::new(),
             itables: vec![],
+            array_types: Vec::new(),
             globals: vec![],
             strings: vec![],
             init: FuncId(0),
             hosts: vec![],
             casts,
-            json_types: vec![],
+            types: vec![],
             n_ics: 0,
             key_lists: vec![],
             source_files: vec![],
+            inline_locs: vec![],
         }
     }
 
     #[test]
     fn unboxes_multi_def_any_loop_accumulator() {
         // let sum: any = 0.0;
-        // for (i = 0; i < n; i++) sum = sum + 1.0; // DynAdd
+        // for (i = 0; i < n; i++) sum = box(unbox(sum) + 1.0);
         // return sum as number;
         let f = Function {
+            non_null: Vec::new(),
             name: "sum_any".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -529,10 +537,11 @@ mod tests {
                 MTy::I32,  // v4: i
                 MTy::Bool, // v5: cond
                 MTy::F64,  // v6: 1.0
-                MTy::Ref,  // v7: boxed 1.0
-                MTy::Ref,  // v8: dyn_add result
+                MTy::F64,  // v7: unboxed sum
+                MTy::Ref,  // v8: boxed sum + 1.0
                 MTy::I32,  // v9: 1
                 MTy::F64,  // v10: unboxed result
+                MTy::F64,  // v11: sum + 1.0
             ],
             blocks: vec![
                 Block {
@@ -583,15 +592,21 @@ mod tests {
                             dst: Var(6),
                             value: Const::F64(1.0),
                         },
-                        Inst::BoxPrim {
+                        Inst::UnboxPrim {
                             dst: Var(7),
-                            kind: PrimKind::F64,
-                            src: Var(6),
+                            src: Var(3),
                         },
-                        Inst::DynAdd {
+                        Inst::Binary {
+                            dst: Var(11),
+                            op: BinOp::Add,
+                            ty: MTy::F64,
+                            lhs: Var(7),
+                            rhs: Var(6),
+                        },
+                        Inst::BoxPrim {
                             dst: Var(8),
-                            lhs: Var(3),
-                            rhs: Var(7),
+                            kind: PrimKind::F64,
+                            src: Var(11),
                         },
                         Inst::Copy {
                             dst: Var(3),
@@ -630,6 +645,8 @@ mod tests {
             dyn_sig: DynSig {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::F64),
+                rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };
@@ -641,12 +658,12 @@ mod tests {
         let has_dyn = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(
                 i,
-                Inst::BoxPrim { .. } | Inst::DynAdd { .. } | Inst::CheckedCast { .. }
+                Inst::BoxPrim { .. } | Inst::UnboxPrim { .. } | Inst::CheckedCast { .. }
             )
         });
         assert!(
             !has_dyn,
-            "all boxing / DynAdd / CheckedCast should be eliminated"
+            "all boxing / unboxing / CheckedCast should be eliminated"
         );
     }
 
@@ -654,6 +671,7 @@ mod tests {
     fn preserves_mixed_kind_union() {
         // v1 receives both BoxPrim(F64) and BoxPrim(Bool) -> must NOT localize.
         let f = Function {
+            non_null: Vec::new(),
             name: "mixed".into(),
             params: vec![Var(0)],
             ret: Some(MTy::Bool),
@@ -711,6 +729,8 @@ mod tests {
             dyn_sig: DynSig {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::Bool),
+                rest: false,
+                types: Vec::new(),
             },
             source: SourceLoc::NONE,
         };

@@ -19,6 +19,16 @@
  * @module
  */
 
+declare module "native:operator" {
+  /**
+   * Operator overloading (prelude only): `@operator("+")` on an instance
+   * method makes `a + b` call it for instances of its class (see the
+   * checker's `operator` module for the operators and their methods).
+   */
+  export function operator(op: string): void;
+}
+import { operator as __operator } from "native:operator";
+
 /** `Number(x)` of a value whose kind is known only at run time. */
 function __toNumber(x: unknown): number {
   if (typeof x === "number") {
@@ -34,6 +44,54 @@ function __toNumber(x: unknown): number {
     return 0;
   }
   return NaN;
+}
+
+/** `a + b` of values whose kinds are known only at run time (`any`):
+ * strings (and objects, as their strings) concatenated, otherwise numbers
+ * added. */
+function __anyAdd(a: unknown, b: unknown): unknown {
+  const text = (x: unknown): boolean => typeof x === "string" || (typeof x === "object" && x !== null);
+  if (text(a) || text(b)) {
+    return `${a}${b}`;
+  }
+  return __toNumber(a) + __toNumber(b);
+}
+
+/** The elements `for...of` visits in an `any` value (design doc 11.17):
+ * the characters of a string or the elements of an array. */
+/** Writes through an interface to a property with only a getter. */
+function __noSetter(name: string): void {
+  throw new TypeError(`Cannot set property ${name} which has only a getter`);
+}
+
+function __anyElems(x: any): any[] {
+  const out: any[] = [];
+  if (typeof x === "string") {
+    for (const c of x) {
+      out.push(c);
+    }
+    return out;
+  }
+  if (!__isArray(x)) {
+    throw new TypeError("the value is not iterable");
+  }
+  const n: number = x.length;
+  for (let i = 0; i < n; i++) {
+    out.push(x[i]);
+  }
+  return out;
+}
+
+/** The order of values whose kinds are known only at run time (`any`):
+ * strings by their code units, otherwise as numbers; `NaN` when they are
+ * not ordered (so that every comparison is `false`). */
+function __anyCompare(a: unknown, b: unknown): number {
+  if (typeof a === "string" && typeof b === "string") {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  const x = __toNumber(a);
+  const y = __toNumber(b);
+  return x < y ? -1 : x > y ? 1 : x === y ? 0 : NaN;
 }
 
 /**

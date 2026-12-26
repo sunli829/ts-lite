@@ -6,14 +6,13 @@
 //! HIR level.
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{self as hir, Const, ExprKind, FuncId, Intrinsic, Ty};
+use tsl_hir::{self as hir, Const, ExprKind, FuncId, Ty};
 use tsl_syntax::ast;
 
 use crate::{
     class::StaticMember,
     expr::{error_expr, mk},
-    generics::GenericSig,
-    Binding, Checker, FnCtx,
+    Binding, CheckState, Checker, FnCtx, RetMode,
 };
 
 /// Built-in prelude classes whose static/instance methods are invoked by the
@@ -21,84 +20,54 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreludeClass {
     Array,
-    Object,
     Symbol,
-    BigInt,
     RegExp,
-    Json,
+    Promise,
 }
 
 impl PreludeClass {
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::Array => "__Array",
-            Self::Object => "__Object",
             Self::Symbol => "__symbol",
-            Self::BigInt => "__bigint",
             Self::RegExp => "RegExp",
-            Self::Json => "JSON",
+            Self::Promise => "Promise",
         }
     }
 }
 
-/// Atomic compiler intrinsics invoked from prelude code (`__jsonParse`,
-/// `__hash`, `__dateNow`, `__regexCompile`, etc.).
+/// Compiler intrinsics invoked from prelude code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntrinsicFn {
-    JsonParse,
-    JsonStringify,
-    Hash,
-    DateNow,
-    PerfNow,
-    RegexCompile,
-    RegexExec,
-    RegexExecParts,
-    RegexNames,
-    RegexReplace,
-    ToExecArray,
-    ToMatchArray,
-    ToIndicesArray,
-    ArrayReserve,
-    WeakRefNew,
-    WeakRefDeref,
-    EphemeronNew,
-    EphemeronKey,
-    EphemeronVal,
-    EphemeronSetVal,
+    /// `__sameType<U>(x)`: `x` itself when its type is `U` in this
+    /// instance of a generic body; otherwise the branch is unreachable by
+    /// construction and throws (decided at compile time, no run-time check).
+    SameType,
+    /// `__isArray(x)`: whether `x` is an array or tuple; a constant when
+    /// the type of `x` decides it, a run-time test on unions and `unknown`.
+    IsArray,
+    /// `__isIterable(x)`: whether the type of `x` is iterable (a
+    /// compile-time constant: arrays, strings, generators, classes with
+    /// `[Symbol.iterator]`).
+    IsIterable,
+    /// `__isType<U>(x)`: whether the type of `x` is `U` in this instance of
+    /// a generic body (a compile-time constant), to guard `__sameType`.
+    IsType,
 }
 
 impl IntrinsicFn {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
-            "__jsonParse" => Some(Self::JsonParse),
-            "__jsonStringify" => Some(Self::JsonStringify),
-            "__hash" => Some(Self::Hash),
-            "__dateNow" => Some(Self::DateNow),
-            "__perfNow" => Some(Self::PerfNow),
-            "__regexCompile" => Some(Self::RegexCompile),
-            "__regexExec" => Some(Self::RegexExec),
-            "__regexExecParts" => Some(Self::RegexExecParts),
-            "__regexNames" => Some(Self::RegexNames),
-            "__regexReplace" => Some(Self::RegexReplace),
-            "__toExecArray" => Some(Self::ToExecArray),
-            "__toMatchArray" => Some(Self::ToMatchArray),
-            "__toIndicesArray" => Some(Self::ToIndicesArray),
-            "__arrayReserve" => Some(Self::ArrayReserve),
-            "__weakRefNew" => Some(Self::WeakRefNew),
-            "__weakRefDeref" => Some(Self::WeakRefDeref),
-            "__ephemeronNew" => Some(Self::EphemeronNew),
-            "__ephemeronKey" => Some(Self::EphemeronKey),
-            "__ephemeronVal" => Some(Self::EphemeronVal),
-            "__ephemeronSetVal" => Some(Self::EphemeronSetVal),
+            "__sameType" => Some(Self::SameType),
+            "__isArray" => Some(Self::IsArray),
+            "__isIterable" => Some(Self::IsIterable),
+            "__isType" => Some(Self::IsType),
             _ => None,
         }
     }
 
     pub(crate) fn accepts_type_args(self) -> bool {
-        matches!(
-            self,
-            Self::JsonParse | Self::WeakRefDeref | Self::EphemeronKey | Self::EphemeronVal
-        )
+        matches!(self, Self::SameType | Self::IsType)
     }
 }
 
@@ -107,22 +76,112 @@ impl IntrinsicFn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreludeFn {
     ToNumber,
-    PromiseOutcome,
+    AnyAdd,
+    AnyCompare,
+    AnyElems,
+    NoSetter,
+    SpreadInto,
 }
 
 impl PreludeFn {
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::ToNumber => "__toNumber",
-            Self::PromiseOutcome => "__promise_outcome",
+            Self::AnyAdd => "__anyAdd",
+            Self::AnyCompare => "__anyCompare",
+            Self::AnyElems => "__anyElems",
+            Self::NoSetter => "__noSetter",
+            Self::SpreadInto => "__spreadInto",
         }
     }
 }
 
 impl Checker<'_> {
+    /// The body of a function of a native module the prelude declares
+    /// (`FnDecl::native`): the module's primitive applied to the
+    /// parameters, with the declared types (of this instance, when generic).
+    pub(crate) fn native_body(&mut self, id: FuncId, f: &ast::FnDecl) {
+        let (module, name) = f.native.as_ref().expect("a native function");
+        let span = f.span;
+        let host = self
+            .hosts
+            .iter()
+            .position(|h| h.module.as_deref() == Some(module.as_str()) && h.name == *name);
+        let prim = host.and_then(|i| self.hosts[i].prim);
+        let info = &self.funcs[id.0 as usize];
+        let tys = info.params.clone();
+        let ret = info.ret.unwrap_or(Ty::Error);
+        let display_name = info.name.clone();
+        let mut ctx = self.method_ctx(None, None, RetMode::Known(ret));
+        let params: Vec<hir::LocalId> = f
+            .params
+            .iter()
+            .zip(&tys)
+            .map(|(p, &t)| ctx.add_local(&p.name.name, t))
+            .collect();
+        let args: Vec<hir::Expr> = params
+            .iter()
+            .zip(&tys)
+            .map(|(&l, &t)| mk(ExprKind::Load(hir::Place::Local(l)), t, span))
+            .collect();
+        let value = match prim {
+            Some(hir::Prim::Intrinsic(op)) => mk(ExprKind::Intrinsic { op, args }, ret, span),
+            // MIR lowers the call to the instruction.
+            Some(hir::Prim::Inst(_)) => {
+                let host = hir::HostFnId(host.expect("a host") as u32);
+                mk(ExprKind::CallHost { host, args }, ret, span)
+            }
+            Some(hir::Prim::Math(op)) => mk(ExprKind::Math { op, args }, ret, span),
+            // Only meaningful as a method decorator (see `operator`); a
+            // call does nothing.
+            Some(hir::Prim::Operator) => {
+                mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span)
+            }
+            Some(hir::Prim::TypeOf) => match self.funcs[id.0 as usize].type_args.as_slice() {
+                [(_, t)] => {
+                    let t = *t;
+                    let desc = self.type_desc(t);
+                    mk(ExprKind::Const(hir::Const::I32(desc as i32)), Ty::I32, span)
+                }
+                _ => {
+                    self.error(
+                        codes::ARG_COUNT,
+                        format!("`{name}` takes 1 type argument"),
+                        f.name.span,
+                    );
+                    error_expr(span)
+                }
+            },
+            None => {
+                self.error(
+                    codes::NO_EXPORT,
+                    format!("module `{module}` has no primitive `{name}`"),
+                    f.name.span,
+                );
+                error_expr(span)
+            }
+        };
+        let body = if ret == Ty::Void {
+            vec![hir::Stmt::Expr(value)]
+        } else {
+            vec![hir::Stmt::Return(Some(value))]
+        };
+        let info = &mut self.funcs[id.0 as usize];
+        info.state = CheckState::Done;
+        info.hir = Some(hir::Function {
+            name: display_name,
+            params,
+            ret,
+            locals: ctx.locals,
+            body,
+            span,
+            captures: None,
+        });
+    }
+
     /// Looks up a prelude class and ensures it is resolved.
     pub(crate) fn prelude_class(&mut self, which: PreludeClass) -> Option<usize> {
-        let Binding::Class(c) = self.module_scope.get(which.symbol()).copied()? else {
+        let Binding::Class(c) = self.prelude_get(which.symbol())? else {
             return None;
         };
         self.resolve_class(c);
@@ -324,89 +383,6 @@ impl Checker<'_> {
         )
     }
 
-    /// Calls a static method on a prelude class where parameter 0 has already
-    /// been checked to `first` (e.g., an array receiver `xs: T[]` or array-like
-    /// `{ length: number }`) and `rest` are the remaining AST arguments.
-    ///
-    /// Returns `Err(first)` when the prelude class has no such static method.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn call_prelude_static_with_first(
-        &mut self,
-        ctx: &mut FnCtx,
-        which: PreludeClass,
-        method_name: &str,
-        display_name: &str,
-        first: hir::Expr,
-        type_args: &[ast::TypeExpr],
-        rest: &[ast::Expr],
-        span: Span,
-    ) -> Result<hir::Expr, hir::Expr> {
-        let Some(class) = self.prelude_class(which) else {
-            return Err(first);
-        };
-        if let Some(g) = self.classes[class]
-            .generic_methods
-            .iter()
-            .find(|g| g.name == method_name && g.is_static)
-            .cloned()
-        {
-            let decl = self.class_decl(g.owner).clone();
-            let m = &decl.methods[g.mi];
-            let sig = GenericSig {
-                name: display_name,
-                type_params: &m.type_params,
-                params: &m.params,
-                ret: m.ret.as_ref(),
-                outer: self.classes[g.owner].type_args.clone(),
-            };
-            let Some((tys, checked_rest)) =
-                self.infer_call_with_first(ctx, &sig, first.ty, type_args, rest, span)
-            else {
-                return Ok(error_expr(span));
-            };
-            if tys.contains(&Ty::Error) {
-                return Ok(error_expr(span));
-            }
-            let Some(func) = self.instantiate_method(g.owner, g.mi, tys, span) else {
-                return Ok(error_expr(span));
-            };
-            let ret = self.method_ret(func, span);
-            let (callee, all) = self.finish_call_with_first(
-                ctx,
-                display_name,
-                func,
-                first,
-                rest,
-                checked_rest,
-                span,
-            );
-            return Ok(mk(
-                ExprKind::Call {
-                    func: callee,
-                    args: all,
-                },
-                ret,
-                span,
-            ));
-        }
-        if let Some(StaticMember::Method { func, .. }) =
-            self.classes[class].statics.get(method_name).copied()
-        {
-            let ret = self.method_ret(func, span);
-            let (callee, all) =
-                self.finish_call_with_first(ctx, display_name, func, first, rest, Vec::new(), span);
-            return Ok(mk(
-                ExprKind::Call {
-                    func: callee,
-                    args: all,
-                },
-                ret,
-                span,
-            ));
-        }
-        Err(first)
-    }
-
     /// Calls a top-level internal prelude function with already-checked HIR
     /// arguments and explicit concrete type arguments (zero AST synthesis).
     pub(crate) fn call_prelude_fn_hir(
@@ -417,7 +393,7 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let name = which.symbol();
-        let Some(Binding::Func(id)) = self.module_scope.get(name).copied() else {
+        let Some(Binding::Func(id)) = self.prelude_get(name) else {
             self.error(
                 codes::NOT_IMPLEMENTED,
                 format!("prelude function `{name}` is not available"),
@@ -456,8 +432,8 @@ impl Checker<'_> {
         )
     }
 
-    /// Centralized dispatch for atomic compiler intrinsics (`__jsonParse`,
-    /// `__hash`, `__dateNow`, `__regex*`, etc.).
+    /// Centralized dispatch for atomic compiler intrinsics (`__sameType`,
+    /// `__isType`, `__isArray`, `__isIterable`).
     pub(crate) fn dispatch_intrinsic_fn(
         &mut self,
         ctx: &mut FnCtx,
@@ -467,158 +443,117 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         match which {
-            IntrinsicFn::JsonParse => self.json_parse(ctx, type_args, args, span),
-            IntrinsicFn::JsonStringify => self.json_stringify(ctx, args, span),
-            IntrinsicFn::Hash => {
-                if let [arg] = args {
-                    let x = self.check_expr(ctx, arg, None);
-                    let (op, x) = match x.ty {
-                        Ty::Str => (Intrinsic::HashStr, x),
-                        t if t.is_numeric() => (Intrinsic::HashNum, self.coerce(x, Ty::F64)),
-                        Ty::Bool => (Intrinsic::HashNum, self.coerce(x, Ty::F64)),
-                        t if t.is_union() || t.is_dynamic() => (Intrinsic::HashValue, x),
-                        _ => (Intrinsic::HashRef, x),
-                    };
-                    mk(ExprKind::Intrinsic { op, args: vec![x] }, Ty::I32, span)
-                } else {
-                    self.error(codes::ARG_COUNT, "`__hash` takes 1 argument", span);
-                    error_expr(span)
+            IntrinsicFn::SameType => self.same_type(ctx, type_args, args, span),
+            IntrinsicFn::IsType => {
+                let ([t], [arg]) = (type_args, args) else {
+                    self.error(
+                        codes::ARG_COUNT,
+                        "`__isType` takes 1 type argument and 1 argument",
+                        span,
+                    );
+                    return crate::expr::error_expr(span);
+                };
+                let target = self.resolve_type_in(ctx, t);
+                let x = self.check_expr(ctx, arg, None);
+                let v = x.ty == target;
+                hir::Expr {
+                    kind: hir::ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(x)],
+                        value: Box::new(hir::Expr {
+                            kind: hir::ExprKind::Const(hir::Const::Bool(v)),
+                            ty: Ty::Bool,
+                            span,
+                        }),
+                    },
+                    ty: Ty::Bool,
+                    span,
                 }
             }
-            IntrinsicFn::DateNow | IntrinsicFn::PerfNow => {
-                let op = if which == IntrinsicFn::DateNow {
-                    Intrinsic::DateNow
-                } else {
-                    Intrinsic::PerfNow
+            IntrinsicFn::IsArray | IntrinsicFn::IsIterable => {
+                let [arg] = args else {
+                    self.error(codes::ARG_COUNT, "this intrinsic takes 1 argument", span);
+                    return crate::expr::error_expr(span);
                 };
-                mk(
-                    ExprKind::Intrinsic {
-                        op,
-                        args: Vec::new(),
+                let x = self.check_expr(ctx, arg, None);
+                if x.ty == Ty::Error {
+                    return crate::expr::error_expr(span);
+                }
+                let t = x.ty;
+                let known = |v: bool, x: hir::Expr| hir::Expr {
+                    kind: hir::ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(x)],
+                        value: Box::new(hir::Expr {
+                            kind: hir::ExprKind::Const(hir::Const::Bool(v)),
+                            ty: Ty::Bool,
+                            span,
+                        }),
                     },
-                    Ty::F64,
+                    ty: Ty::Bool,
                     span,
-                )
-            }
-            IntrinsicFn::ArrayReserve => {
-                let a = self.check_expr(ctx, &args[0], None);
-                let n = self.check_expr(ctx, &args[1], Some(Ty::F64));
-                let n = self.coerce(n, Ty::F64);
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::ArrayReserve,
-                        args: vec![a, n],
-                    },
-                    Ty::Void,
-                    span,
-                )
-            }
-            IntrinsicFn::WeakRefNew => {
-                let target = self.check_expr(ctx, &args[0], None);
-                let target = if target.ty.is_reference() {
-                    target
-                } else {
-                    self.coerce(target, Ty::Any)
                 };
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::WeakRefNew,
-                        args: vec![target],
-                    },
-                    Ty::Any,
-                    span,
-                )
+                if which == IntrinsicFn::IsIterable {
+                    let it = self.iter_elem(t, span).is_some();
+                    return known(it, x);
+                }
+                if t.elem().is_some() || crate::typeops::tuple_elems(t).is_some() {
+                    return known(true, x);
+                }
+                if t.is_union() || t.is_dynamic() {
+                    return hir::Expr {
+                        kind: hir::ExprKind::TypeTest {
+                            expr: Box::new(x),
+                            test: hir::TypeTest::Array,
+                        },
+                        ty: Ty::Bool,
+                        span,
+                    };
+                }
+                known(false, x)
             }
-            IntrinsicFn::WeakRefDeref => {
-                let target_ty = self.resolve_type(&type_args[0]);
-                let cell = self.check_expr(ctx, &args[0], None);
-                let ret = Ty::union([target_ty, Ty::Undefined]);
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::WeakRefDeref,
-                        args: vec![cell],
-                    },
-                    ret,
-                    span,
-                )
-            }
-            IntrinsicFn::EphemeronNew => {
-                let key = self.check_expr(ctx, &args[0], None);
-                let key = if key.ty.is_reference() {
-                    key
-                } else {
-                    self.coerce(key, Ty::Any)
-                };
-                let val = self.check_expr(ctx, &args[1], None);
-                let val = if val.ty.is_reference() {
-                    val
-                } else {
-                    let u = Ty::union([val.ty, Ty::Undefined]);
-                    self.coerce(val, u)
-                };
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::EphemeronNew,
-                        args: vec![key, val],
-                    },
-                    Ty::Any,
-                    span,
-                )
-            }
-            IntrinsicFn::EphemeronKey => {
-                let key_ty = self.resolve_type(&type_args[0]);
-                let ep = self.check_expr(ctx, &args[0], None);
-                let ret = Ty::union([key_ty, Ty::Undefined]);
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::EphemeronKey,
-                        args: vec![ep],
-                    },
-                    ret,
-                    span,
-                )
-            }
-            IntrinsicFn::EphemeronVal => {
-                let val_ty = self.resolve_type(&type_args[0]);
-                let ep = self.check_expr(ctx, &args[0], None);
-                let ret = Ty::union([val_ty, Ty::Undefined]);
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::EphemeronVal,
-                        args: vec![ep],
-                    },
-                    ret,
-                    span,
-                )
-            }
-            IntrinsicFn::EphemeronSetVal => {
-                let ep = self.check_expr(ctx, &args[0], None);
-                let val = self.check_expr(ctx, &args[1], None);
-                let val = if val.ty.is_reference() {
-                    val
-                } else {
-                    let u = Ty::union([val.ty, Ty::Undefined]);
-                    self.coerce(val, u)
-                };
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::EphemeronSetVal,
-                        args: vec![ep, val],
-                    },
-                    Ty::Void,
-                    span,
-                )
-            }
-            IntrinsicFn::RegexCompile
-            | IntrinsicFn::RegexExec
-            | IntrinsicFn::RegexExecParts
-            | IntrinsicFn::RegexNames
-            | IntrinsicFn::RegexReplace
-            | IntrinsicFn::ToExecArray
-            | IntrinsicFn::ToMatchArray
-            | IntrinsicFn::ToIndicesArray => self
-                .regex_builtin(ctx, which, args, span)
-                .unwrap_or_else(|| error_expr(span)),
+        }
+    }
+
+    /// `__sameType<U>(x)` (see [`IntrinsicFn::SameType`]).
+    fn same_type(
+        &mut self,
+        ctx: &mut FnCtx,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let ([t], [arg]) = (type_args, args) else {
+            self.error(
+                codes::ARG_COUNT,
+                "`__sameType` takes 1 type argument and 1 argument",
+                span,
+            );
+            return crate::expr::error_expr(span);
+        };
+        let target = self.resolve_type_in(ctx, t);
+        let x = self.check_expr(ctx, arg, None);
+        if x.ty == target || x.ty == Ty::Error || target == Ty::Error {
+            let mut x = x;
+            x.ty = target;
+            return x;
+        }
+        let e = |kind| ast::Expr { kind, span };
+        let fail = ast::Stmt {
+            kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
+                class: crate::namespace::prelude_ident("TypeError", span),
+                type_args: Vec::new(),
+                args: vec![e(ast::ExprKind::Str("unreachable: types differ".into()))],
+            })),
+            span,
+        };
+        let mut stmts = vec![hir::Stmt::Expr(x)];
+        self.check_stmt(ctx, &fail, &mut stmts);
+        hir::Expr {
+            kind: hir::ExprKind::Seq {
+                stmts,
+                value: Box::new(crate::zero_value(target, span)),
+            },
+            ty: target,
+            span,
         }
     }
 }

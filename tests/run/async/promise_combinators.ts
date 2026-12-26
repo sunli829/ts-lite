@@ -13,10 +13,10 @@ async function main(): Promise<void> {
   console.log("race", await Promise.race([delay(7, false), Promise.resolve(8)]));
   console.log("any", await Promise.any([delay(1, true), delay(5, false)]));
   try { await Promise.any([delay(1, true), delay(2, true)]); } catch (e) {
-    console.log(e.name, e.message, (e as AggregateError).errors.length);
+    console.log(e.name, e.message, e instanceof AggregateError ? e.errors.length : -1);
   }
   const s = await Promise.allSettled([delay(1, false), delay(2, true)]);
   for (const r of s) console.log(r.status, r.status === "fulfilled" ? r.value : r.reason!.message);
-  console.log((await Promise.all<number>([])).length);
+  console.log((await Promise.all([])).length);
 }
 main();

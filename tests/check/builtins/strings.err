@@ -4,7 +4,7 @@ error[TSL2010]: type `string` has no property `size`
 3 | print("" + s.size);
   |              ^^^^
 
-error[TSL2011]: a value of type `i32` cannot be indexed
+error[TSL2011]: a value of type `number` cannot be indexed
  --> strings.ts:4:12
   |
 4 | print("" + n[0]);

@@ -10,13 +10,13 @@ error[TSL2006]: `g` takes 1 to 2 arguments but 3 were given
 6 | g(1, 2, 3);
   | ^^^^^^^^^^
 
-error[TSL2001]: a rest parameter must have an array or tuple type, not `i32`
+error[TSL2001]: a rest parameter must have an array or tuple type, not `number`
  --> params.ts:7:12
   |
-7 | function h(...xs: i32): void {}
-  |            ^^^^^^^^^^
+7 | function h(...xs: number): void {}
+  |            ^^^^^^^^^^^^^
 
-error[TSL2001]: expected `i32`, found `string`
+error[TSL2001]: expected `number`, found `string`
  --> params.ts:9:3
   |
 9 | k("a", 1);

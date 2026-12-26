@@ -1,0 +1,14 @@
+console.log: Mira Mira 2
+console.log: none undefined -1 true
+console.log: no bob
+console.log: false undefined
+console.log: 1 undefined
+console.log: missing: true
+console.log: undefined
+console.log: Mira
+console.log: 7 2 11 ab
+console.log: NaN
+console.log: 2
+console.log: 1
+console.log: model 5
+console.log: caught 7

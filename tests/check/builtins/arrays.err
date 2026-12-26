@@ -24,14 +24,6 @@ error[TSL2001]: expected `number`, found `string`
 7 | xs.push("four");
   |         ^^^^^^
 
-error[TSL2001]: an index must be an `i32` or a `number`, found `i64`
-  --> arrays.ts:10:15
-   |
-10 | print("" + xs[k]);
-   |               ^
-   |
-   = help: convert it with `i32(...)`
-
 error[TSL2013]: a value of type `number` cannot be iterated with `for...of`
   --> arrays.ts:11:17
    |

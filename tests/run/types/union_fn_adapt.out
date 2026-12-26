@@ -1,0 +1,9 @@
+console.log: function true
+console.log: true
+console.log: false
+console.log: 5
+console.log: 5
+console.log: regular true regular true regular false
+console.log: small true small false
+console.log: box auto 2
+console.log: primary secondary undefined

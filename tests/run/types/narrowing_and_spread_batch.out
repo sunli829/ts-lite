@@ -1,0 +1,7 @@
+console.log: 3 0 7
+console.log: go
+console.log: [ 'a', 'b' ] [ 2, 4 ] 1 2 [ 1, 2 ]
+console.log: row center 1 _ _ column _ _ _ _ _ start 2 _ _
+console.log: _ _ 1 _ _ _ _ _ _ _ _ _ 2 _ _
+console.log: _ _ 3 4 _ _ _ _ 5 _
+console.log: _ _ 3 _ 4 _ _ _ _ 5

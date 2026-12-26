@@ -9,16 +9,16 @@ import { URL } from "url";
 
 interface Item {
   name: string;
-  count: i32;
+  count: number;
 }
 
 class Boxed<T> {
   constructor(public value: T) {}
 }
 
-let asyncSum: i32 = 0;
+let asyncSum: number = 0;
 
-async function computeAsync(n: i32): Promise<i32> {
+async function computeAsync(n: number): Promise<number> {
   return n * 3 + 1;
 }
 
@@ -31,9 +31,9 @@ export function processItems(json: string, prefix: string): string[] {
   const items = JSON.parse<Item[]>(json);
   const out: string[] = [];
   const re = /^([a-z]+)-(\d+)$/;
-  for (let i: i32 = 0; i < items.length; i++) {
+  for (let i: number = 0; i < items.length; i++) {
     const it = items[i];
-    const b = new Boxed<i32>(it.count * 2);
+    const b = new Boxed<number>(it.count * 2);
     const m = re.exec(it.name);
     const tag = m !== null ? `${m[1]}#${m[2]}` : it.name;
     out.push(`${prefix}:${tag}=${b.value}`);
@@ -47,15 +47,15 @@ export function urlAndBuffer(raw: string): string {
   return `${u.hostname}|${hex}`;
 }
 
-export function getAsyncSum(): i32 {
+export function getAsyncSum(): number {
   return asyncSum;
 }
 
-export function maybeDouble(x: OptionOrNull): i32 | null {
+export function maybeDouble(x: OptionOrNull): number | null {
   if (x === null) return null;
   return x * 2;
 }
-type OptionOrNull = i32 | null;
+type OptionOrNull = number | null;
 "#;
 
 #[test]
@@ -143,7 +143,7 @@ fn invalid_or_mismatched_tslc_binaries_are_rejected() {
 
     let mut compiler = Vm::new();
     let compiled = compiler
-        .compile("tiny.ts", "export function f(): i32 { return 7; }")
+        .compile("tiny.ts", "export function f(): number { return 7; }")
         .unwrap();
     let mut bytes = compiled.to_bytes().unwrap();
 
@@ -192,4 +192,62 @@ fn invalid_or_mismatched_tslc_binaries_are_rejected() {
     vm_ok.load_bytes(&bytes).unwrap();
     let f = vm_ok.get_func::<(), i32>("f").unwrap();
     assert_eq!(f.call(&mut vm_ok, ()).unwrap(), 7);
+}
+
+/// The passes of a large program run on several threads: what they compile
+/// is what one thread does.
+#[test]
+fn threads_do_not_change_the_program() {
+    let mut source = String::from("let total = 0;\n");
+    for i in 0..1500 {
+        source.push_str(&format!(
+            "function add{i}(a: number, b?: number): number {{\n  \
+               let s = a;\n  \
+               for (let i = 0; i < 3; i++) s += i * (b ?? {i});\n  \
+               return s;\n}}\n\
+             function twice{i}(xs: number[]): number {{\n  \
+               return add{i}(xs[0] ?? 1) + add{i}(xs.length, 2);\n}}\n\
+             total += twice{i}([{i}, 2]);\n"
+        ));
+    }
+    let compile = || Vm::new().compile("big.ts", &source).unwrap();
+    let threads = compile().to_bytes().unwrap();
+    let alone = tsl_mir::par::alone(compile).to_bytes().unwrap();
+    assert!(threads == alone);
+}
+
+/// The types of exports come back: a recursive alias, a host class (this
+/// VM's own), a plain one.
+#[test]
+fn exported_types_come_back() {
+    struct Counter(f64);
+    let vm = || {
+        let mut vm = Vm::new();
+        vm.register_module(
+            ts_lite::HostModule::new("host:c").class(
+                ts_lite::HostClass::<Counter>::new("Counter")
+                    .constructor(|n: f64| Counter(n))
+                    .method("get", |c: &mut Counter| c.0),
+            ),
+        )
+        .unwrap();
+        vm
+    };
+    let source = r#"
+import { Counter } from "host:c";
+type Tree = string | Tree[];
+export function depth(t: Tree): number {
+  return typeof t === "string" ? 0 : 1 + Math.max(0, ...t.map(depth));
+}
+export function make(n: number): Counter { return new Counter(n); }
+export function run(name: string | null): number { return make(depth([["a"], "b"])).get(); }
+"#;
+    let bytes = vm().compile("t.ts", source).unwrap().to_bytes().unwrap();
+    let mut b = vm();
+    b.load_bytes(&bytes).unwrap();
+    let run = b.get_func::<(Option<String>,), f64>("run").unwrap();
+    assert_eq!(run.call(&mut b, (None,)).unwrap(), 2.0);
+    assert!(b
+        .get_func::<(f64,), ts_lite::HostRef<Counter>>("make")
+        .is_ok());
 }

@@ -4,7 +4,7 @@
 //! `Point { x: 1 }`, `Map(1) { 'a' => 1 }`, long arrays grouped in columns.
 
 use tsl_bytecode::Program;
-use tsl_mir::ElemKind;
+use tsl_mir::{ClassKind, ElemKind, TypedArrayKind};
 use tsl_runtime::{
     array_get, array_len, array_prim, dict_get, is_nullish, num, str_ref, Heap, Raw, StrBuilder,
     Units, ValueKind, PRIM_REF,
@@ -50,7 +50,7 @@ fn prim(k: u8, raw: Raw) -> String {
         2 => number(raw as u32 as i32 as f64),
         3 => number(raw as i64 as f64),
         4 => number((raw as u8) as f64),
-        _ => (if raw & 1 != 0 { "true" } else { "false" }).into(),
+        _ => tsl_runtime::bool_text(raw).into(),
     }
 }
 
@@ -183,6 +183,39 @@ impl<'a> Inspector<'a> {
         out
     }
 
+    /// A `bigint` (an instance of the prelude's `__bigint`: a sign and
+    /// base-10^7 digits, least significant first) as `-123n`.
+    unsafe fn bigint_text(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
+        let text = |v: Val| match v {
+            Val::Prim(k, r) => prim(k, r),
+            Val::Ref(_) => String::new(),
+        };
+        // SAFETY: as for `class_fields`.
+        let (sign, digits) = unsafe {
+            let sign = self.field_named(raw, class, "sign").map(text);
+            let digits = match self.field_named(raw, class, "digits") {
+                Some(Val::Ref(d)) if d != 0 => self.array_items(d),
+                _ => Vec::new(),
+            };
+            (sign, digits)
+        };
+        let mut out = String::new();
+        if sign.as_deref() == Some("-1") {
+            out.push('-');
+        }
+        let mut it = digits.into_iter().rev().map(text);
+        match it.next() {
+            Some(top) => out.push_str(&top),
+            None => out.push('0'),
+        }
+        for d in it {
+            out.push_str(&"0".repeat(7usize.saturating_sub(d.len())));
+            out.push_str(&d);
+        }
+        out.push('n');
+        out
+    }
+
     unsafe fn field_named(&self, raw: Raw, class: &tsl_bytecode::Class, name: &str) -> Option<Val> {
         // SAFETY: as for `class_fields`.
         unsafe { self.class_fields(raw, class) }
@@ -191,10 +224,17 @@ impl<'a> Inspector<'a> {
             .map(|(_, v)| v)
     }
 
-    /// Whether class `t` is `Error` or derives from it.
+    /// Whether class `t` is the prelude's `Error` or derives from it.
     fn is_error(&self, mut class: &'a tsl_bytecode::Class) -> bool {
+        let Some(error) = self
+            .prog
+            .errors
+            .map(|e| &self.prog.classes[e.error as usize])
+        else {
+            return false;
+        };
         loop {
-            if class.name == "Error" {
+            if std::ptr::eq(class, error) {
                 return true;
             }
             match class.parent.and_then(|p| self.prog.classes.get(p as usize)) {
@@ -306,9 +346,23 @@ impl<'a> Inspector<'a> {
                     } else if let Some(class) = self.class_of(t) {
                         let name = display_name(&class.name);
                         if self.is_error(class) {
-                            return self.error_text(raw, class);
+                            return self.error_text(raw, class, recurse);
                         }
-                        if class.name == "RegExp" {
+                        // The prelude's classes for the `bigint` and
+                        // `symbol` primitives: `5n`, `Symbol(k)`.
+                        if class.kind == ClassKind::BigInt {
+                            return self.bigint_text(raw, class);
+                        }
+                        if class.kind == ClassKind::Symbol {
+                            let desc = match self.field_named(raw, class, "description") {
+                                Some(Val::Ref(r)) if self.heap.kind_of(r) == ValueKind::Str => {
+                                    str_ref(r).into_owned()
+                                }
+                                _ => String::new(),
+                            };
+                            return format!("Symbol({desc})");
+                        }
+                        if class.kind == ClassKind::RegExp {
                             let text = |v: Option<Val>| match v {
                                 Some(Val::Ref(r)) if r != 0 => str_ref(r).into_owned(),
                                 _ => String::new(),
@@ -317,8 +371,11 @@ impl<'a> Inspector<'a> {
                             let flags = text(self.field_named(raw, class, "flags"));
                             return format!("/{source}/{flags}");
                         }
-                        if class.name.starts_with("Map<") || class.name.starts_with("Set<") {
-                            let map_raw = if class.name.starts_with("Set<") {
+                        if let Some(text) = self.binary_text(raw, class, recurse) {
+                            return text;
+                        }
+                        if matches!(class.kind, ClassKind::Map | ClassKind::Set) {
+                            let map_raw = if class.kind == ClassKind::Set {
                                 match self.field_named(raw, class, "map") {
                                     Some(Val::Ref(m)) => m,
                                     _ => 0,
@@ -327,13 +384,13 @@ impl<'a> Inspector<'a> {
                                 raw
                             };
                             let entries = self.map_entries(map_raw);
-                            let shape = if class.name.starts_with("Set<") {
+                            let shape = if class.kind == ClassKind::Set {
                                 Shape::Set(entries.into_iter().map(|(k, _)| k).collect())
                             } else {
                                 Shape::Map(entries)
                             };
                             (String::new(), shape, name)
-                        } else if class.name.starts_with('[') {
+                        } else if class.kind == ClassKind::Tuple {
                             // A tuple (fields `0`, `1`, ... in order).
                             let items = self
                                 .class_fields(raw, class)
@@ -341,9 +398,13 @@ impl<'a> Inspector<'a> {
                                 .map(|(_, v)| v)
                                 .collect();
                             (String::new(), Shape::Array(items), "Array")
-                        } else if let Some(short) = class.name.strip_prefix("#class:") {
+                        } else if let Some(short) = class
+                            .name
+                            .strip_prefix("#class:")
+                            .filter(|_| class.kind == ClassKind::ClassValue)
+                        {
                             return format!("[class {short}]");
-                        } else if class.name.starts_with('{') || class.name.starts_with('<') {
+                        } else if class.kind == ClassKind::ObjectLiteral {
                             // An object literal's layout.
                             (
                                 String::new(),
@@ -497,8 +558,453 @@ impl<'a> Inspector<'a> {
         }
     }
 
-    /// An error: its stack (or `Name: message` before it is thrown).
-    unsafe fn error_text(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
+    /// `ArrayBuffer`, `DataView` and the typed arrays as Node shows them:
+    /// `Uint8Array(2) [ 1, 2 ]`, `ArrayBuffer { [Uint8Contents]: <01 02>,
+    /// byteLength: 2 }`, `DataView { byteLength, byteOffset, buffer }`.
+    unsafe fn binary_text(
+        &mut self,
+        raw: Raw,
+        class: &tsl_bytecode::Class,
+        recurse: usize,
+    ) -> Option<String> {
+        // SAFETY: `raw` is a live instance of `class`.
+        unsafe {
+            let int = |v: Option<Val>| match v {
+                Some(Val::Prim(_, r)) => r as u32,
+                _ => 0,
+            };
+            let reference = |v: Option<Val>| match v {
+                Some(Val::Ref(r)) if !is_nullish(r) => r,
+                _ => 0,
+            };
+            let name = class.name.as_str();
+            // `Buffer` of module `buffer` (a `Uint8Array`, so with its
+            // view fields): `<Buffer 68 69>`, at most `INSPECT_MAX_BYTES`
+            // (50) bytes.
+            if display_name(name) == "Buffer" && self.field_named(raw, class, "__len").is_some() {
+                let bytes = reference(self.field_named(raw, class, "__bytes"));
+                if bytes != 0 {
+                    let offset = int(self.field_named(raw, class, "__offset")) as usize;
+                    let len = int(self.field_named(raw, class, "__len")) as usize;
+                    let all = tsl_runtime::bytes::byte_slice(bytes);
+                    let view = all.get(offset..offset + len).unwrap_or(&[]);
+                    let shown = view.len().min(50);
+                    let mut text = String::from("<Buffer");
+                    for b in &view[..shown] {
+                        text.push_str(&format!(" {b:02x}"));
+                    }
+                    if view.len() > shown {
+                        let more = view.len() - shown;
+                        text.push_str(&format!(
+                            " ... {more} more byte{}",
+                            if more > 1 { "s" } else { "" }
+                        ));
+                    }
+                    if view.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push('>');
+                    return Some(text);
+                }
+            }
+            let mut entries: Vec<String>;
+            let open;
+            if let ClassKind::TypedArray(kind) = class.kind {
+                let bytes = reference(self.field_named(raw, class, "__bytes"));
+                let offset = int(self.field_named(raw, class, "__offset"));
+                let len = int(self.field_named(raw, class, "__len"));
+                if bytes == 0 {
+                    return None;
+                }
+                if recurse > DEPTH && len > 0 {
+                    return Some(format!("[{name}]"));
+                }
+                let values = tsl_runtime::bytes::typed_array_values(kind, bytes, offset, len);
+                let vals: Vec<Val> = values.iter().map(|x| Val::Prim(0, x.to_bits())).collect();
+                open = format!("{name}({len}) [");
+                if vals.is_empty() {
+                    return Some(format!("{open}]"));
+                }
+                let shown = vals.len().min(MAX_ARRAY_LENGTH);
+                self.current_depth = recurse;
+                entries = if kind.is_bigint() {
+                    // 64-bit integers, exactly: `5n` (the values above only
+                    // serve the column alignment).
+                    let all = tsl_runtime::bytes::byte_slice(bytes);
+                    (0..shown)
+                        .map(|i| {
+                            let at = offset as usize + i * 8;
+                            let mut w = [0u8; 8];
+                            w.copy_from_slice(&all[at..at + 8]);
+                            if kind == TypedArrayKind::BigInt64 {
+                                format!("{}n", i64::from_le_bytes(w))
+                            } else {
+                                format!("{}n", u64::from_le_bytes(w))
+                            }
+                        })
+                        .collect()
+                } else {
+                    vals[..shown]
+                        .iter()
+                        .map(|v| self.value(*v, recurse + 1))
+                        .collect()
+                };
+                if vals.len() > shown {
+                    let more = vals.len() - shown;
+                    entries.push(format!(
+                        "... {more} more item{}",
+                        if more > 1 { "s" } else { "" }
+                    ));
+                }
+                let n = entries.len();
+                if n > 6 {
+                    entries = self.group_array_elements(entries, &vals);
+                }
+                return Some(self.reduce_to_single_string(entries, &open, "]", n, recurse));
+            }
+            match class.kind {
+                ClassKind::ArrayBuffer => {
+                    let bytes = reference(self.field_named(raw, class, "__bytes"));
+                    if bytes == 0 {
+                        return None;
+                    }
+                    let all = tsl_runtime::bytes::byte_slice(bytes);
+                    let shown = all.len().min(MAX_ARRAY_LENGTH);
+                    let mut hex: Vec<String> =
+                        all[..shown].iter().map(|b| format!("{b:02x}")).collect();
+                    if all.len() > shown {
+                        let more = all.len() - shown;
+                        hex.push(format!(
+                            "... {more} more byte{}",
+                            if more > 1 { "s" } else { "" }
+                        ));
+                    }
+                    entries = vec![
+                        format!("[Uint8Contents]: <{}>", hex.join(" ")),
+                        format!("byteLength: {}", all.len()),
+                    ];
+                    open = "ArrayBuffer {".to_string();
+                    self.current_depth = recurse;
+                }
+                ClassKind::DataView => {
+                    let buffer = reference(self.field_named(raw, class, "buffer"));
+                    let num = |v: Option<Val>| match v {
+                        Some(Val::Prim(k, r)) => prim(k, r),
+                        _ => "0".into(),
+                    };
+                    let len = num(self.field_named(raw, class, "byteLength"));
+                    let offset = num(self.field_named(raw, class, "byteOffset"));
+                    if recurse > DEPTH {
+                        return Some("[DataView]".into());
+                    }
+                    self.current_depth = recurse;
+                    self.indentation += 2;
+                    let buf = self.value(Val::Ref(buffer), recurse + 1);
+                    self.indentation -= 2;
+                    entries = vec![
+                        format!("byteLength: {len}"),
+                        format!("byteOffset: {offset}"),
+                        format!("buffer: {buf}"),
+                    ];
+                    open = "DataView {".to_string();
+                }
+                _ => return None,
+            }
+            if recurse > DEPTH {
+                return Some(format!("[{name}]"));
+            }
+            let n = entries.len();
+            Some(self.reduce_to_single_string(entries, &open, "}", n, recurse))
+        }
+    }
+
+    /// Deep equality of two values (`util.isDeepStrictEqual` and
+    /// `assert.deepStrictEqual` with `strict`, the loose forms without),
+    /// by reflection over the runtime layout (design doc 11.14): primitives
+    /// by value (`strict`: SameValue; loose: `null == undefined`), arrays and
+    /// tuples element by element, `Map` / `Set` by entries, `RegExp` by
+    /// source and flags, other objects by their own fields.
+    ///
+    /// # Safety
+    ///
+    /// The values must be 0 or live objects of the heap.
+    pub(crate) unsafe fn deep_equal(&mut self, a: Raw, b: Raw, strict: bool) -> bool {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.deep_eq(Val::Ref(a), Val::Ref(b), strict, 0) }
+    }
+
+    /// A primitive's value: whether it is a boolean, and its value as `f64`;
+    /// `None` for references.
+    unsafe fn scalar(&self, v: Val) -> Option<(bool, f64)> {
+        let (k, raw) = match v {
+            Val::Prim(k, r) => (k, r),
+            // SAFETY: values read from live objects are 0 or live.
+            Val::Ref(r) => match unsafe { self.heap.kind_of(r) } {
+                ValueKind::Prim(k) => (k, unsafe { field::<u64>(r, 8) }),
+                _ => return None,
+            },
+        };
+        let n = match k {
+            0 => f64::from_bits(raw),
+            1 => f32::from_bits(raw as u32) as f64,
+            2 => raw as u32 as i32 as f64,
+            3 => raw as i64 as f64,
+            4 => (raw as u8) as f64,
+            _ => return Some((true, (raw & 1) as f64)),
+        };
+        Some((false, n))
+    }
+
+    unsafe fn text_of(&mut self, raw: Raw) -> String {
+        // SAFETY: `raw` is a live string.
+        unsafe { self.heap.units(raw).to_string_lossy() }
+    }
+
+    /// The elements of an array or tuple; `None` for other values.
+    unsafe fn seq_items(&self, raw: Raw, kind: ValueKind) -> Option<Vec<Val>> {
+        // SAFETY: `raw` is a live object of kind `kind`.
+        unsafe {
+            match kind {
+                ValueKind::Array => Some(self.array_items(raw)),
+                ValueKind::Object(t) => {
+                    let class = self.class_of(t)?;
+                    if class.kind == ClassKind::Tuple {
+                        Some(
+                            self.class_fields(raw, class)
+                                .into_iter()
+                                .map(|(_, v)| v)
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// The class name (empty for dynamic objects and dictionaries) and own
+    /// properties of an object.
+    unsafe fn obj_props(&mut self, raw: Raw, t: u32) -> Option<(String, Vec<(String, Val)>)> {
+        // SAFETY: `raw` is a live object of type `t`.
+        unsafe {
+            if self.heap.is_dyn(raw) {
+                let shape = tsl_runtime::dyn_shape(raw);
+                let slots = tsl_runtime::dyn_slots(raw);
+                let keys: Vec<String> = self.heap.shapes().keys(shape).to_vec();
+                let props = keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, k)| (k, Val::Ref(array_get(slots, i as i64).unwrap_or(0))))
+                    .collect();
+                return Some((String::new(), props));
+            }
+            if self.heap.is_dict(raw) {
+                let keys = self.heap.dict_keys(raw);
+                let vp = tsl_runtime::dict_value_prim(raw);
+                let mut props = Vec::new();
+                for i in 0..array_len(keys) as i64 {
+                    let k = array_get(keys, i).unwrap_or(0);
+                    let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
+                    let v = if vp == PRIM_REF {
+                        Val::Ref(v)
+                    } else {
+                        Val::Prim(vp, v)
+                    };
+                    props.push((str_ref(k).into_owned(), v));
+                }
+                return Some((String::new(), props));
+            }
+            let class = self.class_of(t)?;
+            Some((class.name.clone(), self.class_fields(raw, class)))
+        }
+    }
+
+    unsafe fn deep_eq(&mut self, a: Val, b: Val, strict: bool, depth: usize) -> bool {
+        // SAFETY: values read from live objects are 0 or live.
+        unsafe {
+            match (self.scalar(a), self.scalar(b)) {
+                (Some((ba, x)), Some((bb, y))) => {
+                    if ba != bb {
+                        return false;
+                    }
+                    if x.is_nan() && y.is_nan() {
+                        return strict;
+                    }
+                    if strict && x == 0.0 && y == 0.0 {
+                        return x.is_sign_negative() == y.is_sign_negative();
+                    }
+                    return x == y;
+                }
+                (Some(_), None) | (None, Some(_)) => return false,
+                (None, None) => {}
+            }
+            let (Val::Ref(ra), Val::Ref(rb)) = (a, b) else {
+                return false;
+            };
+            if ra == rb {
+                return true;
+            }
+            let (ka, kb) = (self.heap.kind_of(ra), self.heap.kind_of(rb));
+            match (ka, kb) {
+                (
+                    ValueKind::Null | ValueKind::Undefined,
+                    ValueKind::Null | ValueKind::Undefined,
+                ) => {
+                    return !strict || ka == kb;
+                }
+                (ValueKind::Str, ValueKind::Str) => return self.text_of(ra) == self.text_of(rb),
+                _ => {}
+            }
+            if depth > 64 {
+                return false;
+            }
+            match (self.seq_items(ra, ka), self.seq_items(rb, kb)) {
+                (Some(xs), Some(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    for (x, y) in xs.into_iter().zip(ys) {
+                        if !self.deep_eq(x, y, strict, depth + 1) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                (Some(_), None) | (None, Some(_)) => return false,
+                (None, None) => {}
+            }
+            let (ValueKind::Object(ta), ValueKind::Object(tb)) = (ka, kb) else {
+                return false;
+            };
+            let (Some((na, pa)), Some((nb, pb))) = (self.obj_props(ra, ta), self.obj_props(rb, tb))
+            else {
+                return false;
+            };
+            let kind_of = |n: &str| {
+                if n.starts_with("Map<") {
+                    "Map"
+                } else if n.starts_with("Set<") {
+                    "Set"
+                } else if n == "RegExp" {
+                    "RegExp"
+                } else {
+                    ""
+                }
+            };
+            let (sa, sb) = (kind_of(&na), kind_of(&nb));
+            if sa != sb {
+                return false;
+            }
+            let field = |p: &[(String, Val)], name: &str| {
+                p.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
+            };
+            match sa {
+                "RegExp" => {
+                    for f in ["source", "flags"] {
+                        match (field(&pa, f), field(&pb, f)) {
+                            (Some(x), Some(y)) if self.deep_eq(x, y, true, depth + 1) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                "Map" | "Set" => {
+                    let (ea, eb) = if sa == "Set" {
+                        let m = |p: &[(String, Val)]| match field(p, "map") {
+                            Some(Val::Ref(m)) => m,
+                            _ => 0,
+                        };
+                        (self.map_entries(m(&pa)), self.map_entries(m(&pb)))
+                    } else {
+                        (self.map_entries(ra), self.map_entries(rb))
+                    };
+                    if ea.len() != eb.len() {
+                        return false;
+                    }
+                    for (k, v) in ea {
+                        let mut found = false;
+                        for (k2, v2) in &eb {
+                            if self.same_key(k, *k2)
+                                && (sa == "Set" || self.deep_eq(v, *v2, strict, depth + 1))
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => {
+                    if pa.len() != pb.len() {
+                        return false;
+                    }
+                    for (n, v) in pa {
+                        match field(&pb, &n) {
+                            Some(w) if self.deep_eq(v, w, strict, depth + 1) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    /// Whether two `Map` keys / `Set` members are the same (SameValueZero:
+    /// primitives and strings by value, objects by identity).
+    unsafe fn same_key(&mut self, a: Val, b: Val) -> bool {
+        // SAFETY: values read from live objects are 0 or live.
+        unsafe {
+            match (self.scalar(a), self.scalar(b)) {
+                (Some((ba, x)), Some((bb, y))) => {
+                    ba == bb && (x == y || (x.is_nan() && y.is_nan()))
+                }
+                (None, None) => {
+                    let (Val::Ref(ra), Val::Ref(rb)) = (a, b) else {
+                        return false;
+                    };
+                    if ra == rb {
+                        return true;
+                    }
+                    let (ka, kb) = (self.heap.kind_of(ra), self.heap.kind_of(rb));
+                    match (ka, kb) {
+                        (ValueKind::Str, ValueKind::Str) => self.text_of(ra) == self.text_of(rb),
+                        _ => ka == kb && matches!(ka, ValueKind::Null | ValueKind::Undefined),
+                    }
+                }
+                _ => false,
+            }
+        }
+    }
+
+    /// An error: its stack (or `Name: message` before it is thrown), then
+    /// its `cause` when it has one (`{ [cause]: ... }`, as node prints it).
+    unsafe fn error_text(
+        &mut self,
+        raw: Raw,
+        class: &tsl_bytecode::Class,
+        recurse: usize,
+    ) -> String {
+        // SAFETY: `raw` is a live instance of `class`.
+        unsafe {
+            let text = self.error_head(raw, class);
+            let cause = match self.field_named(raw, class, "cause") {
+                Some(Val::Ref(c)) if self.heap.kind_of(c) == ValueKind::Undefined => None,
+                other => other,
+            };
+            let Some(cause) = cause else { return text };
+            let inner = self.value(cause, recurse + 1).replace('\n', "\n  ");
+            format!("{text} {{\n  [cause]: {inner}\n}}")
+        }
+    }
+
+    /// The stack of an error, or `Name: message` before it is thrown.
+    unsafe fn error_head(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
         // SAFETY: `raw` is a live instance of `class`.
         unsafe {
             let text = |name: &str| match self.field_named(raw, class, name) {

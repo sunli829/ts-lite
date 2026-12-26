@@ -1,0 +1,6 @@
+console.log: 5 HI 6 2 woof
+console.log: TypeError: cannot convert a string to `number`
+console.log: TypeError: cannot convert a number to `string`
+console.log: TypeError: cannot convert a number to `number[]`
+console.log: TypeError: cannot convert an object to `Dog`
+console.log: TypeError: cannot convert a number to `undefined`

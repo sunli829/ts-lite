@@ -1,0 +1,27 @@
+error[TSL2001]: expected `number`, found `string`
+ --> tuple_inference.ts:5:21
+  |
+5 | const bad: number = a[1];
+  |                     ^^^^
+
+error[TSL2010]: type `[number, string]` has no property `2`
+ --> tuple_inference.ts:6:15
+  |
+6 | const oob = a[2];
+  |               ^
+
+error[TSL2001]: expected `number`, found `number | string`
+ --> tuple_inference.ts:9:19
+  |
+9 | const w: number = t[i];
+  |                   ^^^^
+  |
+  = help: narrow the value first, e.g. with `typeof` or `instanceof`
+
+error[TSL2001]: expected `[number, number]`, found `[number, string]`
+  --> tuple_inference.ts:13:29
+   |
+13 | const p: [number, number] = pack(1, "x");
+   |                             ^^^^^^^^^^^^
+   |
+   = note: property `1` has type `string`, but `number` is required

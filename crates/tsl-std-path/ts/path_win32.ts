@@ -177,7 +177,7 @@ export function parse(p: string): ParsedPath {
  * // "C:\\Users\\alice\\notes.txt"
  * ```
  */
-export function format(obj: FormatInputPathObject | ParsedPath): string {
+export function format(obj: FormatInputPathObject): string {
   return win32.format(obj);
 }
 /**

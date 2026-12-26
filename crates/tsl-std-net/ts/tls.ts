@@ -118,7 +118,7 @@ function alpnToCsv(val?: string[]): string {
  * ```
  */
 export class TLSSocket extends EventEmitter {
-  _id: i32;
+  _id: number;
   /** Always `true` on `TLSSocket` instances, indicating TLS encryption is active. */
   encrypted: boolean = true;
   /** `true` if the peer certificate was successfully verified against trusted CAs. */
@@ -145,7 +145,7 @@ export class TLSSocket extends EventEmitter {
    *
    * @param id - Optional internal TLS connection handle.
    */
-  constructor(id?: i32) {
+  constructor(id?: number) {
     super();
     this._id = id !== undefined ? id : -1;
     if (this._id > 0) {
@@ -262,7 +262,7 @@ export class TLSSocket extends EventEmitter {
     } else if (typeof encodingOrCb === "function") {
       cb = encodingOrCb;
     }
-    const bytes = data instanceof Buffer ? data._bytes : Buffer.from(data, enc)._bytes;
+    const bytes = data instanceof Buffer ? data._raw() : Buffer.from(data, enc)._raw();
     const onDone = cb;
     _net
       .tlsWrite(this._id, bytes)
@@ -396,7 +396,7 @@ export class TLSSocket extends EventEmitter {
  * - `"close"`: emitted once {@link close} stops accepting connections.
  */
 export class Server extends EventEmitter {
-  _id: i32 = -1;
+  _id: number = -1;
   _closed: boolean = false;
   _cert: string;
   _key: string;
@@ -465,7 +465,7 @@ export class Server extends EventEmitter {
     if (cb !== undefined) {
       this.once("listening", cb);
     }
-    this._id = _net.tlsListen(host, i32(p), this._cert, this._key, this._alpn);
+    this._id = _net.tlsListen(host, f64(p), this._cert, this._key, this._alpn);
     this.listening = true;
     this._closed = false;
     Promise.resolve(undefined).then(() => {
@@ -671,13 +671,13 @@ export function connect(
     if (typeof hostOrOptionsOrCb === "function") cb = hostOrOptionsOrCb;
   }
 
-  const sock = new TLSSocket(i32(-1));
+  const sock = new TLSSocket(-1);
   if (cb !== undefined) {
     sock.once("secureConnect", cb);
   }
   _net
-    .tlsConnect(host, i32(port), servername, ca, rejectUnauthorized, alpn)
-    .then((cid: i32) => {
+    .tlsConnect(host, f64(port), servername, ca, rejectUnauthorized, alpn)
+    .then((cid: number) => {
       sock._id = cid;
       sock._refreshInfo();
       sock._startReading();

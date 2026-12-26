@@ -126,30 +126,30 @@ export type ZlibCallback = (err: Error | null, result: Buffer) => void;
 
 function toBytes(data: string | Buffer): u8[] {
   if (data instanceof Buffer) {
-    return data._bytes;
+    return data._raw();
   }
-  return Buffer.from(data, "utf8")._bytes;
+  return Buffer.from(data, "utf8")._raw();
 }
 
-function resolveLevel(options?: ZlibOptions): i32 {
+function resolveLevel(options?: ZlibOptions): number {
   if (options !== undefined && options.level !== undefined) {
-    return i32(Math.trunc(options.level));
+    return f64(Math.trunc(options.level));
   }
-  return i32(-1);
+  return -1;
 }
 
-function resolveBrotliQuality(options?: BrotliOptions): i32 {
+function resolveBrotliQuality(options?: BrotliOptions): number {
   if (options !== undefined && options.quality !== undefined) {
-    return i32(Math.trunc(options.quality));
+    return f64(Math.trunc(options.quality));
   }
-  return i32(-1);
+  return -1;
 }
 
-function resolveBrotliLgwin(options?: BrotliOptions): i32 {
+function resolveBrotliLgwin(options?: BrotliOptions): number {
   if (options !== undefined && options.lgwin !== undefined) {
-    return i32(Math.trunc(options.lgwin));
+    return f64(Math.trunc(options.lgwin));
   }
-  return i32(22);
+  return 22;
 }
 
 /**
@@ -188,7 +188,7 @@ export function gzipSync(data: string | Buffer, options?: ZlibOptions): Buffer {
  * ```
  */
 export function gunzipSync(data: Buffer): Buffer {
-  return new Buffer(_zlib.gunzipSync(data._bytes));
+  return new Buffer(_zlib.gunzipSync(data._raw()));
 }
 
 /**
@@ -226,7 +226,7 @@ export function deflateSync(data: string | Buffer, options?: ZlibOptions): Buffe
  * ```
  */
 export function inflateSync(data: Buffer): Buffer {
-  return new Buffer(_zlib.inflateSync(data._bytes));
+  return new Buffer(_zlib.inflateSync(data._raw()));
 }
 
 /**
@@ -264,7 +264,7 @@ export function deflateRawSync(data: string | Buffer, options?: ZlibOptions): Bu
  * ```
  */
 export function inflateRawSync(data: Buffer): Buffer {
-  return new Buffer(_zlib.inflateRawSync(data._bytes));
+  return new Buffer(_zlib.inflateRawSync(data._raw()));
 }
 
 /**
@@ -284,7 +284,7 @@ export function inflateRawSync(data: Buffer): Buffer {
  * ```
  */
 export function unzipSync(data: Buffer): Buffer {
-  return new Buffer(_zlib.unzipSync(data._bytes));
+  return new Buffer(_zlib.unzipSync(data._raw()));
 }
 
 /**
@@ -329,7 +329,7 @@ export function brotliCompressSync(data: string | Buffer, options?: BrotliOption
  * ```
  */
 export function brotliDecompressSync(data: Buffer): Buffer {
-  return new Buffer(_zlib.brotliDecompressSync(data._bytes));
+  return new Buffer(_zlib.brotliDecompressSync(data._raw()));
 }
 
 /**
@@ -378,7 +378,7 @@ export function crc32(data: string | Buffer, value?: number): number {
  */
 export function gzip(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
-    .gzipAsync(toBytes(data), i32(-1))
+    .gzipAsync(toBytes(data), -1)
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -406,7 +406,7 @@ export function gzip(data: string | Buffer, callback: ZlibCallback): void {
  */
 export function gunzip(data: Buffer, callback: ZlibCallback): void {
   _zlib
-    .gunzipAsync(data._bytes)
+    .gunzipAsync(data._raw())
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -434,7 +434,7 @@ export function gunzip(data: Buffer, callback: ZlibCallback): void {
  */
 export function deflate(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
-    .deflateAsync(toBytes(data), i32(-1))
+    .deflateAsync(toBytes(data), -1)
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -459,7 +459,7 @@ export function deflate(data: string | Buffer, callback: ZlibCallback): void {
  */
 export function inflate(data: Buffer, callback: ZlibCallback): void {
   _zlib
-    .inflateAsync(data._bytes)
+    .inflateAsync(data._raw())
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -476,7 +476,7 @@ export function inflate(data: Buffer, callback: ZlibCallback): void {
  */
 export function deflateRaw(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
-    .deflateRawAsync(toBytes(data), i32(-1))
+    .deflateRawAsync(toBytes(data), -1)
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -493,7 +493,7 @@ export function deflateRaw(data: string | Buffer, callback: ZlibCallback): void 
  */
 export function inflateRaw(data: Buffer, callback: ZlibCallback): void {
   _zlib
-    .inflateRawAsync(data._bytes)
+    .inflateRawAsync(data._raw())
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -510,7 +510,7 @@ export function inflateRaw(data: Buffer, callback: ZlibCallback): void {
  */
 export function unzip(data: Buffer, callback: ZlibCallback): void {
   _zlib
-    .unzipAsync(data._bytes)
+    .unzipAsync(data._raw())
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -540,7 +540,7 @@ export function unzip(data: Buffer, callback: ZlibCallback): void {
  */
 export function brotliCompress(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
-    .brotliCompressAsync(toBytes(data), i32(-1), i32(22))
+    .brotliCompressAsync(toBytes(data), -1, 22)
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -565,7 +565,7 @@ export function brotliCompress(data: string | Buffer, callback: ZlibCallback): v
  */
 export function brotliDecompress(data: Buffer, callback: ZlibCallback): void {
   _zlib
-    .brotliDecompressAsync(data._bytes)
+    .brotliDecompressAsync(data._raw())
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -593,9 +593,9 @@ export class ZlibTransform extends Transform {
   }
 
   _transform(
-    chunk: any,
+    chunk: unknown,
     encoding: string,
-    callback: (err?: Error | null, data?: any) => void
+    callback: (err?: Error | null, data?: unknown) => void
   ): void {
     const buf =
       chunk instanceof Buffer
@@ -605,7 +605,7 @@ export class ZlibTransform extends Transform {
     callback(null);
   }
 
-  _flush(callback: (err?: Error | null, data?: any) => void): void {
+  _flush(callback: (err?: Error | null, data?: unknown) => void): void {
     try {
       const combined = Buffer.concat(this._chunks);
       const out = this._op(combined);

@@ -1,20 +1,20 @@
 // Typed JSON serialization and parsing on structured nested records.
 interface LineItem {
   sku: string;
-  qty: i32;
+  qty: number;
   price: number;
 }
 
 interface Order {
-  id: i32;
+  id: number;
   customer: string;
   active: boolean;
   items: LineItem[];
 }
 
-function buildJson(count: i32): string {
+function buildJson(count: number): string {
   const parts: string[] = [];
-  for (let i: i32 = 0; i < count; i++) {
+  for (let i: number = 0; i < count; i++) {
     const active = i % 2 == 0 ? "true" : "false";
     parts.push(
       `{"id":${i},"customer":"user_${i}","active":${active},"items":[` +
@@ -26,19 +26,19 @@ function buildJson(count: i32): string {
 }
 
 const payload = buildJson(500);
-let sumIds: i32 = 0;
-let sumQty: i32 = 0;
+let sumIds: number = 0;
+let sumQty: number = 0;
 let sumPrice = 0.0;
-for (let r: i32 = 0; r < 40; r++) {
+for (let r: number = 0; r < 40; r++) {
   const orders = JSON.parse<Order[]>(payload);
-  for (let i: i32 = 0; i < orders.length; i++) {
+  for (let i: number = 0; i < orders.length; i++) {
     const o = orders[i];
     sumIds += o.id;
     if (o.active) {
-      for (let j: i32 = 0; j < o.items.length; j++) {
+      for (let j: number = 0; j < o.items.length; j++) {
         const it = o.items[j];
         sumQty += it.qty;
-        sumPrice += it.price * f64(it.qty);
+        sumPrice += it.price * (it.qty);
       }
     }
   }

@@ -85,7 +85,7 @@ export class Interface extends EventEmitter {
     }
     const inp = this._input;
     if (inp !== undefined) {
-      inp.on("data", (chunk: any) => {
+      inp.on("data", (chunk: unknown) => {
         const text = chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
         this.write(text);
       });

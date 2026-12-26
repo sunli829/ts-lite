@@ -1,15 +1,15 @@
 // Nullable types, unions, narrowing and optional chaining.
 class Node {
   next: Node | null = null;
-  constructor(public value: i32) {}
+  constructor(public value: number) {}
 }
 let head: Node | null = null;
-for (let i: i32 = 1; i <= 5; i++) {
+for (let i: number = 1; i <= 5; i++) {
   const n = new Node(i);
   n.next = head;
   head = n;
 }
-let sum: i32 = 0;
+let sum: number = 0;
 let cur = head;
 while (cur !== null) {
   sum += cur.value;
@@ -17,7 +17,7 @@ while (cur !== null) {
 }
 print("list sum " + sum);
 
-function find(list: Node | null, v: i32): Node | null {
+function find(list: Node | null, v: number): Node | null {
   let c = list;
   while (c !== null) {
     if (c.value === v) {
@@ -31,7 +31,7 @@ const f3 = find(head, 3);
 print(`find ${f3 !== null ? f3.value : -1} ${find(head, 9) === null}`);
 
 // Narrowing after an early return.
-function len(s: string | null): i32 {
+function len(s: string | null): number {
   if (s === null) {
     return -1;
   }

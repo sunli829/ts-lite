@@ -1,0 +1,23 @@
+error[TSL2001]: expected `number`, found `string`
+  --> elements.tsx:11:18
+   |
+11 | const a = <Row n="1" />;
+   |                  ^^^
+
+error[TSL2010]: type `{ flag: boolean | undefined; n: number }` has no property `nope`
+  --> elements.tsx:12:22
+   |
+12 | const b = <Row n={1} nope />;
+   |                      ^^^^
+
+error[TSL2010]: property `n` is missing in an object of type `{ flag: boolean | undefined; n: number }`
+  --> elements.tsx:13:11
+   |
+13 | const c = <Row />;
+   |           ^^^^^^^
+
+error[TSL2001]: expected `string`, found `number`
+  --> elements.tsx:14:18
+   |
+14 | const d = <Text>{1}</Text>;
+   |                  ^

@@ -70,7 +70,7 @@ async function main(): Promise<void> {
   // Both calls run concurrently; the faster one finishes first.
   const a = slowDouble(10, 3);
   const b = slowDouble(1, 1);
-  b.then((v: i32): void => log("b first " + v));
+  b.then((v: number): void => log("b first " + v));
   const x = await a;
   log("a " + x);
   log(await readText("notes.txt"));
@@ -103,6 +103,41 @@ log("loaded");
             "done"
         ]
     );
+}
+
+#[test]
+fn an_embedder_runs_the_timers() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut vm = vm_with_host(log.clone());
+    let start = std::time::Instant::now();
+    vm.load(
+        "timers.ts",
+        r#"
+import { log } from "host:io";
+let n = 0;
+const id = setInterval((): void => {
+  n++;
+  log("tick " + n);
+  if (n === 3) clearInterval(id);
+}, 1000);
+setTimeout((): void => log("once"), 1500);
+const gone = setTimeout((): void => log("never"), 500);
+clearTimeout(gone);
+"#,
+    )
+    .unwrap();
+    // No tokio runtime: the embedder asks when, then runs what is due.
+    let first = vm.next_timer().expect("a timer");
+    assert!(first >= start + std::time::Duration::from_millis(1000));
+    vm.run_timers(start).unwrap();
+    assert!(log.borrow().is_empty());
+    let mut at = start;
+    for _ in 0..5 {
+        at += std::time::Duration::from_millis(1000);
+        vm.run_timers(at).unwrap();
+    }
+    assert_eq!(*log.borrow(), ["tick 1", "once", "tick 2", "tick 3"]);
+    assert_eq!(vm.next_timer(), None);
 }
 
 #[test]
@@ -141,11 +176,11 @@ fn declarations_show_promises() {
     let vm = vm_with_host(Rc::new(RefCell::new(Vec::new())));
     let decl = vm.host_declarations();
     assert!(
-        decl.contains("export function slowDouble(arg0: i32, arg1: i32): Promise<i32>;"),
+        decl.contains("export function slowDouble(arg0: number, arg1: number): Promise<number>;"),
         "{decl}"
     );
     assert!(
-        decl.contains("export function sleep(arg0: i32): Promise<void>;"),
+        decl.contains("export function sleep(arg0: number): Promise<void>;"),
         "{decl}"
     );
 }

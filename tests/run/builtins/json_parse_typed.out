@@ -6,8 +6,19 @@ console.log: [ 1, null, 3 ] hi
 console.log: 42
 console.log: TypeError: JSON.parse: expected a number, got a string at $.id
 console.log: TypeError: JSON.parse: expected a string, got a number at $.items[0].name
-console.log: TypeError: JSON.parse: missing property 'note' at $
 console.log: SyntaxError: Unexpected end of JSON input
 console.log: TypeError: JSON.parse: expected an object, got an array at $
+console.log: undefined true
 console.log: 1
 console.log: 750
+console.log: TypeError: JSON.parse: cannot parse into `WithMethod`: `WithMethod` has method `f`
+console.log: TypeError: JSON.parse: cannot parse into `() => void`: only numbers, booleans, strings, string literal types, arrays, records, object types, interfaces and their unions are described
+console.log: 5 8 false
+console.log: string number boolean {"name":"n","price":2} [ 3 ]
+console.log: 1 1
+console.log: [ 'b', 'a' ] 2
+console.log: TypeError: JSON.parse: expected a string, an array or an object, got null at $[0]
+console.log: TypeError: JSON.parse: expected a string, got a number at $[0].name
+console.log: TypeError: JSON.parse: expected a number, got a boolean at $[1][0]
+console.log: TypeError: JSON.parse: expected a number, got a string at $.b
+console.log: TypeError: JSON.parse: expected an object, got an array at $

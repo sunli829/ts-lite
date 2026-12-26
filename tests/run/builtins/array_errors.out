@@ -1,4 +1,5 @@
 a[1.0] = 2
 appended, length 4
-uncaught RangeError: index 5 is out of range for an array of length 4
-    at <module> (array_errors.ts:7)
+length 6, a[4] = undefined
+uncaught RangeError: index -1 is out of range for an array of length 6
+    at <module> (array_errors.ts:10)

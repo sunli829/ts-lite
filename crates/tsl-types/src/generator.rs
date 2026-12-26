@@ -17,7 +17,7 @@
 //!                                         }
 //! ```
 
-use std::collections::HashMap;
+use tsl_diagnostics::map::HashMap;
 
 use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, FuncId, LocalId, Ty};
@@ -28,8 +28,9 @@ use crate::{
     closure,
     destructure::{e, ident, member, name_expr},
     expr::error_expr,
+    namespace::prelude_ident,
     resumable::Glue,
-    Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode,
+    Binding, CheckState, Checker, FnCtx, FuncSource, RetMode,
 };
 
 const PROMISE: &str = "#p";
@@ -48,7 +49,8 @@ pub(crate) struct Resumable {
     pub error_ty: Ty,
     /// `#g` (`Generator` or `AsyncGenerator`), if any.
     pub gen: Option<LocalId>,
-    /// `#self` (the step closure of an async function / async generator), if any.
+    /// `#self` (the step closure of an async function / async generator), if
+    /// any.
     pub self_local: Option<LocalId>,
     /// In a generator / async generator: the type of values it yields.
     pub yield_ty: Ty,
@@ -101,7 +103,13 @@ fn not(x: ast::Expr) -> ast::Expr {
 }
 
 fn block(stmts: Vec<ast::Stmt>, span: Span) -> ast::Stmt {
-    stmt(ast::StmtKind::Block(ast::Block { stmts, span }), span)
+    stmt(
+        ast::StmtKind::Block(ast::Block {
+            stmts: stmts.into(),
+            span,
+        }),
+        span,
+    )
 }
 
 /// The names bound by a pattern.
@@ -135,7 +143,7 @@ impl Checker<'_> {
     /// `(TYield, TReturn, TNext)` of a `Generator<...>` instance type.
     pub(crate) fn generator_args(&self, ty: Ty) -> Option<(Ty, Ty, Ty)> {
         let c = self.class_index(ty)?;
-        let Some(Binding::Class(template)) = self.module_scope.get("Generator").copied() else {
+        let Some(Binding::Class(template)) = self.prelude_get("Generator") else {
             return None;
         };
         if self.classes[c].template != Some(template) {
@@ -153,8 +161,7 @@ impl Checker<'_> {
     /// `(TYield, TReturn, TNext)` of an `AsyncGenerator<...>` instance type.
     pub(crate) fn async_generator_args(&self, ty: Ty) -> Option<(Ty, Ty, Ty)> {
         let c = self.class_index(ty)?;
-        let Some(Binding::Class(template)) = self.module_scope.get("AsyncGenerator").copied()
-        else {
+        let Some(Binding::Class(template)) = self.prelude_get("AsyncGenerator") else {
             return None;
         };
         if self.classes[c].template != Some(template) {
@@ -175,7 +182,7 @@ impl Checker<'_> {
         if let Some(t) = self.async_generator_elem(ty) {
             return Some(t);
         }
-        let c = self.class_index(ty)?;
+        let c = self.resolved_class_index(ty)?;
         let next = self.classes[c].method("next")?.func;
         let ret = self.method_ret(next, span);
         let result = self.promise_elem(ret)?;
@@ -190,6 +197,103 @@ impl Checker<'_> {
     /// array and tuple elements, the characters of a string, the values
     /// of a generator, an object with `[Symbol.iterator]()` or an iterator
     /// with `next()`.
+    /// The protocol of an iteration-protocol interface instance and its
+    /// element type: an interface whose only member is `[Symbol.iterator]()`
+    /// (the prelude's `Iterable<T>`) or `[Symbol.asyncIterator]()`
+    /// (`AsyncIterable<T>`). Everything iterable with `for...of` (arrays,
+    /// strings, generators, classes and interfaces with the method), or
+    /// with `for await...of`, satisfies it (as in TypeScript).
+    pub(crate) fn protocol_elem(&mut self, b: Ty, span: Span) -> Option<(Protocol, Ty)> {
+        if !matches!(b.kind_ref(), tsl_hir::TyKind::Interface(_)) {
+            return None;
+        }
+        let m = self.members_of(b)?;
+        if !m.fields.is_empty() || m.methods.len() != 1 || !m.methods[0].1.is_empty() {
+            return None;
+        }
+        let protocol = Protocol::of_method(&m.methods[0].0)?;
+        let ret = m.methods[0].2;
+        let elem = match protocol {
+            Protocol::Sync => self.iter_elem(ret, span),
+            Protocol::Async => self.async_iterator_elem(ret, span),
+        }?;
+        Some((protocol, elem))
+    }
+
+    /// The element type of `ty` under `protocol` (`for...of` or
+    /// `for await...of`), if it follows it.
+    pub(crate) fn protocol_value_elem(
+        &mut self,
+        ty: Ty,
+        protocol: Protocol,
+        span: Span,
+    ) -> Option<Ty> {
+        match protocol {
+            Protocol::Sync => self.iter_elem(ty, span),
+            Protocol::Async => self.async_iterable_elem(ty, span),
+        }
+    }
+
+    /// The type of the values `for await...of` over a value of type `ty`
+    /// gives through `[Symbol.asyncIterator]()` (or of an async generator).
+    fn async_iterable_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
+        if let Some(t) = self.async_generator_elem(ty) {
+            return Some(t);
+        }
+        let ret = if let Some(c) = self.resolved_class_index(ty) {
+            let f = self.classes[c].method("@@asyncIterator")?.func;
+            self.method_ret(f, span)
+        } else if matches!(ty.kind_ref(), tsl_hir::TyKind::Interface(_)) {
+            let m = self.members_of(ty)?;
+            m.methods.iter().find(|x| x.0 == "@@asyncIterator")?.2
+        } else {
+            return None;
+        };
+        self.async_iterator_elem(ret, span)
+    }
+
+    /// For a generic interface template named `name` that is an iteration
+    /// protocol (`interface Iterable<T> { [Symbol.iterator](): G<T> }`, or
+    /// the same with `[Symbol.asyncIterator]`): its protocol, so that
+    /// `Iterable<infer T>` matches any iterable type.
+    pub(crate) fn protocol_template(&self, name: &str) -> Option<Protocol> {
+        self.ifaces.iter().find_map(|i| {
+            if i.name != name
+                || i.template.is_some()
+                || i.type_params.len() != 1
+                || !i.extends.is_empty()
+            {
+                return None;
+            }
+            match i.sigs.as_slice() {
+                [ast::MemberSig::Method {
+                    name: m,
+                    params,
+                    ret: ast::TypeExpr::Generic { args, .. },
+                    ..
+                }] if params.is_empty()
+                    && matches!(args.as_slice(), [ast::TypeExpr::Named(a)]
+                        if a.name == i.type_params[0].name.name) =>
+                {
+                    Protocol::of_method(&m.name)
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Whether values of class or interface type `ty` have method `name`
+    /// (such as `@@iterator`).
+    pub(crate) fn has_method(&mut self, ty: Ty, name: &str) -> bool {
+        if let Some(c) = self.resolved_class_index(ty) {
+            return self.classes[c].method(name).is_some();
+        }
+        matches!(ty.kind_ref(), tsl_hir::TyKind::Interface(_))
+            && self
+                .members_of(ty)
+                .is_some_and(|m| m.methods.iter().any(|x| x.0 == name))
+    }
+
     pub(crate) fn iter_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
         if let Some(t) = ty.elem().or_else(|| crate::typeops::tuple_union(ty)) {
             return Some(t);
@@ -197,10 +301,31 @@ impl Checker<'_> {
         if ty == Ty::Str {
             return Some(Ty::Str);
         }
+        if let Some(u) = Self::union_array_elem(ty) {
+            let elems: Vec<Ty> = ty.members().iter().filter_map(|m| m.elem()).collect();
+            if elems.iter().all(|&e| self.elem_repr_within(e, u)) {
+                return Some(u);
+            }
+        }
         if let Some(t) = self.generator_elem(ty) {
             return Some(t);
         }
-        let c = self.class_index(ty)?;
+        if matches!(ty.kind_ref(), tsl_hir::TyKind::Interface(_)) {
+            // An interface: by the return types of its `[Symbol.iterator]()`
+            // or `next()`.
+            let m = self.members_of(ty)?;
+            if let Some(it) = m.methods.iter().find(|x| x.0 == "@@iterator") {
+                let ret = it.2;
+                return if ret == ty {
+                    None
+                } else {
+                    self.iter_elem(ret, span)
+                };
+            }
+            let result = m.methods.iter().find(|x| x.0 == "next")?.2;
+            return self.yielded_value(result);
+        }
+        let c = self.resolved_class_index(ty)?;
         if let Some(m) = self.classes[c].method("@@iterator") {
             let ret = self.method_ret(m.func, span);
             if ret == ty {
@@ -210,6 +335,12 @@ impl Checker<'_> {
         }
         let next = self.classes[c].method("next")?.func;
         let result = self.method_ret(next, span);
+        self.yielded_value(result)
+    }
+
+    /// The type of `value` in the not-done members of iterator result type
+    /// `result`.
+    fn yielded_value(&mut self, result: Ty) -> Option<Ty> {
         let yielded = self
             .discriminate(result, "done", &hir::Const::Bool(false), true)
             .unwrap_or(result);
@@ -320,7 +451,7 @@ impl Checker<'_> {
                 let promise = name_expr(PROMISE, span);
                 let new = e(
                     ast::ExprKind::New {
-                        class: ident("Promise", span),
+                        class: prelude_ident("Promise", span),
                         type_args: vec![t],
                         args: Vec::new(),
                     },
@@ -392,7 +523,7 @@ impl Checker<'_> {
                 let step_var = self.hidden(ctx, STEP, step_ty);
                 let new = e(
                     ast::ExprKind::New {
-                        class: ident("Generator", span),
+                        class: prelude_ident("Generator", span),
                         type_args: vec![
                             ast::TypeExpr::Internal(ty_yield.to_raw(), span),
                             ast::TypeExpr::Internal(ty_ret.to_raw(), span),
@@ -506,7 +637,7 @@ impl Checker<'_> {
                 let g_expr = name_expr(GEN, span);
                 let new = e(
                     ast::ExprKind::New {
-                        class: ident("AsyncGenerator", span),
+                        class: prelude_ident("AsyncGenerator", span),
                         type_args: vec![
                             ast::TypeExpr::Internal(ty_yield.to_raw(), span),
                             ast::TypeExpr::Internal(ty_ret.to_raw(), span),
@@ -572,18 +703,13 @@ impl Checker<'_> {
         }
         let step_id = FuncId(self.funcs.len() as u32);
         let (outer, step) = crate::resumable::lower(f, &glue, step_id);
-        self.funcs.push(FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: step.name.clone(),
-            source: FuncSource::Abstract,
             params: gen.map(|_| vec![ret]).unwrap_or_default(),
             ret: Some(step.ret),
-            state: CheckState::Done,
             hir: Some(step),
-            exported: false,
             this_class: None,
             class_scope: ctx.class_scope,
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         Some(outer)
     }
@@ -662,6 +788,8 @@ impl Checker<'_> {
         let (mut ctx, params, body, ret_ty) = loop {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
+            ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
+            ctx.assigned_names = Some(crate::narrow::assigned_paths(&fbody.stmts).0);
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]
             } else {
@@ -699,7 +827,7 @@ impl Checker<'_> {
                     );
                 }
             }
-            ctx.scopes.push(HashMap::new());
+            ctx.scopes.push(HashMap::default());
             ctx.var_scope = ctx.scopes.len() - 1;
             self.begin_resumable(&mut ctx, mode, yield_ty, next_ty, declared);
             let mut body = Vec::new();
@@ -788,10 +916,12 @@ impl Checker<'_> {
             ),
             assign(sent, name_expr("undefined", span), span),
         ];
-        if !next_ty.members().contains(&Ty::Undefined)
-            && !next_ty.is_dynamic()
-            && next_ty != Ty::Unknown
-        {
+        // (Resumed without a value: `undefined`, as in JavaScript, in the
+        // representation of `TNext`; the extension types, which cannot hold
+        // it, throw.)
+        let holds =
+            next_ty.has_member(Ty::Undefined) || next_ty.is_dynamic() || next_ty == Ty::Unknown;
+        if !holds && !next_ty.holds_missing() {
             let cond = e(
                 ast::ExprKind::Binary {
                     op: ast::BinaryOp::Eq,
@@ -802,7 +932,7 @@ impl Checker<'_> {
             );
             let err = e(
                 ast::ExprKind::New {
-                    class: ident("TypeError", span),
+                    class: prelude_ident("TypeError", span),
                     type_args: Vec::new(),
                     args: vec![e(
                         ast::ExprKind::Str("generator.next() requires a value".into()),
@@ -821,9 +951,12 @@ impl Checker<'_> {
             ));
         }
         let mut stmts = Vec::new();
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         self.check_stmts(ctx, &ast_stmts, &mut stmts);
-        let val = self.check_expr(ctx, &name_expr(&nv, span), None);
+        let mut val = self.check_expr(ctx, &name_expr(&nv, span), None);
+        if !holds {
+            val = self.narrow_expr(val, next_ty);
+        }
         ctx.scopes.pop();
         let ty = val.ty;
         hir::Expr {
@@ -878,7 +1011,7 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let mut stmts = Vec::new();
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let xs = self.bind_temp(ctx, x, &mut stmts);
         self.temps += 1;
         let r = format!("#yr{}", self.temps);
@@ -1049,7 +1182,7 @@ impl Checker<'_> {
                     }
                 }
                 let mut stmts = Vec::new();
-                ctx.scopes.push(HashMap::new());
+                ctx.scopes.push(HashMap::default());
                 let xs = self.bind_temp(ctx, x, &mut stmts);
                 self.temps += 1;
                 let y = ident(&format!("#y{}", self.temps), span);
@@ -1085,7 +1218,7 @@ impl Checker<'_> {
                 self.build_yield(ctx, r.mode, elem, next_ty, v, span)
             }
             (None, _) => {
-                if !elem.members().contains(&Ty::Undefined)
+                if !elem.has_member(Ty::Undefined)
                     && !elem.is_dynamic()
                     && elem != Ty::Unknown
                     && elem != Ty::Error
@@ -1158,6 +1291,58 @@ impl Checker<'_> {
             return self.check_expr(ctx, x, None);
         }
         let v = self.check_expr(ctx, x, None);
+        if v.ty.non_null() != v.ty && self.promise_elem(v.ty.non_null()).is_some() {
+            // `await p?.f()` (a promise, `null` or `undefined`): the value
+            // when not a promise, as in JavaScript.
+            let mut stmts = Vec::new();
+            let tmp = self.bind_temp(ctx, v, &mut stmts);
+            let e = |kind| ast::Expr { kind, span };
+            let cond = e(ast::ExprKind::Cond {
+                cond: Box::new(e(ast::ExprKind::Binary {
+                    op: ast::BinaryOp::LooseEq,
+                    lhs: Box::new(tmp.clone()),
+                    rhs: Box::new(e(ast::ExprKind::Null)),
+                })),
+                then: Box::new(tmp.clone()),
+                else_: Box::new(e(ast::ExprKind::Await(Box::new(tmp)))),
+            });
+            let r = self.check_expr(ctx, &cond, None);
+            let ty = r.ty;
+            return hir::Expr {
+                kind: hir::ExprKind::Seq {
+                    stmts,
+                    value: Box::new(r),
+                },
+                ty,
+                span,
+            };
+        }
+        // An `unknown` or `any` value (a promise of a type not known
+        // statically, or no promise): awaited as `Promise.resolve(v)`, as in
+        // JavaScript.
+        if v.ty.is_dynamic() {
+            let ty = v.ty;
+            let mut stmts = Vec::new();
+            let tmp = self.bind_temp(ctx, v, &mut stmts);
+            let e = |kind| ast::Expr { kind, span };
+            let promise = e(ast::ExprKind::Ident(prelude_ident("Promise", span)));
+            let resolved = e(ast::ExprKind::Call {
+                optional: false,
+                callee: Box::new(member(&promise, "resolve", span)),
+                type_args: vec![ast::TypeExpr::Internal(ty.to_raw(), span)],
+                args: vec![tmp],
+            });
+            let r = self.check_await(ctx, &resolved, span);
+            let ty = r.ty;
+            return hir::Expr {
+                kind: hir::ExprKind::Seq {
+                    stmts,
+                    value: Box::new(r),
+                },
+                ty,
+                span,
+            };
+        }
         let Some(t) = self.promise_elem(v.ty) else {
             return v;
         };
@@ -1312,19 +1497,19 @@ impl Checker<'_> {
         )
     }
 
-    /// The value type of a `Promise<T>` instance type.
     /// The type `Promise<elem>`.
     pub(crate) fn promise_of(&mut self, elem: Ty, span: Span) -> Ty {
         self.resolve_type(&ast::TypeExpr::Generic {
-            name: ident("Promise", span),
+            name: prelude_ident("Promise", span),
             args: vec![ast::TypeExpr::Internal(elem.to_raw(), span)],
             span,
         })
     }
 
+    /// The value type of a `Promise<T>` instance type.
     pub(crate) fn promise_elem(&self, ty: Ty) -> Option<Ty> {
         let c = self.class_index(ty)?;
-        let Some(Binding::Class(template)) = self.module_scope.get("Promise").copied() else {
+        let Some(Binding::Class(template)) = self.prelude_get("Promise") else {
             return None;
         };
         (self.classes[c].template == Some(template))
@@ -1353,7 +1538,7 @@ impl Checker<'_> {
         let mut stmts = Vec::new();
         let promise = e(
             ast::ExprKind::New {
-                class: ident("Promise", span),
+                class: prelude_ident("Promise", span),
                 type_args: vec![t.clone()],
                 args: Vec::new(),
             },
@@ -1391,7 +1576,7 @@ impl Checker<'_> {
         let fulfill = callback(t, call(&p, "fulfill", vec![name_expr("#v", span)], span));
         let error = e(
             ast::ExprKind::New {
-                class: ident("Error", span),
+                class: prelude_ident("Error", span),
                 type_args: Vec::new(),
                 args: vec![name_expr("#v", span)],
             },
@@ -1427,5 +1612,23 @@ impl Checker<'_> {
         let info = &mut self.funcs[id.0 as usize];
         info.state = CheckState::Done;
         info.hir = Some(f);
+    }
+}
+
+/// An iteration protocol: `for...of` (`[Symbol.iterator]()`) or
+/// `for await...of` (`[Symbol.asyncIterator]()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    Sync,
+    Async,
+}
+
+impl Protocol {
+    fn of_method(name: &str) -> Option<Self> {
+        match name {
+            "@@iterator" => Some(Self::Sync),
+            "@@asyncIterator" => Some(Self::Async),
+            _ => None,
+        }
     }
 }

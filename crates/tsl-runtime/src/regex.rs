@@ -27,12 +27,6 @@ pub(crate) struct Regexes {
     ascii: Option<(Raw, usize, u64, bool)>,
 }
 
-fn syntax_error(message: String) -> RuntimeError {
-    let mut e = RuntimeError::new(crate::ErrorKind::Error, message);
-    e.name = "SyntaxError".into();
-    e
-}
-
 /// The code points of `u` (unpaired surrogates preserved as-is).
 fn code_points(u: Units<'_>) -> Vec<u32> {
     let mut out = Vec::with_capacity(u.len());
@@ -64,14 +58,14 @@ impl Heap {
         let mut seen = String::new();
         for c in flags_text.chars() {
             if !"dgimsuyv".contains(c) || seen.contains(c) {
-                return Err(syntax_error(format!(
+                return Err(RuntimeError::syntax(format!(
                     "Invalid flags supplied to RegExp constructor '{flags_text}'"
                 )));
             }
             seen.push(c);
         }
         if seen.contains('u') && seen.contains('v') {
-            return Err(syntax_error(format!(
+            return Err(RuntimeError::syntax(format!(
                 "Invalid flags supplied to RegExp constructor '{flags_text}'"
             )));
         }
@@ -89,7 +83,7 @@ impl Heap {
             src.iter().map(|u| u as u32).collect()
         };
         let re = Regex::from_unicode(&points, engine_flags).map_err(|e| {
-            syntax_error(format!(
+            RuntimeError::syntax(format!(
                 "Invalid regular expression: /{source_text}/{flags_text}: {e}"
             ))
         })?;
@@ -145,7 +139,8 @@ impl Heap {
         text: Raw,
         start: f64,
     ) -> Result<Raw, RuntimeError> {
-        // SAFETY: string argument of an intrinsic (no GC runs while `t` is live).
+        // SAFETY: string argument of an intrinsic (no GC runs while `t` is
+        // live).
         let t = unsafe { self.units(text) };
         let start = if start.is_nan() || start < 0.0 {
             0
@@ -222,7 +217,8 @@ impl Heap {
             start as usize
         };
 
-        // Fast zero-alloc ASCII path (runs JIT when compiled, else pure-Rust VM).
+        // Fast zero-alloc ASCII path (runs JIT when compiled, else pure-Rust
+        // VM).
         if let Units::One(b) = t {
             if is_ascii_fast(b) {
                 let re = self.compiled(handle)?;
@@ -233,7 +229,8 @@ impl Heap {
                         return Ok(NULL);
                     }
                     let n_groups = n_slots / 2;
-                    // SAFETY: `out_span` is a live `i32[]` of length 2 passed from prelude.
+                    // SAFETY: `out_span` is a live `i32[]` of length 2 passed
+                    // from prelude.
                     unsafe {
                         array_set_unchecked(out_span, 0, slots[0] as u32 as Raw);
                         array_set_unchecked(out_span, 1, slots[1] as u32 as Raw);
@@ -251,18 +248,20 @@ impl Heap {
                         } else {
                             let piece_len = e - s;
                             if piece_len < MIN_SLICE_LENGTH {
-                                // SAFETY: `text` is a live one-byte sequential string and
-                                // `s <= e <= total_len`; no GC runs inside this intrinsic.
+                                // SAFETY: `text` is a live one-byte sequential
+                                // string and `s <= e <= total_len`; no GC runs
+                                // inside this intrinsic.
                                 let slice =
                                     unsafe { std::slice::from_raw_parts(b_ptr.add(s), piece_len) };
                                 self.alloc_units(Units::One(slice))
                             } else {
-                                // SAFETY: `text` is live and `s <= e <= total_len`.
+                                // SAFETY: `text` is live and `s <= e <=
+                                // total_len`.
                                 unsafe { self.substring(text, s, e) }
                             }
                         };
                     }
-                    return Ok(self.alloc_ref_array_from_slice(&vals[..n_groups]));
+                    return Ok(unsafe { self.alloc_ref_array_from_slice(&vals[..n_groups]) });
                 }
             }
         }
@@ -290,7 +289,7 @@ impl Heap {
             };
             vals.push(val);
         }
-        Ok(self.alloc_ref_array_from_slice(&vals))
+        Ok(unsafe { self.alloc_ref_array_from_slice(&vals) })
     }
 
     /// `RegexNames(handle)`: the name of each capture group (`""` if
@@ -299,7 +298,7 @@ impl Heap {
     pub(crate) fn regex_names(&mut self, handle: f64) -> Result<Raw, RuntimeError> {
         let group_names = self.compiled(handle)?.group_names();
         if !group_names.iter().any(Option::is_some) {
-            return Ok(self.alloc_ref_array_from_slice(&[]));
+            return Ok(unsafe { self.alloc_ref_array_from_slice(&[]) });
         }
         let names: Vec<String> = group_names
             .iter()
@@ -309,7 +308,7 @@ impl Heap {
         for n in &names {
             vals.push(self.alloc_str(n));
         }
-        Ok(self.alloc_ref_array_from_slice(&vals))
+        Ok(unsafe { self.alloc_ref_array_from_slice(&vals) })
     }
 
     /// `RegexReplace(handle, text, replacement, mode)`: replaces matches with
@@ -352,7 +351,8 @@ impl Heap {
             if !global {
                 break;
             }
-            // An empty match advances by one position (one code point in `u`/`v` mode).
+            // An empty match advances by one position (one code point in
+            // `u`/`v` mode).
             at = if e == s {
                 let step = if unicode && e + 1 < t.len() && is_pair(t[e], t[e + 1]) {
                     2
@@ -446,8 +446,9 @@ fn substitute(out: &mut StrBuilder, t: &[u16], m: &Match, names: &[Option<String
                 match close {
                     Some(k) => {
                         let name = String::from_utf16_lossy(&rep[i + 2..i + 2 + k]);
-                        // Support ES2025 duplicate named capture groups by picking
-                        // the participating group with this name (if any).
+                        // Support ES2025 duplicate named capture groups by
+                        // picking the participating group with this name (if
+                        // any).
                         if let Some((idx, _)) = names.iter().enumerate().find(|(idx, x)| {
                             x.as_deref() == Some(name.as_str())
                                 && m.captures.get(*idx).is_some_and(Option::is_some)

@@ -1,0 +1,34 @@
+undefined undefined undefined undefined
+undefined undefined undefined undefined
+sundefined sundefined sundefined undefined|undefined|undefined|undefined
+undefined undefined undefined
+NaN NaN false false true NaN
+NaN NaN false
+true false true false
+true true true true
+false false false
+undefined undefined undefined undefined
+number boolean string object
+false true false
+true true
+42 none none 1
+undefined undefined 1 3
+undefined 1 undefined
+no no no no
+true true true true true true
+b is falsy
+count 1
+undefined undefined [ undefined, undefined, undefined, undefined, 1, true ]
+undefined undefined true true
+undefined true
+[ undefined, undefined ] [ undefined, undefined ] [ undefined ] [null,null,null]
+-1 -true -x
+undefined true undefined
+null true object
+undefined true 2 undefined
+undefined true undefined
+undefined undefined on off
+NaN 2
+Cannot read properties of undefined (reading 'x')
+Cannot read properties of undefined (reading 'length')
+Cannot read properties of undefined (reading 'norm')

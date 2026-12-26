@@ -48,7 +48,7 @@ fn gen_i32_expr(rng: &mut Rng, vars: &[&str], depth: usize) -> String {
         if !vars.is_empty() && rng.chance(2, 3) {
             return (*rng.pick(vars)).to_string();
         }
-        return format!("i32({})", rng.range(-12, 12));
+        return format!("({})", rng.range(-12, 12));
     }
     let a = gen_i32_expr(rng, vars, depth - 1);
     let b = gen_i32_expr(rng, vars, depth - 1);
@@ -59,7 +59,7 @@ fn gen_i32_expr(rng: &mut Rng, vars: &[&str], depth: usize) -> String {
         3 => format!("({a} ^ {b})"),
         4 => format!("({a} & {b})"),
         5 => format!("({a} | {b})"),
-        _ => format!("({a} / i32({}))", rng.range(1, 7)),
+        _ => format!("({a} / ({}))", rng.range(1, 7)),
     }
 }
 
@@ -72,49 +72,49 @@ fn generate_program(seed: u64) -> String {
     src.push_str(
         r#"
 interface Calc {
-  eval(k: i32): i32;
+  eval(k: number): number;
 }
 class BoxA implements Calc {
-  a: i32;
-  b: i32;
+  a: number;
+  b: number;
   tag: string;
-  constructor(a: i32, b: i32, tag: string) {
+  constructor(a: number, b: number, tag: string) {
     this.a = a;
     this.b = b;
     this.tag = tag;
   }
-  eval(k: i32): i32 {
+  eval(k: number): number {
     return this.a * k + this.b;
   }
 }
 class BoxB implements Calc {
-  v: i32;
-  constructor(v: i32) {
+  v: number;
+  constructor(v: number) {
     this.v = v;
   }
-  eval(k: i32): i32 {
+  eval(k: number): number {
     return this.v - k;
   }
 }
 function isBoxA(x: BoxA | BoxB): x is BoxA {
   return "tag" in x;
 }
-function makeCalc(flag: boolean, x: i32): Calc {
-  if (flag) return new BoxA(x, i32(3), "a");
+function makeCalc(flag: boolean, x: number): Calc {
+  if (flag) return new BoxA(x, 3, "a");
   return new BoxB(x);
 }
-function recSum(n: i32, acc: i32): i32 {
+function recSum(n: number, acc: number): number {
   if (n <= 0) return acc;
-  return recSum(n - i32(1), acc + n);
+  return recSum(n - 1, acc + n);
 }
 "#,
     );
 
     src.push_str("export function run(): string {\n");
-    src.push_str("  let x: i32 = i32(1);\n");
-    src.push_str("  let y: i32 = i32(2);\n");
-    src.push_str("  let z: i32 = i32(3);\n");
-    src.push_str("  const arr: i32[] = [i32(1), i32(2), i32(3)];\n");
+    src.push_str("  let x: number = 1;\n");
+    src.push_str("  let y: number = 2;\n");
+    src.push_str("  let z: number = 3;\n");
+    src.push_str("  const arr: number[] = [1, 2, 3];\n");
     src.push_str("  const objs: (BoxA | BoxB)[] = [];\n");
     src.push_str("  let log = \"\";\n");
 
@@ -133,15 +133,15 @@ function recSum(n: i32, acc: i32): i32 {
                 let lim = rng.range(3, 12);
                 let op = *rng.pick(&["+", "-", "^"]);
                 src.push_str(&format!(
-                    "  for (let i{step}: i32 = i32(0); i{step} < i32({lim}); i{step}++) {{\n"
+                    "  for (let i{step}: number = 0; i{step} < ({lim}); i{step}++) {{\n"
                 ));
                 src.push_str(&format!("    const tmp = new BoxA(i{step}, x, \"t\");\n"));
-                src.push_str("    const pair: [i32, i32] = [tmp.a, tmp.b];\n");
+                src.push_str("    const pair: [number, number] = [tmp.a, tmp.b];\n");
                 src.push_str(&format!(
-                    "    y = y {op} tmp.eval(i32(2)) + pair[0] + pair[1];\n"
+                    "    y = y {op} tmp.eval(2) + pair[0] + pair[1];\n"
                 ));
                 if rng.chance(1, 2) {
-                    src.push_str(&format!("    if (i{step} === i32(2)) continue;\n"));
+                    src.push_str(&format!("    if (i{step} === 2) continue;\n"));
                 }
                 src.push_str("  }\n");
             }
@@ -155,7 +155,7 @@ function recSum(n: i32, acc: i32): i32 {
                 src.push_str(&format!("  objs.push(u{step});\n"));
                 src.push_str(&format!("  if (isBoxA(u{step})) {{\n"));
                 src.push_str(&format!(
-                    "    z = z + u{step}.eval(i32(3));\n    log += u{step}.tag;\n"
+                    "    z = z + u{step}.eval(3);\n    log += u{step}.tag;\n"
                 ));
                 src.push_str("  } else {\n");
                 src.push_str(&format!("    z = z + u{step}.v;\n"));
@@ -164,9 +164,9 @@ function recSum(n: i32, acc: i32): i32 {
             3 => {
                 // Closure capturing mutable local + array higher-order function
                 let mul = rng.range(1, 5);
-                src.push_str(&format!("  let acc{step}: i32 = i32(0);\n"));
+                src.push_str(&format!("  let acc{step}: number = 0;\n"));
                 src.push_str(&format!(
-                    "  arr.forEach((v) => {{ acc{step} = acc{step} + v * i32({mul}) + x; }});\n"
+                    "  arr.forEach((v) => {{ acc{step} = acc{step} + v * ({mul}) + x; }});\n"
                 ));
                 src.push_str(&format!("  x = x + acc{step};\n"));
                 src.push_str(&format!("  arr.push(acc{step});\n"));
@@ -178,25 +178,25 @@ function recSum(n: i32, acc: i32): i32 {
                 src.push_str(&format!(
                     "    const c{step} = makeCalc({should_throw}, x);\n"
                 ));
-                src.push_str(&format!("    y = y + c{step}.eval(i32(4));\n"));
+                src.push_str(&format!("    y = y + c{step}.eval(4);\n"));
                 src.push_str(&format!(
                     "    if ({should_throw}) throw new Error(\"e{step}\");\n"
                 ));
-                src.push_str("    z = z + i32(11);\n");
+                src.push_str("    z = z + 11;\n");
                 src.push_str("  } catch (e) {\n");
                 src.push_str("    log += (e as Error).message;\n");
-                src.push_str("    x = x ^ i32(7);\n");
+                src.push_str("    x = x ^ 7;\n");
                 src.push_str("  } finally {\n");
-                src.push_str("    z = z + i32(1);\n");
+                src.push_str("    z = z + 1;\n");
                 src.push_str("  }\n");
             }
             5 => {
                 // Bounded recursion + switch
                 let depth = rng.range(2, 8);
-                src.push_str(&format!("  const r{step} = recSum(i32({depth}), y);\n"));
-                src.push_str(&format!("  switch (r{step} & i32(3)) {{\n"));
-                src.push_str("    case i32(0): x = x + i32(5); break;\n");
-                src.push_str("    case i32(1): y = y - i32(3); break;\n");
+                src.push_str(&format!("  const r{step} = recSum(({depth}), y);\n"));
+                src.push_str(&format!("  switch (r{step} & 3) {{\n"));
+                src.push_str("    case 0: x = x + 5; break;\n");
+                src.push_str("    case 1: y = y - 3; break;\n");
                 src.push_str(&format!("    default: z = z + r{step}; break;\n"));
                 src.push_str("  }\n");
             }
@@ -206,7 +206,7 @@ function recSum(n: i32, acc: i32): i32 {
                     "  const pick{step} = <T>(a: T, b: T): [T, T?] => [a, b];\n"
                 ));
                 src.push_str(&format!(
-                    "  const [p{step}a, p{step}b = i32(0)] = pick{step}(x, y);\n"
+                    "  const [p{step}a, p{step}b = 0] = pick{step}(x, y);\n"
                 ));
                 src.push_str(&format!("  x = p{step}a + p{step}b;\n"));
             }
@@ -223,12 +223,12 @@ function recSum(n: i32, acc: i32): i32 {
         }
     }
 
-    src.push_str("  let objSum: i32 = i32(0);\n");
+    src.push_str("  let objSum: number = 0;\n");
     src.push_str("  for (let i = 0; i < objs.length; i++) {\n");
     src.push_str("    const o = objs[i];\n");
-    src.push_str("    objSum = objSum + (isBoxA(o) ? o.eval(i32(2)) : o.eval(i32(2)));\n");
+    src.push_str("    objSum = objSum + (isBoxA(o) ? o.eval(2) : o.eval(2));\n");
     src.push_str("  }\n");
-    src.push_str("  let arrSum: i32 = i32(0);\n");
+    src.push_str("  let arrSum: number = 0;\n");
     src.push_str("  for (const v of arr) arrSum = arrSum + v;\n");
     src.push_str("  console.log(x, y, z, objSum, arrSum, log);\n");
     src.push_str("  return `${x}:${y}:${z}:${objSum}:${arrSum}:${log}`;\n");
@@ -309,28 +309,28 @@ fn gc_incremental_vs_stw_vs_stress_heavy_mutation() {
     // incremental chunked marking, comparing STW vs incremental vs gc_stress.
     let src = r#"
 class Node {
-  id: i32;
+  id: number;
   child: Node | null;
-  constructor(id: i32, child: Node | null) {
+  constructor(id: number, child: Node | null) {
     this.id = id;
     this.child = child;
   }
 }
-export function run(): i32 {
+export function run(): number {
   const big: (Node | null)[] = [];
-  for (let i: i32 = i32(0); i < i32(8000); i++) {
+  for (let i: number = 0; i < 8000; i++) {
     big.push(new Node(i, null));
   }
   // Mutate slots across the entire array while allocating garbage to stress
   // write barriers + chunked array scanning + dynamic pacer.
-  for (let i: i32 = i32(0); i < i32(8000); i++) {
-    const junk = new Node(i * i32(3), new Node(i, null));
-    if ((i & i32(3)) === i32(0)) {
+  for (let i: number = 0; i < 8000; i++) {
+    const junk = new Node(i * 3, new Node(i, null));
+    if ((i & 3) === 0) {
       big[i] = new Node(junk.id, big[i]);
     }
   }
-  let sum: i32 = i32(0);
-  for (let i: i32 = i32(0); i < i32(8000); i++) {
+  let sum: number = 0;
+  for (let i: number = 0; i < 8000; i++) {
     const n = big[i];
     if (n !== null) {
       sum = sum + n.id;

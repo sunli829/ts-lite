@@ -13,7 +13,7 @@ const parts = "a,b,,c".split(",");
 print("" + parts.length + " " + parts[2].length + " " + parts[3] + " " + "abc".split("").length + " " + "a b c".split(" ", 2).length);
 print("a-b-c".replace("-", "+") + " " + "a-b-c".replaceAll("-", "+") + " " + "abc".replaceAll("", "."));
 print("" + "apple".localeCompare("banana") + " " + "b".localeCompare("a") + " " + "a".localeCompare("a"));
-print("x".concat("y", 1, true) + " " + String.fromCharCode(72, 105) + " " + String.fromCodePoint(0x1f600).length);
+print("x".concat("y", "1", "true") + " " + String.fromCharCode(72, 105) + " " + String.fromCodePoint(0x1f600).length);
 print("héllo wörld".toUpperCase() + " " + "héllo".slice(1, 3) + " " + "héllo".indexOf("l"));
 
 // Numbers.

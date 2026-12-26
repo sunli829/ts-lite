@@ -1,0 +1,11 @@
+console.log: TypeError: Cannot read properties of undefined (reading 'v')
+    at at (inline_frames.ts:9)
+    at outer (inline_frames.ts:12)
+    at <module> (inline_frames.ts:21)
+console.log:     at rep (inline_frames.ts:15)
+    at <module> (inline_frames.ts:26)
+console.log: TypeError: Cannot read properties of undefined (reading 'v')
+    at at (inline_frames.ts:9)
+    at pick (inline_frames.ts:18)
+    at <module> (inline_frames.ts:32)
+console.log: abab --x

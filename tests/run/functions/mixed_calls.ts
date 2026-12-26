@@ -5,14 +5,14 @@
 class AppError extends Error {
   constructor(
     message: string,
-    public code: i32,
+    public code: number,
   ) {
     super(message);
   }
 }
 
 // Has a handler: interpreted.
-function risky(n: i32): i32 {
+function risky(n: number): number {
   try {
     if (n > 2) {
       throw new AppError("too big", n);
@@ -24,11 +24,11 @@ function risky(n: i32): i32 {
 }
 
 // No handler: native, calls back into the interpreter.
-function middle(n: i32): i32 {
+function middle(n: number): number {
   return risky(n) + 1;
 }
 
-function outer(n: i32): string {
+function outer(n: number): string {
   try {
     return "ok " + middle(n);
   } catch (e) {
@@ -43,15 +43,15 @@ print(outer(1));
 print(outer(5));
 
 // Closures created and called by native code.
-function mapAll(xs: i32[], f: (x: i32) => i32): i32[] {
-  const out: i32[] = [];
+function mapAll(xs: number[], f: (x: number) => number): number[] {
+  const out: number[] = [];
   for (const x of xs) {
     out.push(f(x));
   }
   return out;
 }
-const scale: i32 = 3;
-const ys = mapAll([1, 2, 3], (x: i32): i32 => x * scale);
+const scale: number = 3;
+const ys = mapAll([1, 2, 3], (x: number): number => x * scale);
 print("" + ys[0] + "," + ys[1] + "," + ys[2]);
 
 // Interface calls from native code into interpreted methods.
@@ -114,14 +114,14 @@ for (const a of animals) {
 }
 
 // Native and interpreted frames alternate, allocating as they go.
-function nativeSum(n: i32): i32 {
+function nativeSum(n: number): number {
   if (n == 0) {
     return 0;
   }
   const s = "x" + n;
   return interpSum(n - 1) + s.length;
 }
-function interpSum(n: i32): i32 {
+function interpSum(n: number): number {
   try {
     return nativeSum(n);
   } catch (e) {
@@ -131,13 +131,13 @@ function interpSum(n: i32): i32 {
 print("" + interpSum(300));
 
 // An error raised deep inside alternating frames reports all of them.
-function nativeDive(n: i32): i32 {
+function nativeDive(n: number): number {
   if (n == 0) {
-    return 1 / n;
+    throw new RangeError("bottom reached");
   }
   return interpDive(n - 1);
 }
-function interpDive(n: i32): i32 {
+function interpDive(n: number): number {
   try {
     return nativeDive(n);
   } finally {

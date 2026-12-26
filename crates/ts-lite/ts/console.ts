@@ -105,7 +105,7 @@ export class Console {
    * // out[0] === "User Ada scored 99 points\n"
    * ```
    */
-  log(first?: any, ...rest: any[]): void {
+  log(first?: unknown, ...rest: unknown[]): void {
     if (first === undefined && rest.length === 0) {
       this._writeOut("");
       return;
@@ -119,7 +119,7 @@ export class Console {
    * @param first - Optional format string or initial value to log.
    * @param rest - Additional values to format or append.
    */
-  info(first?: any, ...rest: any[]): void {
+  info(first?: unknown, ...rest: unknown[]): void {
     this.log(first, ...rest);
   }
 
@@ -129,7 +129,7 @@ export class Console {
    * @param first - Optional format string or initial value to log.
    * @param rest - Additional values to format or append.
    */
-  debug(first?: any, ...rest: any[]): void {
+  debug(first?: unknown, ...rest: unknown[]): void {
     this.log(first, ...rest);
   }
 
@@ -150,7 +150,7 @@ export class Console {
    * c.warn("Deprecated option: %s", "--legacy");
    * ```
    */
-  warn(first?: any, ...rest: any[]): void {
+  warn(first?: unknown, ...rest: unknown[]): void {
     if (first === undefined && rest.length === 0) {
       this._writeErr("");
       return;
@@ -164,7 +164,7 @@ export class Console {
    * @param first - Optional format string or initial value to log.
    * @param rest - Additional values to format or append.
    */
-  error(first?: any, ...rest: any[]): void {
+  error(first?: unknown, ...rest: unknown[]): void {
     this.warn(first, ...rest);
   }
 
@@ -184,7 +184,7 @@ export class Console {
    * c.dir({ name: "ts-lite", features: ["fast", "typed"] });
    * ```
    */
-  dir(obj: any): void {
+  dir(obj: unknown): void {
     this._writeOut(inspect(obj));
   }
 
@@ -317,7 +317,7 @@ const defaultConsole = new Console();
  * log("Listening on %s:%d", "127.0.0.1", 8080);
  * ```
  */
-export function log(first?: any, ...rest: any[]): void {
+export function log(first?: unknown, ...rest: unknown[]): void {
   defaultConsole.log(first, ...rest);
 }
 
@@ -327,7 +327,7 @@ export function log(first?: any, ...rest: any[]): void {
  * @param first - Optional format string or initial value to log.
  * @param rest - Additional values to format or append.
  */
-export function info(first?: any, ...rest: any[]): void {
+export function info(first?: unknown, ...rest: unknown[]): void {
   defaultConsole.info(first, ...rest);
 }
 
@@ -337,7 +337,7 @@ export function info(first?: any, ...rest: any[]): void {
  * @param first - Optional format string or initial value to log.
  * @param rest - Additional values to format or append.
  */
-export function debug(first?: any, ...rest: any[]): void {
+export function debug(first?: unknown, ...rest: unknown[]): void {
   defaultConsole.debug(first, ...rest);
 }
 
@@ -347,7 +347,7 @@ export function debug(first?: any, ...rest: any[]): void {
  * @param first - Optional format string or initial value to log.
  * @param rest - Additional values to format or append.
  */
-export function warn(first?: any, ...rest: any[]): void {
+export function warn(first?: unknown, ...rest: unknown[]): void {
   defaultConsole.warn(first, ...rest);
 }
 
@@ -357,7 +357,7 @@ export function warn(first?: any, ...rest: any[]): void {
  * @param first - Optional format string or initial value to log.
  * @param rest - Additional values to format or append.
  */
-export function error(first?: any, ...rest: any[]): void {
+export function error(first?: unknown, ...rest: unknown[]): void {
   defaultConsole.error(first, ...rest);
 }
 
@@ -373,7 +373,7 @@ export function error(first?: any, ...rest: any[]): void {
  * dir({ status: 200, headers: { "content-type": "application/json" } });
  * ```
  */
-export function dir(obj: any): void {
+export function dir(obj: unknown): void {
   defaultConsole.dir(obj);
 }
 
@@ -450,22 +450,22 @@ export function countReset(label?: string): void {
 
 class ConsoleModule {
   Console = Console;
-  log(first?: any, ...rest: any[]): void {
+  log(first?: unknown, ...rest: unknown[]): void {
     log(first, ...rest);
   }
-  info(first?: any, ...rest: any[]): void {
+  info(first?: unknown, ...rest: unknown[]): void {
     info(first, ...rest);
   }
-  debug(first?: any, ...rest: any[]): void {
+  debug(first?: unknown, ...rest: unknown[]): void {
     debug(first, ...rest);
   }
-  warn(first?: any, ...rest: any[]): void {
+  warn(first?: unknown, ...rest: unknown[]): void {
     warn(first, ...rest);
   }
-  error(first?: any, ...rest: any[]): void {
+  error(first?: unknown, ...rest: unknown[]): void {
     error(first, ...rest);
   }
-  dir(obj: any): void {
+  dir(obj: unknown): void {
     dir(obj);
   }
   assert(value: boolean, message?: string): void {

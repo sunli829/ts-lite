@@ -1,0 +1,4 @@
+console.log: 3
+console.log: show 7
+console.log: show undefined
+console.log: resolved 1

@@ -1,0 +1,15 @@
+console.log: 11 11 hello world 6865
+console.log: hello World World 6 true true
+console.log: 4 7 true
+console.log: 4 hello World true
+console.log: AAllo World 65 100
+console.log: deadbeeffeff0000 3735928559 -2 65279
+console.log: deadbeeffeff0009 9 4
+console.log: {"type":"Buffer","data":[1,2]} AAllo World!
+console.log: 0203
+console.log: true 1
+console.log: true [ 97, 98 ] { type: 'Buffer', data: [ 97, 98 ] }
+console.log: <Buffer 41 41 6c 6c 6f 20 57 6f 72 6c 64>
+console.log: <Buffer 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ... 3 more bytes> [ <Buffer 61 62> ] { b: <Buffer 78> } <Buffer >
+console.log: RangeError 16045690985375531017n
+console.log: abc de ab

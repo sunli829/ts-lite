@@ -324,31 +324,14 @@ export const stderr: ProcessWriteStream = {
 };
 
 /**
- * Error thrown by {@link exit} to terminate execution with a specific exit code.
- */
-export class ProcessExitError extends Error {
-  /** Exit status code requested by {@link exit}. */
-  code: number;
-  /**
-   * Creates a new `ProcessExitError`.
-   *
-   * @param code - Numeric process exit status code.
-   */
-  constructor(code: number) {
-    super(`process.exit(${code})`);
-    this.name = "ProcessExitError";
-    this.code = code;
-  }
-}
-
-/**
- * Terminates execution by updating {@link exitCode} and throwing a {@link ProcessExitError}.
+ * Ends the program with an exit code. Like Node.js, it cannot be caught:
+ * no `catch` or `finally` block runs, and pending timers and promises are
+ * dropped.
  *
  * If `code` is provided, it is truncated to an integer (`Math.trunc`) and stored in
  * {@link exitCode}; otherwise the existing value of {@link exitCode} (default `0`) is used.
  *
  * @param code - Optional exit status code (defaults to the current value of {@link exitCode}).
- * @throws {ProcessExitError} Always throws with the resolved integer exit code.
  * @example
  * ```ts
  * import { exit } from "process";
@@ -361,7 +344,7 @@ export class ProcessExitError extends Error {
 export function exit(code?: number): void {
   const c = code !== undefined ? Math.trunc(code) : exitCode;
   exitCode = c;
-  throw new ProcessExitError(c);
+  _proc.exit(f64(c));
 }
 
 class ProcessModule {
@@ -377,13 +360,13 @@ class ProcessModule {
   env: Record<string, string> = env;
   stdout: ProcessWriteStream = stdout;
   stderr: ProcessWriteStream = stderr;
-  ProcessExitError = ProcessExitError;
 
   get exitCode(): number {
     return exitCode;
   }
   set exitCode(v: number) {
-    exitCode = v;
+    exitCode = Math.trunc(v);
+    _proc.setExitCode(f64(exitCode));
   }
   getEnv(key: string): string | undefined {
     return getEnv(key);

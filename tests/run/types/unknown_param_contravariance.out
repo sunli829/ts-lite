@@ -1,0 +1,4 @@
+console.log: object:{"q":1} object:null undefined:undefined {"a":2}
+console.log: f {"z":3}
+console.log: 1 {"a":1}
+console.log: 1

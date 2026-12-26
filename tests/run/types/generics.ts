@@ -2,7 +2,7 @@
 function identity<T>(x: T): T {
   return x;
 }
-print(`${identity(5)} ${identity("s")} ${identity<i32>(7)} ${identity(true)}`);
+print(`${identity(5)} ${identity("s")} ${identity<number>(7)} ${identity(true)}`);
 
 function first<T>(xs: T[]): T {
   return xs[0];
@@ -30,7 +30,7 @@ function reduce<T, A>(xs: T[], init: A, f: (acc: A, x: T) => A): A {
 print("sum " + reduce([1, 2, 3, 4], 0, (a, x) => a + x));
 print("joined " + reduce(["a", "b", "c"], "", (a, x) => a + x));
 
-function count<T>(xs: T[], n: i32): i32 {
+function count<T>(xs: T[], n: number): number {
   return n >= xs.length ? 0 : 1 + count(xs, n + 1);
 }
 print("count " + count(["x", "y", "z"], 0));
@@ -46,7 +46,7 @@ class Stack<T> {
   peek(): T {
     return this.items[this.items.length - 1];
   }
-  size(): i32 {
+  size(): number {
     return this.items.length;
   }
 }
@@ -81,8 +81,8 @@ class LabeledBox<T> extends Box<T> {
     return this.label + "=" + this.value;
   }
 }
-class IntBox extends Box<i32> {
-  twice(): i32 {
+class IntBox extends Box<number> {
+  twice(): number {
     return this.value * 2;
   }
 }
@@ -110,8 +110,8 @@ class Person {
 }
 print(greet(new Person("ann")) + ", " + greet({ name: "bob" }));
 
-const nested = new Stack<Stack<i32>>();
-const inner = new Stack<i32>();
+const nested = new Stack<Stack<number>>();
+const inner = new Stack<number>();
 inner.push(7);
 nested.push(inner);
 print("nested " + nested.peek().peek());

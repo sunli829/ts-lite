@@ -1,0 +1,13 @@
+console.log: {name=s:x,tags=[s:a,n:1,b:true,null],nested={deep=[[n:1],[n:2,[n:3]]]}}
+console.log: [n:1,s:two,[n:3]]
+console.log: {a=[n:1,{b=b:false}]}
+console.log: 6
+console.log: 11
+console.log: ["s"]
+console.log: 3
+console.log: 5 number string boolean null [2]
+console.log: [[1,["a"]],[2],[1,["a"]],{"v":[1,["a"]]},{"z":[true]},[[1,["a"]],[1,["a"]],[2]]]
+console.log: {"val":{"q":[1,{"r":"s"}]}}
+console.log: {"q":[1]}
+console.log: [[[0]]]
+console.log: 3

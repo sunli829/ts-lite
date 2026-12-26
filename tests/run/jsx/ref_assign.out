@@ -1,0 +1,6 @@
+console.log: <view 1> <view 2>
+console.log: callback 4
+console.log: <view 3> <view 4>
+console.log: focus 1 2 focus 3
+console.log: TypeError
+console.log: 42

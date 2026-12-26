@@ -1,7 +1,7 @@
 // switch, for...in, var, declarations without values, comma, void, in,
 // delete and definite fields.
 
-function kind(n: i32): string {
+function kind(n: number): string {
   let out = "";
   switch (n) {
     case 0:
@@ -20,12 +20,12 @@ function kind(n: i32): string {
   }
   return out;
 }
-for (let i: i32 = 0; i < 5; i++) {
+for (let i: number = 0; i < 5; i++) {
   print(i + ": " + kind(i));
 }
 print("10: " + kind(10));
 
-function color(s: string): i32 {
+function color(s: string): number {
   switch (s) {
     case "red":
       return 1;
@@ -38,7 +38,7 @@ print("" + color("red") + color("green") + color("blue"));
 
 // break and continue inside a switch in a loop.
 let seen = "";
-outer: for (let i: i32 = 0; i < 6; i++) {
+outer: for (let i: number = 0; i < 6; i++) {
   switch (i % 3) {
     case 0:
       continue;
@@ -56,7 +56,7 @@ outer: for (let i: i32 = 0; i < 6; i++) {
 print(seen);
 
 // for...in
-const d: Record<string, i32> = { x: 1, y: 2 };
+const d: Record<string, number> = { x: 1, y: 2 };
 let keys = "";
 for (const k in d) {
   keys += k + "=" + d[k] + " ";
@@ -73,12 +73,12 @@ for (const k in new Pt(1, 2)) {
 print(keys);
 
 // var is function scoped; a second var assigns.
-function vars(): i32 {
+function vars(): number {
   if (true) {
-    var a: i32 = 1;
+    var a: number = 1;
   }
-  for (var i: i32 = 0; i < 3; i++) {}
-  var a: i32 = a + i;
+  for (var i: number = 0; i < 3; i++) {}
+  var a: number = a + i;
   return a;
 }
 print("" + vars());
@@ -98,13 +98,13 @@ late = new Pt(3, 4);
 print(pick(true) + pick(false) + " " + late.x);
 
 // Comma, void, in, delete.
-let n: i32 = 0;
+let n: number = 0;
 const last = (n++, n++, n * 10);
 void n++;
 print("" + last + " " + n);
 class Opt {
   name?: string = "named";
-  size: i32 = 1;
+  size: number = 1;
 }
 const o = new Opt();
 print("" + ("name" in o) + ("size" in o) + ("nope" in o));
@@ -123,9 +123,9 @@ lz.init();
 print(lz.value);
 
 // A module variable of a reference type read before it is assigned.
-class Q { constructor(public x: i32) {} }
+class Q { constructor(public x: number) {} }
 let qv: Q;
-function read(): i32 { return qv.x; }
+function read(): number { return qv.x; }
 try { print("" + read()); } catch (e) { print(e.name + ": " + e.message); }
 qv = new Q(7);
 print("" + read());

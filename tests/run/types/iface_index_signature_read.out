@@ -1,0 +1,2 @@
+console.log: text 2 true false true
+console.log: node undefined false true true

@@ -20,7 +20,7 @@
  * @module
  */
 
-import { finished as _finished, pipeline as _pipeline } from "stream";
+import { finished as _finished, pipeline as _pipeline, Stream, Readable, Writable, Transform } from "stream";
 
 /**
  * Returns a promise that resolves when `stream` finishes, ends, or closes, and
@@ -47,7 +47,7 @@ import { finished as _finished, pipeline as _pipeline } from "stream";
  * await finished(ws); // out === ["a", "b"]
  * ```
  */
-export function finished(stream: any): Promise<void> {
+export function finished(stream: Stream): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     _finished(stream, (err?: Error | null) => {
       if (err !== undefined && err !== null) {
@@ -86,15 +86,23 @@ export function finished(stream: any): Promise<void> {
  * await pipeline(src, upper, dst); // out === ["FOO", "BAR"]
  * ```
  */
-export function pipeline(...streams: any[]): Promise<void> {
+export function pipeline(...streams: Stream[]): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (streams.length < 2) {
       reject(new TypeError("pipeline requires at least two streams"));
       return;
     }
-    let cur: any = streams[0];
+    let cur: Stream = streams[0];
     for (let i = 1; i < streams.length; i++) {
-      cur = cur.pipe(streams[i]);
+      const next = streams[i];
+      if (cur instanceof Readable && next instanceof Writable) {
+        cur = cur.pipe(next);
+      } else if (cur instanceof Readable && next instanceof Transform) {
+        cur = cur.pipe(next);
+      } else {
+        reject(new TypeError("pipeline: cannot pipe into this argument"));
+        return;
+      }
     }
     _finished(cur, (err?: Error | null) => {
       if (err !== undefined && err !== null) {
@@ -107,10 +115,10 @@ export function pipeline(...streams: any[]): Promise<void> {
 }
 
 class StreamPromises {
-  finished(stream: any): Promise<void> {
+  finished(stream: Stream): Promise<void> {
     return finished(stream);
   }
-  pipeline(...streams: any[]): Promise<void> {
+  pipeline(...streams: Stream[]): Promise<void> {
     return pipeline(...streams);
   }
 }

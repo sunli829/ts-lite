@@ -12,7 +12,7 @@
 
 use tsl_mir::{
     self as mir,
-    live::{liveness, Liveness, VarSet},
+    live::{liveness, Liveness},
     Inst,
 };
 
@@ -33,8 +33,10 @@ pub(crate) struct RegAlloc {
 
 /// Allocates interpreter registers for `f`.
 pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
+    use tsl_diagnostics::timing::{add, enabled, part};
     let n = f.vars.len();
-    let lv = liveness(f);
+    let lv = part("bytecode: regalloc: liveness", || liveness(f));
+    let started = enabled().then(std::time::Instant::now);
 
     // Guard compile time on pathologically large generated functions.
     if n > 2048 {
@@ -55,11 +57,12 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
     }
 
     let is_ref: Vec<bool> = f.vars.iter().map(|t| t.is_ref()).collect();
-    let mut interf: Vec<VarSet> = vec![VarSet::new(n); n];
+    let words = n.div_ceil(64);
+    let mut interf = vec![0u64; n * words];
     let mut add_edge = |u: usize, v: usize| {
         if u != v {
-            interf[u].insert(mir::Var(v as u32));
-            interf[v].insert(mir::Var(u as u32));
+            interf[u * words + v / 64] |= 1 << (v % 64);
+            interf[v * words + u / 64] |= 1 << (u % 64);
         }
     };
 
@@ -79,11 +82,16 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
 
     let mut copies: Vec<(usize, usize)> = Vec::new();
     for (bi, block) in f.blocks.iter().enumerate() {
-        // Variables live together at block entry interfere.
-        let entry_vars: Vec<usize> = lv.live_in[bi].iter().map(|v| v.0 as usize).collect();
-        for (k, &u) in entry_vars.iter().enumerate() {
-            for &v in &entry_vars[k + 1..] {
-                add_edge(u, v);
+        // Variables live together at the function's entry interfere. (Two
+        // live together at another block's entry interfere where the later
+        // of their last definitions on a path to it is: the other is live
+        // after it, an edge added below, or in the handler's live set.)
+        if bi == 0 {
+            let entry_vars: Vec<usize> = lv.live_in[0].iter().map(|v| v.0 as usize).collect();
+            for (k, &u) in entry_vars.iter().enumerate() {
+                for &v in &entry_vars[k + 1..] {
+                    add_edge(u, v);
+                }
             }
         }
 
@@ -138,11 +146,14 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
         }
     }
 
+    if let Some(t) = started {
+        add("bytecode: regalloc: interference", t.elapsed());
+    }
     // Build move-preference adjacency list (only for non-interfering same-class
     // copies).
     let mut prefs: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (a, b) in copies {
-        if !interf[a].contains(mir::Var(b as u32)) {
+        if interf[a * words + b / 64] >> (b % 64) & 1 == 0 {
             prefs[a].push(b);
             prefs[b].push(a);
         }
@@ -159,7 +170,7 @@ pub(crate) fn allocate(f: &mir::Function) -> RegAlloc {
     let mut used = Vec::new();
     for v in n_params..n {
         used.clear();
-        for nb in interf[v].iter() {
+        for nb in tsl_mir::live::bits(&interf[v * words..][..words]) {
             if let Some(r) = map[nb.0 as usize] {
                 let r = r as usize;
                 if r >= used.len() {
@@ -234,6 +245,7 @@ mod tests {
             MTy::Ref, // 6
         ];
         let f = mir::Function {
+            non_null: Vec::new(),
             name: "f".into(),
             params: vec![Var(0)],
             ret: Some(MTy::I32),
@@ -277,6 +289,8 @@ mod tests {
             dyn_sig: mir::DynSig {
                 params: Vec::new(),
                 ret: mir::DynRet::Void,
+                rest: false,
+                types: Vec::new(),
             },
             source: mir::SourceLoc::NONE,
         };

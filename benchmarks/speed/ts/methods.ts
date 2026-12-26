@@ -23,17 +23,17 @@ class Tagged extends Vec2 {
   constructor(
     x: number,
     y: number,
-    public tag: i32,
+    public tag: number,
   ) {
     super(x, y);
   }
 }
 
-function run(n: i32): number {
+function run(n: number): number {
   const a = new Vec2(1.5, 2.0);
   const b: Vec2 = new Tagged(0.5, 4.0, 7);
   let t = 0.0;
-  for (let i: i32 = 0; i < n; i++) {
+  for (let i: number = 0; i < n; i++) {
     t += a.dot(b) + b.scaled(0.25);
   }
   return t;

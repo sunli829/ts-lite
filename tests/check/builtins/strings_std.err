@@ -1,4 +1,4 @@
-error[TSL2006]: `slice` takes 0 to 2 arguments but 3 were given
+error[TSL2006]: `String.prototype.slice` takes 0 to 2 arguments but 3 were given
  --> strings_std.ts:1:11
   |
 1 | const a = "abc".slice(1, 2, 3);
@@ -30,8 +30,8 @@ error[TSL2010]: type `number` has no method `toPrecision`
 5 | const e = (1).toPrecision(2);
   |               ^^^^^^^^^^^
 
-error[TSL2010]: `console` has no function `nope`
- --> strings_std.ts:6:9
+error[TSL2003]: cannot find function `console.nope` in this scope
+ --> strings_std.ts:6:1
   |
 6 | console.nope("x");
-  |         ^^^^
+  | ^^^^^^^^^^^^

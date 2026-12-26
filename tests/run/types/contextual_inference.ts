@@ -22,7 +22,7 @@ function first<T>(xs: T[], fallback: T): T {
 const f1: number | null = first<number | null>([], null);
 console.log(f1);
 
-// JSON.parse: parsed into the expected type, `any` without one.
+// JSON.parse: parsed into the expected type (the type must be known).
 const u: User = JSON.parse('{"name":"ann","age":30}');
 console.log(u.name, u.age + 1, JSON.stringify(u));
 function load(text: string): User[] {
@@ -30,7 +30,7 @@ function load(text: string): User[] {
 }
 const us = load('[{"name":"a","age":1},{"name":"b","age":2}]');
 console.log(us.map((x) => x.name).join(","), us[1].age);
-const loose = JSON.parse('{"k":[1,2,3]}');
+const loose = JSON.parse<{ k: number[] }>('{"k":[1,2,3]}');
 console.log(loose.k[2], JSON.stringify({ a: [1, 2] }, null, 2));
 
 // Array methods on tuples (those that do not change them).

@@ -10,7 +10,7 @@
 //! ...
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{Const, Ty, TyKind};
+use tsl_hir::{Const, FuncId, Lit, Ty, TyKind};
 use tsl_syntax::ast;
 
 use crate::{Binding, Checker};
@@ -69,10 +69,60 @@ pub(crate) fn common_type(a: Ty, b: Ty) -> Ty {
     }
 }
 
+/// Object types `a` and `b` (not tuples) with different properties as one,
+/// as TypeScript's normalization of object literal unions reads them: the
+/// properties of both, those missing in one `T | undefined`; a property in
+/// both has one type, or one of them is the other with `undefined`.
+pub(crate) fn normalized_objects(a: Ty, b: Ty) -> Option<Ty> {
+    normalized_objects_with(a, b, false)
+}
+
+/// [`normalized_objects`], with literal types of one base in a property
+/// joined (`{ value: "all" }` and `{ value: "losers" }`: `"all" |
+/// "losers"`), for the items of an array literal.
+pub(crate) fn normalized_objects_with(a: Ty, b: Ty, join_literals: bool) -> Option<Ty> {
+    let (TyKind::Object(fa), TyKind::Object(fb)) = (a.kind(), b.kind()) else {
+        return None;
+    };
+    if a == b || tuple_elems(a).is_some() || tuple_elems(b).is_some() {
+        return None;
+    }
+    let mut out: Vec<(String, Ty)> = Vec::new();
+    for (n, t) in fa.iter() {
+        match fb.iter().find(|x| x.0 == *n) {
+            Some((_, u)) if u == t => out.push((n.clone(), *t)),
+            Some((_, u)) if Ty::union([*u, Ty::Undefined]) == *t => out.push((n.clone(), *t)),
+            Some((_, u)) if Ty::union([*t, Ty::Undefined]) == *u => out.push((n.clone(), *u)),
+            Some((_, u))
+                if join_literals
+                    && u.members().iter().all(|m| m.is_literal())
+                    && t.members().iter().all(|m| m.is_literal())
+                    && u.widened() == t.widened() =>
+            {
+                out.push((n.clone(), Ty::union([*t, *u])))
+            }
+            Some(_) => return None,
+            None => out.push((n.clone(), Ty::union([*t, Ty::Undefined]))),
+        }
+    }
+    for (n, u) in fb.iter() {
+        if !fa.iter().any(|x| x.0 == *n) {
+            out.push((n.clone(), Ty::union([*u, Ty::Undefined])));
+        }
+    }
+    Some(Ty::object(out))
+}
+
 /// The element type of a tuple read as an array: the common type of its
 /// elements.
 pub(crate) fn tuple_union(ty: Ty) -> Option<Ty> {
-    tuple_elems(ty)?.into_iter().reduce(common_type)
+    let elems = tuple_elems(ty)?;
+    // Literals stay a union of literals (`["a", "b"] as const` iterates
+    // `"a" | "b"`, as in TypeScript).
+    if !elems.is_empty() && elems.iter().all(|t| t.is_literal()) {
+        return Some(Ty::union(elems));
+    }
+    elems.into_iter().reduce(common_type)
 }
 
 /// The element types of a tuple type (an object type whose fields are
@@ -81,22 +131,7 @@ pub(crate) fn tuple_elems(ty: Ty) -> Option<Vec<Ty>> {
     if ty == Ty::array(Ty::Never) {
         return Some(Vec::new());
     }
-    let TyKind::Object(fields) = ty.kind() else {
-        return None;
-    };
-    let n = fields.len();
-    if n == 0 {
-        return None;
-    }
-    let mut out = vec![Ty::Error; n];
-    for (name, t) in fields {
-        let i: usize = name.parse().ok()?;
-        if i >= n || name != i.to_string() {
-            return None;
-        }
-        out[i] = t;
-    }
-    Some(out)
+    ty.tuple_fields()
 }
 
 impl Checker<'_> {
@@ -105,10 +140,14 @@ impl Checker<'_> {
     pub(crate) fn record_discriminants<'t>(
         &mut self,
         ty: Ty,
-        props: impl Iterator<Item = (&'t str, &'t ast::TypeExpr)>,
+        props: impl Iterator<Item = (&'t str, &'t ast::TypeExpr, bool)>,
     ) {
-        for (name, te) in props {
-            if let Some(values) = literal_values(te) {
+        for (name, te, optional) in props {
+            if let Some(mut values) = literal_values(te) {
+                // (`x?: "a"` may also be `undefined`.)
+                if optional {
+                    values.push(Const::Undefined);
+                }
                 let entry = self
                     .discriminants
                     .entry((ty, name.to_string()))
@@ -136,7 +175,8 @@ impl Checker<'_> {
             );
         }
         let m = self.members_of(ty)?;
-        let mut fields: Vec<(String, Ty)> = m.fields.into_iter().map(|(n, t, _)| (n, t)).collect();
+        let mut fields: Vec<(String, Ty)> =
+            m.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
         if m.ctor.is_none() {
             for (n, _, ret) in &m.methods {
                 if let Some(prop) = n.strip_prefix("get#") {
@@ -161,7 +201,7 @@ impl Checker<'_> {
 
     /// The literal keys named by a key type expression: `"a" | "b"`,
     /// `keyof T`, template literal types, `Exclude`/`Extract`, or conditionals.
-    fn key_names(&mut self, te: &ast::TypeExpr) -> Option<Vec<String>> {
+    pub(crate) fn key_names(&mut self, te: &ast::TypeExpr) -> Option<Vec<String>> {
         if let ast::TypeExpr::KeyOf(inner, _) = te {
             let t = self.resolve_type(inner);
             return Some(self.fields_of(t)?.into_iter().map(|f| f.0).collect());
@@ -196,6 +236,21 @@ impl Checker<'_> {
                 }
             }
             return Some(out);
+        }
+        // `string & K` (keys as strings): the keys of the other parts.
+        if let ast::TypeExpr::Intersection(parts, _) = te {
+            let mut out: Option<Vec<String>> = None;
+            for p in parts {
+                if matches!(p, ast::TypeExpr::Named(id) if id.name == "string") {
+                    continue;
+                }
+                let keys = self.key_names(p)?;
+                out = Some(match out {
+                    None => keys,
+                    Some(prev) => prev.into_iter().filter(|k| keys.contains(k)).collect(),
+                });
+            }
+            return out;
         }
         if let ast::TypeExpr::TemplateLiteral { quasis, types, .. } = te {
             let mut acc = vec![quasis.first().cloned().unwrap_or_default()];
@@ -277,25 +332,129 @@ impl Checker<'_> {
                 );
             }
         }
-        let values = literal_values(te)?;
-        values
-            .into_iter()
-            .map(|v| match v {
-                Const::Str(s) => Some(s),
-                Const::F64(n) if n.fract() == 0.0 => Some((n as i64).to_string()),
-                _ => None,
-            })
-            .collect()
+        if let Some(values) = literal_values(te) {
+            return values
+                .into_iter()
+                .map(|v| match v {
+                    Const::Str(s) => Some(s),
+                    Const::F64(n) if n.fract() == 0.0 => Some((n as i64).to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        // Otherwise the literals of the type it stands for (`K[number]` with
+        // `K` bound to `("label" | "hint")[]`).
+        if !matches!(te, ast::TypeExpr::Index { .. } | ast::TypeExpr::Named(_)) {
+            return None;
+        }
+        let (t, diags) = self.speculate(|c| c.resolve_type(te));
+        if diags.has_errors() || t == Ty::Error {
+            return None;
+        }
+        let mut out = Vec::new();
+        for m in t.members() {
+            let (_, values) = m.literals()?;
+            for v in values {
+                out.push(match v {
+                    tsl_hir::Lit::Str(s) => s.to_string(),
+                    tsl_hir::Lit::Num(bits) => {
+                        let n = f64::from_bits(bits);
+                        if n.fract() != 0.0 {
+                            return None;
+                        }
+                        (n as i64).to_string()
+                    }
+                    tsl_hir::Lit::Bool(_) => return None,
+                });
+            }
+        }
+        Some(out)
+    }
+
+    /// The instance of generic function `f` for its type parameters'
+    /// constraints (or `unknown`), for `typeof f`.
+    fn typeof_generic_instance(&mut self, f: FuncId, span: Span) -> Option<FuncId> {
+        let crate::FuncSource::Function(item) = self.funcs[f.0 as usize].source else {
+            return None;
+        };
+        let module = self.module;
+        let ast::Item::Function(decl) = &module.items[item] else {
+            return None;
+        };
+        let ns = self.item_ns(item);
+        let mut env: Vec<(String, Ty)> = Vec::new();
+        for p in &decl.type_params {
+            let t = match &p.constraint {
+                Some(c) => {
+                    let e = env.clone();
+                    self.with_ns(ns.clone(), |this| {
+                        this.with_type_env(&e, |this| this.resolve_type(c))
+                    })
+                }
+                None => Ty::Unknown,
+            };
+            env.push((p.name.name.clone(), t));
+        }
+        let tys = env.into_iter().map(|(_, t)| t).collect();
+        let inst = self.instantiate_fn(f, tys, span)?;
+        if self.funcs[inst.0 as usize].ret.is_none() {
+            self.ensure_checked(inst, Some(span));
+        }
+        Some(inst)
+    }
+
+    /// `typeof a.b` where `a.b` is not a declaration: the type of property
+    /// `b` of the value `a`, or of the default export of module namespace
+    /// `a` (an `export =` value, as `typeof import("path").basename`).
+    fn typeof_property(&mut self, name: &str, missing: bool) -> Option<Ty> {
+        let (head, member) = name.rsplit_once('.')?;
+        let value_ty = |this: &mut Self, b: Option<Binding>| match b {
+            Some(Binding::Global { id, .. }) => this.globals[id.0 as usize]
+                .ty
+                .or_else(|| this.global_type_on_demand(id, false)),
+            _ => None,
+        };
+        // (A local's property, `typeof slice.content`, or a property's,
+        // `typeof a.b.c`, as well.)
+        let mut obj = self.typeof_locals.get(head).copied();
+        if obj.is_none() {
+            obj = value_ty(self, self.module_get(head));
+        }
+        if obj.is_none() && missing {
+            obj = value_ty(self, self.module_get(&format!("{head}.default")));
+        }
+        if obj.is_none() && head.contains('.') {
+            obj = self.typeof_property(head, missing);
+        }
+        let obj = obj?;
+        // (An object type not yet declared as an interface: its fields.)
+        if let Some(t) = self
+            .fields_of(obj)
+            .and_then(|fs| fs.into_iter().find(|f| f.0 == member))
+            .map(|f| f.1)
+        {
+            return Some(t);
+        }
+        let m = self.members_of(obj)?;
+        if let Some(f) = m.fields.iter().find(|f| f.0 == member) {
+            return Some(f.1);
+        }
+        let (_, ps, r) = m.methods.iter().find(|x| x.0 == member)?;
+        Some(Ty::func_rest(
+            ps.clone(),
+            *r,
+            m.rest_methods.contains(member),
+        ))
     }
 
     /// Resolves the type forms added in M7.7.
     pub(crate) fn resolve_type_op(&mut self, t: &ast::TypeExpr) -> Ty {
         match t {
-            ast::TypeExpr::Literal(l, _) => match l {
-                ast::LitType::Str(_) => Ty::Str,
-                ast::LitType::Num(_) => Ty::F64,
-                ast::LitType::Bool(_) => Ty::Bool,
-            },
+            ast::TypeExpr::Literal(l, _) => Ty::lit(match l {
+                ast::LitType::Str(s) => Lit::Str(s.clone()),
+                ast::LitType::Num(n) => Lit::num(*n),
+                ast::LitType::Bool(b) => Lit::Bool(*b),
+            }),
             ast::TypeExpr::Tuple(elems, _) => {
                 let mut fixed: Vec<Ty> = Vec::new();
                 let mut rest_elems: Vec<Ty> = Vec::new();
@@ -347,125 +506,37 @@ impl Checker<'_> {
                 }
                 tuple_type(fixed)
             }
-            ast::TypeExpr::Intersection(parts, span) => {
-                let mut fields: Vec<(String, Ty, bool)> = Vec::new();
-                let mut methods: Vec<(String, Vec<Ty>, Ty)> = Vec::new();
-                let mut rest_methods: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let mut generic: Vec<(String, usize, usize, usize)> = Vec::new();
-                let mut ctor: Option<crate::iface::CtorSig> = None;
-                let mut discs = Vec::new();
-                let mut display_parts = Vec::new();
-                for p in parts {
-                    let ty = self.resolve_type(p);
-                    if ty == Ty::Error {
-                        return Ty::Error;
-                    }
-                    display_parts.push(ty.to_string());
-                    let members = if ty.is_structural() {
-                        self.members_of(ty)
-                    } else {
-                        None
-                    };
-                    let Some(m) = members else {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            format!(
-                                "intersections are only supported between structural object / \
-                                 interface types, not `{ty}`"
-                            ),
-                            *span,
-                        );
-                        return Ty::Error;
-                    };
-                    for (n, ft, ro) in m.fields {
-                        match fields.iter_mut().find(|f| f.0 == n) {
-                            Some((_, old, old_ro)) if *old != ft => {
-                                self.error(
-                                    codes::TYPE_MISMATCH,
-                                    format!(
-                                        "property `{n}` has different types in this intersection"
-                                    ),
-                                    *span,
-                                );
-                                return Ty::Error;
-                            }
-                            Some((_, _, old_ro)) => *old_ro &= ro,
-                            None => fields.push((n, ft, ro)),
-                        }
-                    }
-                    for (n, ps, ret) in m.methods {
-                        match methods.iter().find(|x| x.0 == n) {
-                            Some((_, ops, oret)) if ops != &ps || oret != &ret => {
-                                self.error(
-                                    codes::TYPE_MISMATCH,
-                                    format!(
-                                        "method `{n}` has different signatures in this intersection"
-                                    ),
-                                    *span,
-                                );
-                                return Ty::Error;
-                            }
-                            Some(_) => {}
-                            None => {
-                                if m.rest_methods.contains(&n) {
-                                    rest_methods.insert(n.clone());
-                                }
-                                methods.push((n, ps, ret));
-                            }
-                        }
-                    }
-                    for g in m.generic {
-                        if !generic.iter().any(|x| x.0 == g.0) {
-                            generic.push(g);
-                        }
-                    }
-                    if ctor.is_none() {
-                        ctor = m.ctor;
-                    }
-                    discs.extend(self.discriminants_of(ty).unwrap_or_default());
-                }
-                let result = if methods.is_empty() && generic.is_empty() && ctor.is_none() {
-                    Ty::object(fields.into_iter().map(|(n, t, _)| (n, t)).collect())
-                } else {
-                    let display = display_parts.join(" & ");
-                    let ty = Ty::new_interface(&display);
-                    self.ifaces.push(crate::iface::IfaceInfo {
-                        name: display,
-                        ty,
-                        sigs: Vec::new(),
-                        extends: Vec::new(),
-                        members: crate::iface::Members {
-                            fields,
-                            methods,
-                            rest_methods,
-                            generic,
-                            ctor,
-                        },
-                        state: crate::class::ResolveState::Done,
-                        type_params: Vec::new(),
-                        type_args: Vec::new(),
-                        template: None,
-                        generic_instances: Vec::new(),
-                    });
-                    ty
-                };
-                for (k, v) in discs {
-                    self.discriminant_entry(result, &k, v);
-                }
-                result
-            }
             ast::TypeExpr::KeyOf(inner, _) => {
-                self.resolve_type(inner);
-                Ty::Str
+                let t = self.resolve_type(inner);
+                // The property names of an object type or interface of
+                // properties (as in TypeScript); `string` otherwise.
+                let props_only = t.is_structural()
+                    && self.members_of(t).is_some_and(|m| {
+                        m.ctor.is_none()
+                            && m.generic.is_empty()
+                            && m.methods
+                                .iter()
+                                .all(|f| f.0.starts_with("get#") || f.0.starts_with("set#"))
+                    });
+                match self.fields_of(t) {
+                    Some(fields) if props_only && !fields.is_empty() => {
+                        Ty::literal(Ty::Str, fields.into_iter().map(|f| Lit::Str(f.0)).collect())
+                    }
+                    _ => Ty::Str,
+                }
             }
             ast::TypeExpr::TypeOf(name) if self.typeof_locals.contains_key(&name.name) => {
                 self.typeof_locals[&name.name]
             }
-            ast::TypeExpr::TypeOf(name) => match self.module_get(&name.name) {
+            ast::TypeExpr::TypeOf(name) => match self.module_get(&name.name).or_else(|| {
+                // (An imported function or variable named before the
+                // imports of values are linked: linked now.)
+                self.link_modules(false);
+                self.module_get(&name.name)
+            }) {
                 Some(Binding::Global { id, .. }) => match self.globals[id.0 as usize]
                     .ty
-                    .or_else(|| self.global_type_on_demand(id))
+                    .or_else(|| self.global_type_on_demand(id, false))
                 {
                     Some(t) => t,
                     None => {
@@ -481,9 +552,34 @@ impl Checker<'_> {
                     }
                 },
                 Some(Binding::Func(f)) => {
+                    // A generic function: its instance for its type
+                    // parameters' constraints (or `unknown`).
+                    let f = if self.funcs[f.0 as usize].type_params.is_empty() {
+                        f
+                    } else {
+                        self.typeof_generic_instance(f, name.span).unwrap_or(f)
+                    };
+                    // (Its result inferred first when not declared.)
+                    if self.funcs[f.0 as usize].ret.is_none()
+                        && self.funcs[f.0 as usize].type_params.is_empty()
+                    {
+                        // (While declaring signatures: later, see
+                        // `late_sigs`.)
+                        if let Some(waits) = &mut self.typeof_waits {
+                            waits.push(f);
+                            return Ty::Error;
+                        }
+                        self.ensure_checked(f, Some(name.span));
+                    }
+                    // (A rest parameter kept, as for the function's value.)
+                    let decls = self.param_decls(f);
                     let info = &self.funcs[f.0 as usize];
+                    let rest =
+                        decls.len() == info.params.len() && decls.last().is_some_and(|p| p.rest);
                     match info.ret {
-                        Some(r) if info.type_params.is_empty() => Ty::func(info.params.clone(), r),
+                        Some(r) if info.type_params.is_empty() => {
+                            Ty::func_rest(info.params.clone(), r, rest)
+                        }
                         _ => {
                             self.error(
                                 codes::NEEDS_RETURN_TYPE,
@@ -495,7 +591,20 @@ impl Checker<'_> {
                     }
                 }
                 Some(Binding::Class(c)) => self.class_typeof(c, name.span),
-                _ => {
+                // (A function declared after the one whose signature is
+                // being declared: resolved once all are, see `late_sigs`.)
+                None if self.typeof_waits.is_some()
+                    && self.module.items.iter().any(
+                        |it| matches!(it, ast::Item::Function(f) if f.name.name == name.name),
+                    ) =>
+                {
+                    self.typeof_later = true;
+                    Ty::Error
+                }
+                other => {
+                    if let Some(t) = self.typeof_property(&name.name, other.is_none()) {
+                        return t;
+                    }
                     self.error(
                         codes::NOT_IMPLEMENTED,
                         format!(
@@ -607,6 +716,28 @@ impl Checker<'_> {
                 optional,
                 span,
             } => {
+                // Homomorphic over an array (`{ [P in keyof T]: F<T[P]> }` with
+                // `T = U[]`): an array of `F<U>`, as in TypeScript (`[]`
+                // stays `[]`).
+                if let (ast::TypeExpr::KeyOf(inner, _), None) = (&**keys, as_name) {
+                    let t = self.resolve_type(inner);
+                    if t == Ty::array(Ty::Never) || t == Ty::Error {
+                        return t;
+                    }
+                    if t.elem().is_some() {
+                        let env = vec![(param.name.clone(), Ty::F64)];
+                        let v = self.with_type_env(&env, |this| this.resolve_type(value));
+                        if v == Ty::Error {
+                            return Ty::Error;
+                        }
+                        let v = match optional {
+                            Some(true) => Ty::union([v, Ty::Undefined]),
+                            Some(false) => v.non_null(),
+                            _ => v,
+                        };
+                        return Ty::array(v);
+                    }
+                }
                 let Some(names) = self.key_names(keys) else {
                     self.error(
                         codes::NOT_IMPLEMENTED,
@@ -661,6 +792,29 @@ impl Checker<'_> {
     /// supporting numeric indices on arrays/tuples/strings and string keys on
     /// dictionaries/objects.
     fn resolve_index_type(&mut self, obj: Ty, index: &ast::TypeExpr, span: Span) -> Ty {
+        // `O[keyof O]` of a union of object types: the types of all of
+        // their properties (what `Object.values` gives, as TypeScript's
+        // `{ [k: string]: T }` overload infers), not only of the common
+        // ones.
+        if let (TyKind::Union(members), ast::TypeExpr::KeyOf(of, _)) = (obj.kind(), index) {
+            if self.resolve_type(of) == obj {
+                let mut out = Vec::new();
+                for m in members {
+                    match self.fields_of(m) {
+                        Some(fs) if m.elem().is_none() && m.dict_value().is_none() => {
+                            out.extend(fs.into_iter().map(|f| f.1))
+                        }
+                        _ => {
+                            out.clear();
+                            break;
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return Ty::union(out);
+                }
+            }
+        }
         if let TyKind::Union(members) = obj.kind() {
             let mut out = Vec::new();
             for m in members {
@@ -677,6 +831,10 @@ impl Checker<'_> {
             } else {
                 Ty::union(out)
             };
+        }
+        // `any[K]` is `any` (as TypeScript).
+        if obj == Ty::Any {
+            return Ty::Any;
         }
         if let Some(elems) = tuple_elems(obj) {
             if let Some(names) = self.key_names(index) {
@@ -726,7 +884,26 @@ impl Checker<'_> {
                 return v;
             }
         }
-        if let Some(names) = self.key_names(index) {
+        // (Also a type parameter bound to string literals: `Tokens[K]`.)
+        let names = self.key_names(index).or_else(|| {
+            let idx = self.resolve_type(index);
+            let mut out = Vec::new();
+            for m in idx.members() {
+                match m.literals() {
+                    Some((base, ls)) if base == Ty::Str => {
+                        for l in ls {
+                            match l {
+                                Lit::Str(s) => out.push(s),
+                                _ => return None,
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        });
+        if let Some(names) = names {
             let Some(fields) = self.fields_of(obj) else {
                 self.error(
                     codes::TYPE_MISMATCH,
@@ -766,8 +943,11 @@ impl Checker<'_> {
 
     /// `a extends b` in a conditional type.
     pub(crate) fn extends_ty(&mut self, a: Ty, b: Ty) -> bool {
-        if a == b || b == Ty::Any || b == Ty::Unknown || a == Ty::Never || a == Ty::Error {
+        if a == b || b == Ty::Unknown || a == Ty::Never || a == Ty::Error {
             return true;
+        }
+        if b == Ty::AnyObject {
+            return self.is_non_primitive(a);
         }
         if let TyKind::Union(members) = a.kind() {
             return members.into_iter().all(|m| self.extends_ty(m, b));
@@ -781,36 +961,35 @@ impl Checker<'_> {
         if let (Some(x), Some(y)) = (self.class_index(a), self.class_index(b)) {
             return self.is_subclass(x, y);
         }
+        // A literal extends its base type.
+        if a != a.widened() && a.widened() == b {
+            return true;
+        }
+        // Arrays and tuples by their elements (`number[] extends readonly
+        // unknown[]`).
+        if let Some(be) = b.elem() {
+            if let Some(ae) = a.elem() {
+                return self.extends_ty(ae, be);
+            }
+            if let Some(ts) = tuple_elems(a) {
+                return ts.into_iter().all(|t| self.extends_ty(t, be));
+            }
+        }
+        // Iteration protocols (`Iterable<T>`, `AsyncIterable<T>`): anything
+        // iterable whose elements extend `T`.
+        if let Some((p, be)) = self.protocol_elem(b, Span::default()) {
+            if let Some(ae) = self.protocol_value_elem(a, p, Span::default()) {
+                return self.extends_ty(ae, be);
+            }
+        }
         if b.is_structural() {
-            if let Some(c) = self.class_index(a) {
+            if let Some(c) = self.resolved_class_index(a) {
                 let m = self.members_of(b).unwrap_or_default();
                 return self.class_mismatch(c, &m).is_none();
             }
             return matches!(self.structural_mismatch(a, b), Some(None));
         }
         false
-    }
-
-    fn discriminants_of(&self, ty: Ty) -> Option<Vec<(String, Vec<Const>)>> {
-        let v: Vec<(String, Vec<Const>)> = self
-            .discriminants
-            .iter()
-            .filter(|((t, _), _)| *t == ty)
-            .map(|((_, n), v)| (n.clone(), v.clone()))
-            .collect();
-        (!v.is_empty()).then_some(v)
-    }
-
-    fn discriminant_entry(&mut self, ty: Ty, name: &str, values: Vec<Const>) {
-        let entry = self
-            .discriminants
-            .entry((ty, name.to_string()))
-            .or_default();
-        for v in values {
-            if !entry.contains(&v) {
-                entry.push(v);
-            }
-        }
     }
 
     /// Evaluates one branch of `checked extends extends_te ? then : else_`,
@@ -829,13 +1008,27 @@ impl Checker<'_> {
             if e == Ty::Error {
                 return Ty::Error;
             }
+            // As in tsc: everything extends `any` and `unknown`; `any`
+            // checked against anything else takes both branches.
+            if e == Ty::Any || e == Ty::Unknown {
+                return self.resolve_type(then);
+            }
+            if checked == Ty::Any {
+                let t = self.resolve_type(then);
+                let f = self.resolve_type(else_);
+                if t == Ty::Error || f == Ty::Error {
+                    return Ty::Error;
+                }
+                return Ty::union([t, f]);
+            }
             return if self.extends_ty(checked, e) {
                 self.resolve_type(then)
             } else {
                 self.resolve_type(else_)
             };
         }
-        let mut bindings: std::collections::HashMap<String, Ty> = std::collections::HashMap::new();
+        let mut bindings: tsl_diagnostics::map::HashMap<String, Ty> =
+            tsl_diagnostics::map::HashMap::default();
         let matched = self.match_infer(extends, checked, &mut bindings);
         if matched && infer_decls.iter().all(|(n, _)| bindings.contains_key(n)) {
             let env: Vec<(String, Ty)> = infer_decls
@@ -866,7 +1059,7 @@ impl Checker<'_> {
         &mut self,
         pattern: &ast::TypeExpr,
         ty: Ty,
-        bindings: &mut std::collections::HashMap<String, Ty>,
+        bindings: &mut tsl_diagnostics::map::HashMap<String, Ty>,
     ) -> bool {
         match pattern {
             ast::TypeExpr::Infer { name, .. } => {
@@ -882,7 +1075,7 @@ impl Checker<'_> {
                 }
                 true
             }
-            ast::TypeExpr::Array(el, _) => {
+            ast::TypeExpr::Array(el, _) | ast::TypeExpr::ReadonlyArray(el, _) => {
                 if let Some(arr_el) = ty.elem() {
                     self.match_infer(el, arr_el, bindings)
                 } else {
@@ -971,7 +1164,9 @@ impl Checker<'_> {
                 }
                 if *rest && params.len() == 1 {
                     if let Some(p0) = params.first() {
-                        if matches!(p0, ast::TypeExpr::Array(el, _) if matches!(el.as_ref(), ast::TypeExpr::Named(id) if id.name == "any" || id.name == "unknown"))
+                        // `(...args: never[]) => R` matches any parameters
+                        // (parameters are contravariant).
+                        if matches!(p0, ast::TypeExpr::Array(el, _) if matches!(el.as_ref(), ast::TypeExpr::Named(id) if id.name == "never"))
                         {
                             return true;
                         }
@@ -1020,12 +1215,12 @@ impl Checker<'_> {
                 true
             }
             ast::TypeExpr::Generic { name, args, .. } => {
-                if name.name == "Array" && args.len() == 1 {
+                if self.is_builtin_type(name, "Array") && args.len() == 1 {
                     return ty
                         .elem()
                         .is_some_and(|el| self.match_infer(&args[0], el, bindings));
                 }
-                if name.name == "Record" && args.len() == 2 {
+                if self.is_builtin_type(name, "Record") && args.len() == 2 {
                     return ty
                         .dict_value()
                         .is_some_and(|v| self.match_infer(&args[1], v, bindings));
@@ -1041,6 +1236,14 @@ impl Checker<'_> {
                                 .zip(targs.iter().map(|(_, t)| *t))
                                 .all(|(pat, actual)| self.match_infer(pat, actual, bindings));
                         }
+                    }
+                }
+                if let Some(p) = (args.len() == 1)
+                    .then(|| self.protocol_template(&name.name))
+                    .flatten()
+                {
+                    if let Some(e) = self.protocol_value_elem(ty, p, Span::default()) {
+                        return self.match_infer(&args[0], e, bindings);
                     }
                 }
                 if let TyKind::Interface(uid) = ty.kind() {
@@ -1115,6 +1318,104 @@ impl Checker<'_> {
         }
     }
 
+    /// A union of object types told apart by a property declared with
+    /// literal types (`{ tag: "path"; d: string } | { tag: "circle"; r:
+    /// number }`): the property and each member with its values, those
+    /// with one value first (the last member is then known when the others
+    /// are not, see `discriminate`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn discriminated_members(
+        &mut self,
+        ty: Ty,
+    ) -> Option<(String, Vec<(Ty, Vec<Const>)>)> {
+        let TyKind::Union(members) = ty.kind() else {
+            return None;
+        };
+        if members
+            .iter()
+            .any(|m| !m.is_structural() && self.class_index(*m).is_none())
+        {
+            return None;
+        }
+        let mut names: Vec<String> = self
+            .discriminants
+            .keys()
+            .filter(|(t, _)| *t == members[0])
+            .map(|(_, n)| n.clone())
+            .collect();
+        names.sort();
+        'names: for name in names {
+            let mut split: Vec<(Ty, Vec<Const>)> = Vec::new();
+            for &m in &members {
+                let Some(values) = self.discriminants.get(&(m, name.clone())) else {
+                    continue 'names;
+                };
+                if split
+                    .iter()
+                    .any(|(_, vs)| vs.iter().any(|v| values.contains(v)))
+                {
+                    continue 'names;
+                }
+                split.push((m, values.clone()));
+            }
+            split.sort_by_key(|(_, vs)| vs.len() > 1);
+            return Some((name, split));
+        }
+        None
+    }
+
+    /// `x.name === v1 || x.name === v2 ...`.
+    pub(crate) fn discriminant_test(x: &ast::Expr, name: &str, values: &[Const]) -> ast::Expr {
+        let span = x.span;
+        let e = |kind| ast::Expr { kind, span };
+        values
+            .iter()
+            .map(|v| {
+                let lit = match v {
+                    Const::Str(s) => ast::ExprKind::Str(s.clone()),
+                    Const::Bool(b) => ast::ExprKind::Bool(*b),
+                    Const::Null => ast::ExprKind::Null,
+                    Const::Undefined => ast::ExprKind::Ident(ast::Ident {
+                        name: "undefined".into(),
+                        span,
+                    }),
+                    Const::F64(n) => ast::ExprKind::Number {
+                        value: *n,
+                        is_int: n.fract() == 0.0,
+                    },
+                    Const::F32(n) => ast::ExprKind::Number {
+                        value: *n as f64,
+                        is_int: n.fract() == 0.0,
+                    },
+                    Const::I32(n) => ast::ExprKind::Number {
+                        value: *n as f64,
+                        is_int: true,
+                    },
+                    Const::I64(n) => ast::ExprKind::Number {
+                        value: *n as f64,
+                        is_int: true,
+                    },
+                    Const::U8(n) => ast::ExprKind::Number {
+                        value: *n as f64,
+                        is_int: true,
+                    },
+                };
+                e(ast::ExprKind::Binary {
+                    op: ast::BinaryOp::Eq,
+                    lhs: Box::new(crate::destructure::member(x, name, span)),
+                    rhs: Box::new(e(lit)),
+                })
+            })
+            .reduce(|a, b| {
+                e(ast::ExprKind::Logical {
+                    op: ast::LogicalOp::Or,
+                    lhs: Box::new(a),
+                    rhs: Box::new(b),
+                })
+            })
+            .unwrap_or_else(|| e(ast::ExprKind::Bool(false)))
+    }
+
     /// The members of the union `ty` whose property `name` may equal
     /// `value` (`equal`) or may differ from it (`!equal`); `None` when
     /// nothing is known.
@@ -1146,7 +1447,51 @@ impl Checker<'_> {
                 kept.push(*m);
             }
         }
+        if known && kept.is_empty() && !equal {
+            // (Every member excluded: `never`, as in TypeScript.)
+            return Some(Ty::Never);
+        }
         (known && kept.len() < members.len() && !kept.is_empty()).then(|| Ty::union(kept))
+    }
+
+    /// `ty` where `ty.name !== value`: `discriminate` for a union, `never`
+    /// for a lone member whose `name` is just `value`.
+    pub(crate) fn discriminate_out(&mut self, ty: Ty, name: &str, value: &Const) -> Option<Ty> {
+        if ty == Ty::Never {
+            return Some(Ty::Never);
+        }
+        if ty.is_union() {
+            return self.discriminate(ty, name, value, false);
+        }
+        match self.discriminants.get(&(ty, name.to_string())) {
+            Some(values) if values.len() == 1 && values[0] == *value => Some(Ty::Never),
+            _ => None,
+        }
+    }
+
+    /// `{ name: T1 | T2 | ... }` for a union of interfaces and object types
+    /// that all have property `name` (a field or a getter), `Ti` its types.
+    pub(crate) fn union_prop_view(&mut self, ty: Ty, name: &str) -> Option<Ty> {
+        let members = ty.members();
+        if members.len() < 2 {
+            return None;
+        }
+        let getter = crate::accessor::getter(name);
+        let mut tys = Vec::new();
+        for m in members {
+            if !m.is_structural() || m.elem().is_some() || m.dict_value().is_some() {
+                return None;
+            }
+            let ms = self.members_of(m)?;
+            let t = ms
+                .fields
+                .iter()
+                .find(|f| f.0 == name)
+                .map(|f| f.1)
+                .or_else(|| ms.methods.iter().find(|x| x.0 == getter).map(|x| x.2))?;
+            tys.push(t);
+        }
+        Some(Ty::object(vec![(name.to_string(), Ty::union(tys))]))
     }
 
     /// The common fields of the members of a union of objects (classes or
@@ -1161,11 +1506,22 @@ impl Checker<'_> {
                 return None;
             }
             let fields = self.fields_of(m)?;
+            // (Fields of literal types of one base, e.g. the discriminants
+            // `done: true` and `done: false`, are read as their union.)
             common = Some(match common {
                 None => fields,
                 Some(c) => c
                     .into_iter()
-                    .filter(|(n, t)| fields.iter().any(|(n2, t2)| n == n2 && t == t2))
+                    .filter_map(|(n, t)| {
+                        let (_, t2) = fields.iter().find(|(n2, _)| *n2 == n)?;
+                        if t == *t2 {
+                            Some((n, t))
+                        } else if t.widened() == t2.widened() {
+                            Some((n, Ty::union([t, *t2])))
+                        } else {
+                            None
+                        }
+                    })
                     .collect(),
             });
         }
@@ -1175,12 +1531,30 @@ impl Checker<'_> {
 
     /// Built-in generic types; `None` when `name` is not one of them (or is
     /// shadowed by a declaration).
+    /// Whether `name` is the builtin type `builtin`: spelled so with no
+    /// declaration in scope (a module binding or a type parameter)
+    /// shadowing it, or the compiler's `#prelude.` reference to it.
+    pub(crate) fn is_builtin_type(&self, name: &ast::Ident, builtin: &str) -> bool {
+        if let Some(rest) = name.name.strip_prefix(ast::PRELUDE_REF) {
+            return rest == builtin;
+        }
+        name.name == builtin
+            && self.module_get(&name.name).is_none()
+            && self.type_param(&name.name).is_none()
+    }
+
     pub(crate) fn builtin_generic(
         &mut self,
         name: &ast::Ident,
         args: &[ast::TypeExpr],
     ) -> Option<Ty> {
-        if self.module_get(&name.name).is_some() || self.type_param(&name.name).is_some() {
+        // (`Array` is also a value: only a type of that name shadows it.)
+        let shadowed = match self.module_get(&name.name) {
+            Some(Binding::Class(_) | Binding::Interface(_) | Binding::Alias(_)) => true,
+            Some(_) => name.name != "Array",
+            None => false,
+        };
+        if shadowed || self.type_param(&name.name).is_some() {
             return None;
         }
         let span = name.span;
@@ -1200,6 +1574,34 @@ impl Checker<'_> {
             if t == Ty::Error {
                 return Ty::Error;
             }
+            // (`object` has no known properties: `{}`, as in TypeScript.)
+            if t == Ty::AnyObject {
+                return Ty::object(Vec::new());
+            }
+            // (Over a union, of each member, as TypeScript's homomorphic
+            // mapped types: `Partial<A | B>` is `Partial<A> | Partial<B>`;
+            // `null` / `undefined` stay.)
+            if t.is_union() {
+                let mut out = Vec::new();
+                for m in t.members() {
+                    if m.is_nullish() {
+                        out.push(m);
+                        continue;
+                    }
+                    match this.fields_of(m) {
+                        Some(fields) => out.push(Ty::object(
+                            fields.into_iter().map(|(n, ft)| (n, f(ft))).collect(),
+                        )),
+                        None => {
+                            out.clear();
+                            break;
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return Ty::union(out);
+                }
+            }
             match this.fields_of(t) {
                 Some(fields) => Ty::object(fields.into_iter().map(|(n, ft)| (n, f(ft))).collect()),
                 None => {
@@ -1213,6 +1615,17 @@ impl Checker<'_> {
             }
         };
         Some(match name.name.as_str() {
+            // `Array<T>` is `T[]` (a type apart from the value `Array`).
+            "Array" => {
+                if let Some(e) = one(self) {
+                    return Some(e);
+                }
+                let t = self.resolve_type(&args[0]);
+                if t == Ty::Error {
+                    return Some(t);
+                }
+                Ty::array(t)
+            }
             "Partial" => {
                 if let Some(e) = one(self) {
                     return Some(e);
@@ -1252,7 +1665,14 @@ impl Checker<'_> {
                     return Some(e);
                 }
                 let t = self.resolve_type(&args[0]);
-                match t.signature() {
+                // (A function with properties: its function, the hidden
+                // `#call` member.)
+                let sig = t.signature().or_else(|| {
+                    let m = self.members_of(t)?;
+                    let f = m.fields.iter().find(|f| f.0 == ast::CALL_MEMBER)?;
+                    f.1.signature()
+                });
+                match sig {
                     Some((p, r)) if name.name == "ReturnType" => {
                         let _ = p;
                         r
@@ -1293,6 +1713,13 @@ impl Checker<'_> {
                         Ty::Error
                     }
                 }
+            }
+            // `NoInfer<T>` is `T`; inference skips it (see `unify_te`).
+            "NoInfer" => {
+                if let Some(e) = one(self) {
+                    return Some(e);
+                }
+                self.resolve_type(&args[0])
             }
             "Uppercase" | "Lowercase" | "Capitalize" | "Uncapitalize" => {
                 if let Some(e) = one(self) {
@@ -1364,10 +1791,18 @@ impl Checker<'_> {
                 }
                 let t = self.resolve_type(&args[0]);
                 let u = self.resolve_type(&args[1]);
-                let members = match t.kind() {
-                    TyKind::Union(m) => m,
-                    _ => vec![t],
-                };
+                // (A union of literals of one base is one type: each literal
+                // on its own, `Exclude<"a" | "b" | "c", "c">`.)
+                let members: Vec<Ty> = t
+                    .members()
+                    .into_iter()
+                    .flat_map(|m| match m.literals() {
+                        Some((_, values)) if values.len() > 1 => {
+                            values.into_iter().map(Ty::lit).collect()
+                        }
+                        _ => vec![m],
+                    })
+                    .collect();
                 let keep_extending = name.name == "Extract";
                 let kept: Vec<Ty> = members
                     .into_iter()
@@ -1389,7 +1824,9 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
     match te {
         ast::TypeExpr::TypeOf(_) | ast::TypeExpr::TypeOfGeneric { .. } => true,
         ast::TypeExpr::Named(_) | ast::TypeExpr::Literal(..) | ast::TypeExpr::Internal(..) => false,
-        ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
+        ast::TypeExpr::Array(e, _)
+        | ast::TypeExpr::ReadonlyArray(e, _)
+        | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
         ast::TypeExpr::Generic { args, .. }
         | ast::TypeExpr::Union(args, _)
         | ast::TypeExpr::Intersection(args, _) => args.iter().any(has_typeof),
@@ -1433,7 +1870,9 @@ fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::Typ
                 out.push((name.name.clone(), constraint.as_deref().cloned()));
             }
         }
-        ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => collect_infer_vars(e, out),
+        ast::TypeExpr::Array(e, _)
+        | ast::TypeExpr::ReadonlyArray(e, _)
+        | ast::TypeExpr::KeyOf(e, _) => collect_infer_vars(e, out),
         ast::TypeExpr::Generic { args, .. }
         | ast::TypeExpr::Union(args, _)
         | ast::TypeExpr::Intersection(args, _) => {

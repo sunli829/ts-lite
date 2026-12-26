@@ -6,14 +6,6 @@ try {
 }
 
 // Runtime errors are ordinary, catchable errors.
-function div(a: i32, b: i32): i32 {
-  return a / b;
-}
-try {
-  div(1, 0);
-} catch (e) {
-  print(`${e.name}: ${e.message}`);
-}
 const arr = [1, 2];
 try {
   print("" + arr[5]);

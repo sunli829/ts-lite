@@ -4,20 +4,19 @@
 //! - `buffer` — `Buffer`, `Blob`, `atob`, `btoa`
 //! - `events`
 //! - `assert`
-//! - `url` — WHATWG `URL` (`url` + `idna`), `URLSearchParams`,
-//!   `domainToASCII`, `domainToUnicode`, `fileURLToPath`, `pathToFileURL`
+//! - `url` — WHATWG `URL` (`url` + `idna`), `URLSearchParams`, `domainToASCII`,
+//!   `domainToUnicode`, `fileURLToPath`, `pathToFileURL`
 //! - `querystring`
-//! - `util` & `util/types` — `format`,
-//!   `inspect`, `isDeepStrictEqual`, `TextEncoder`, `TextDecoder`
-//!   (`encoding_rs`), `parseArgs`, `promisify`, `callbackify`, `types`
+//! - `util` & `util/types` — `format`, `inspect`, `isDeepStrictEqual`,
+//!   `TextEncoder`, `TextDecoder` (`encoding_rs`), `parseArgs`, `promisify`,
+//!   `callbackify`, `types`
 //! - `punycode`
 //! - `constants`
 //! - `console`
 //! - `diagnostics_channel`
 //! - `async_hooks` — `AsyncLocalStorage`
-//! - `stream`, `stream/promises`, `stream/consumers`,
-//!   `stream/web`, `string_decoder`, `readline`,
-//!   `readline/promises`
+//! - `stream`, `stream/promises`, `stream/consumers`, `stream/web`,
+//!   `string_decoder`, `readline`, `readline/promises`
 
 use base64::Engine as _;
 
@@ -239,6 +238,19 @@ mod host_core {
                 Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
             }
         }
+    }
+
+    /// The bytes `start..end` of `bytes` (clamped) decoded with `enc`.
+    #[ts_fn]
+    pub fn bytes_range_to_str(
+        bytes: &[u8],
+        start: i32,
+        end: i32,
+        enc: &str,
+    ) -> std::result::Result<String, HostError> {
+        let end = (end.max(0) as usize).min(bytes.len());
+        let start = (start.max(0) as usize).min(end);
+        bytes_to_str(&bytes[start..end], enc)
     }
 
     #[ts_fn]

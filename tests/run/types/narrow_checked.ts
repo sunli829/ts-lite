@@ -1,5 +1,7 @@
 // A narrowed field or module variable may be changed by a call; reading it
-// afterwards is checked (a TypeError instead of an invalid value).
+// afterwards sees the new value, as in JavaScript (`undefined` gives the
+// usual TypeError), except where the slot cannot hold it (a number in a
+// `string` slot is a TypeError at the narrowing).
 interface Box {
   v: string | undefined;
   w: string | number;

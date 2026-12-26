@@ -1,9 +1,9 @@
 // Type parameter defaults (of classes, interfaces, aliases, functions).
 
-class Box<T = i32> {
+class Box<T = number> {
   constructor(public value: T) {}
 }
-const a: Box = new Box<i32>(7);
+const a: Box = new Box<number>(7);
 const b = new Box<string>("s");
 print("" + a.value + " " + b.value);
 
@@ -27,7 +27,7 @@ type List<T = boolean> = T[];
 const flags: List = [true, false];
 print("" + flags.length);
 
-function make<T = string>(n: i32): T[] {
+function make<T = string>(n: number): T[] {
   const out: T[] = [];
   return out;
 }

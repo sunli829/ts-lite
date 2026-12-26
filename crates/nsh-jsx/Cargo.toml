@@ -1,0 +1,15 @@
+[package]
+name = "nsh-jsx"
+description = "nsh's JSX compiler as a ts-lite syntax transform (experiment, to move to nsh)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tsl-diagnostics.workspace = true
+tsl-syntax.workspace = true
+
+[dev-dependencies]
+ts-lite = { path = "../ts-lite" }

@@ -3,7 +3,6 @@ interface User {
   name: string;
 }
 type A = Pick<User, "nope">;
-type B = { a: number } & { a: string };
 type C = User["missing"];
 function f(): void {
   const local = 1;

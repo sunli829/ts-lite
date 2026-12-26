@@ -1,0 +1,11 @@
+console.log: 3 [ 1, 2, 3 ]
+console.log: [ 1, 2 ]
+console.log: [ 1 ]
+console.log: 3
+console.log: TypeError Cannot assign to read only property 'length' of string 'abc'
+console.log: RangeError Invalid array length
+console.log: 5 undefined 1,,,,
+console.log: dog | cat+cat | x+y | 1+2
+console.log: 2,1,3,1,0
+console.log: puppy | puppy+puppy
+console.log: 2,2

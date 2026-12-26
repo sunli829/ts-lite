@@ -232,7 +232,8 @@ impl Checker<'_> {
                     if names.len() <= v {
                         names.resize(v + 1, None);
                     }
-                    // A later member with the same value wins, as in JavaScript.
+                    // A later member with the same value wins, as in
+                    // JavaScript.
                     names[v] = Some(name.clone());
                 } else {
                     dense = false;
@@ -268,7 +269,8 @@ impl Checker<'_> {
                 kind: ast::ExprKind::Str(String::new()),
                 span,
             };
-            // Deduplicate keeping the LAST member for each value (JS semantics).
+            // Deduplicate keeping the LAST member for each value (JS
+            // semantics).
             let mut dedup: Vec<(f64, String)> = Vec::new();
             for (v, n) in numeric_pairs {
                 if let Some(pos) = dedup.iter().position(|(x, _)| *x == v) {

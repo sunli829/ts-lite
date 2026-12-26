@@ -74,6 +74,7 @@ impl Checker<'_> {
             }
             None => stmts,
         };
+        let forward = crate::closure::forward_refs(stmts);
         for (i, s) in stmts.iter().enumerate() {
             if let ast::StmtKind::Using {
                 name,
@@ -94,6 +95,13 @@ impl Checker<'_> {
                 );
                 return;
             }
+            if !forward.first.is_empty() {
+                for j in forward.before(i) {
+                    if !ctx.forward.contains_key(&stmts[j].span) {
+                        self.forward_declare(ctx, &stmts[j], out);
+                    }
+                }
+            }
             if let Some(at) = evolving_decl(s) {
                 if !ctx.probing && !ctx.evolved.contains_key(&at) {
                     self.probe(ctx, range(&stmts[i..]), |this, ctx| {
@@ -104,8 +112,117 @@ impl Checker<'_> {
                     });
                 }
             }
-            self.check_stmt(ctx, s, out);
+            match ctx.forward.get(&s.span).copied() {
+                Some(local) => self.forward_define(ctx, s, local, out),
+                None => self.check_stmt(ctx, s, out),
+            }
         }
+    }
+
+    /// Declares the variable or function of declaration `decl` before it,
+    /// for a nested function in the statement being checked that refers to
+    /// it: a boxed local of the type its declaration gives it (its
+    /// annotations, or found by a probe), assigned at the declaration
+    /// (unlike JavaScript, a function declaration referring to variables
+    /// of its block cannot be called before it).
+    /// Left undeclared (an error at the reference) when the type is not
+    /// known there.
+    fn forward_declare(
+        &mut self,
+        ctx: &mut FnCtx,
+        decl: &ast::Stmt,
+        out: &mut Vec<crate::hir::Stmt>,
+    ) {
+        let (kind, name, ty) = match &decl.kind {
+            ast::StmtKind::Let {
+                kind,
+                name,
+                ty,
+                init: Some(init),
+            } => {
+                let ty = match ty {
+                    Some(t) => Some(self.resolve_type_in(ctx, t)),
+                    None => self.self_referring_type(ctx, name, init),
+                };
+                (*kind, name, ty)
+            }
+            ast::StmtKind::Function(f) => {
+                let ty = match &f.ret {
+                    Some(r) if f.params.iter().all(|p| p.ty.is_some()) => {
+                        let (params, _) = self.closure_param_types(&f.params, None);
+                        let rest = f.params.last().is_some_and(|p| p.rest);
+                        Some(Ty::func_rest(params, self.resolve_type(r), rest))
+                    }
+                    _ => {
+                        let mut ty = None;
+                        self.probe(ctx, Some(f.span), |this, ctx| {
+                            let mut scratch = Vec::new();
+                            this.check_nested_fn(ctx, f, &mut scratch);
+                            if let Some(crate::hir::Stmt::Let { init, .. }) = scratch.last() {
+                                ty = Some(init.ty);
+                            }
+                        });
+                        ty
+                    }
+                };
+                (ast::LetKind::Const, &f.name, ty)
+            }
+            _ => return,
+        };
+        let Some(ty) = ty.filter(|t| {
+            *t != Ty::Error
+                && t.signature()
+                    .is_none_or(|(_, r)| r != Ty::Error && r != Ty::Never)
+        }) else {
+            return;
+        };
+        // (`undefined` until the declaration runs, as `let x!: T`: a call
+        // before it is a `TypeError`.)
+        let local = ctx.add_local(&name.name, ty);
+        self.declare_let(ctx, kind, name, local);
+        ctx.forward.insert(decl.span, local);
+        let init = self.missing_value(ty, name.span);
+        out.push(crate::hir::Stmt::Let { local, init });
+    }
+
+    /// Checks declaration `decl` declared before it as `local` (see
+    /// [`Self::forward_declare`]): as written, then assigned to `local`.
+    fn forward_define(
+        &mut self,
+        ctx: &mut FnCtx,
+        decl: &ast::Stmt,
+        local: LocalId,
+        out: &mut Vec<crate::hir::Stmt>,
+    ) {
+        let name = match &decl.kind {
+            ast::StmtKind::Let { name, .. } => name,
+            ast::StmtKind::Function(f) => &f.name,
+            _ => unreachable!("a forward declaration"),
+        };
+        if let Some(scope) = ctx.scopes.last_mut() {
+            scope.remove(&name.name);
+        }
+        self.check_stmt(ctx, decl, out);
+        let Some(Binding::Local { id, .. }) =
+            ctx.scopes.last().and_then(|s| s.get(&name.name)).copied()
+        else {
+            return;
+        };
+        let ty = ctx.locals[local.0 as usize].ty;
+        let value = crate::hir::Expr {
+            kind: crate::hir::ExprKind::Load(crate::hir::Place::Local(id)),
+            ty: ctx.locals[id.0 as usize].ty,
+            span: name.span,
+        };
+        let value = self.coerce_value(ctx, value, ty);
+        out.push(crate::hir::Stmt::Expr(crate::hir::Expr {
+            kind: crate::hir::ExprKind::Assign {
+                place: crate::hir::Place::Local(local),
+                value: Box::new(value),
+            },
+            ty,
+            span: decl.span,
+        }));
     }
 
     /// Runs the first pass `check` over the statements in `probed` on a
@@ -117,21 +234,39 @@ impl Checker<'_> {
         probed: Option<Span>,
         check: impl FnOnce(&mut Self, &mut FnCtx),
     ) {
+        crate::prof("evolve probe", || self.probe_(ctx, probed, check))
+    }
+
+    fn probe_(
+        &mut self,
+        ctx: &mut FnCtx,
+        probed: Option<Span>,
+        check: impl FnOnce(&mut Self, &mut FnCtx),
+    ) {
+        let snapshot = std::time::Instant::now();
         let mut copy = ctx.clone();
         copy.probing = true;
         copy.evolving.clear();
+        copy.evolve_uses.clear();
         let globals: Vec<(Option<Ty>, bool)> =
             self.globals.iter().map(|g| (g.ty, g.maybe_unset)).collect();
         let (temps, before) = (self.temps, self.diags.len());
         let funcs_before: Vec<(crate::CheckState, Option<Ty>)> =
             self.funcs.iter().map(|f| (f.state, f.ret)).collect();
+        crate::prof_add("evolve probe: snapshot", snapshot.elapsed());
         check(self, &mut copy);
+        let restore = std::time::Instant::now();
         // Functions checked during the probe saw its provisional types:
         // they are checked again later (their diagnostics then).
         for (i, (state, ret)) in funcs_before.into_iter().enumerate() {
             if state == crate::CheckState::Pending && self.funcs[i].state != state {
                 if let Some(span) = self.funcs[i].hir.as_ref().map(|h| h.span) {
                     self.drop_diags(before, Some(span));
+                    self.body_diags.retain(|d| {
+                        d.span.is_none_or(|s| {
+                            s.file != span.file || s.end <= span.start || s.start >= span.end
+                        })
+                    });
                 }
                 let f = &mut self.funcs[i];
                 f.state = crate::CheckState::Pending;
@@ -139,14 +274,25 @@ impl Checker<'_> {
                 f.hir = None;
             }
         }
+        crate::prof_add("evolve probe: restore", restore.elapsed());
         for &(slot, at) in &copy.evolving {
             let ty = match slot {
                 Slot::Local(id) => Some(copy.locals[id.0 as usize].ty),
                 Slot::Global(id) => self.globals[id.0 as usize].ty,
             };
-            if let Some(ty) = ty.filter(|t| *t != Ty::Never && t.elem() != Some(Ty::Never)) {
-                ctx.evolved.insert(at, ty);
+            let Some(mut ty) = ty.filter(|t| *t != Ty::Never && t.elem() != Some(Ty::Never)) else {
+                continue;
+            };
+            // (Used as an array type it does not convert to, `const ds =
+            // []; ds.push({ ... }); f(ds)` with `f(ds: D[])`: that type, so
+            // the values put into it are made as its elements; TypeScript
+            // checks the array's type against it structurally.)
+            if let Some(&(_, used)) = copy.evolve_uses.iter().find(|(s, _)| *s == slot) {
+                if ty.elem().is_some() && !self.can_coerce_to(ty, used) {
+                    ty = used;
+                }
             }
+            ctx.evolved.insert(at, ty);
         }
         for (g, (ty, unset)) in self.globals.iter_mut().zip(globals) {
             g.ty = ty;
@@ -181,6 +327,24 @@ impl Checker<'_> {
             None if ctx.probing && scalar => Some(Ty::Never),
             None if ctx.probing => Some(Ty::array(Ty::Never)),
             None => None,
+        }
+    }
+
+    /// While probing: notes that `x`, if an evolving array, is used as the
+    /// array type `target` (the first such use counts).
+    pub(crate) fn note_evolving_use(&mut self, ctx: &mut FnCtx, x: &crate::hir::Expr, target: Ty) {
+        if !ctx.probing || target.elem().is_none() || x.ty == target {
+            return;
+        }
+        let slot = match &x.kind {
+            crate::hir::ExprKind::Load(crate::hir::Place::Local(id)) => Slot::Local(*id),
+            crate::hir::ExprKind::Load(crate::hir::Place::Global(id)) => Slot::Global(*id),
+            _ => return,
+        };
+        if ctx.evolving.iter().any(|(s, _)| *s == slot)
+            && !ctx.evolve_uses.iter().any(|(s, _)| *s == slot)
+        {
+            ctx.evolve_uses.push((slot, target));
         }
     }
 

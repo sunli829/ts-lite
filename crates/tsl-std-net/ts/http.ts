@@ -150,33 +150,46 @@ export const STATUS_CODES: Record<string, string> = {
 };
 
 /** @internal */
-export function _unpackMetaAndBody(packed: u8[]): { meta: any; body: Buffer } {
-  const metaLen =
-    i32(f64(packed[0])) |
-    (i32(f64(packed[1])) << 8) |
-    (i32(f64(packed[2])) << 16) |
-    (i32(f64(packed[3])) << 24);
-  const metaBytes: u8[] = [];
-  for (let i: i32 = 0; i < metaLen; i++) {
-    metaBytes.push(packed[4 + i]);
-  }
-  const bodyBytes: u8[] = [];
-  for (let i: i32 = 4 + metaLen; i < packed.length; i++) {
-    bodyBytes.push(packed[i]);
-  }
-  const metaText = new Buffer(metaBytes).toString("utf8");
-  return { meta: JSON.parse(metaText), body: new Buffer(bodyBytes) };
+/** @internal The metadata of a request or response from the host (JSON). */
+export interface _HttpMeta {
+  method?: string;
+  url?: string;
+  scheme?: string;
+  authority?: string;
+  http_version?: string;
+  headers?: string[][];
+  req_id?: number;
+  status?: number;
+  status_message?: string;
 }
 
 /** @internal */
-export function _headersArrayToRecord(pairs: any): Record<string, string> {
+export function _unpackMetaAndBody(packed: u8[]): { meta: _HttpMeta; body: Buffer } {
+  const metaLen =
+    f64((packed[0])) |
+    (f64((packed[1])) << 8) |
+    (f64((packed[2])) << 16) |
+    (f64((packed[3])) << 24);
+  const metaBytes: u8[] = [];
+  for (let i: number = 0; i < metaLen; i++) {
+    metaBytes.push(packed[4 + i]);
+  }
+  const bodyBytes: u8[] = [];
+  for (let i: number = 4 + metaLen; i < packed.length; i++) {
+    bodyBytes.push(packed[i]);
+  }
+  const metaText = new Buffer(metaBytes).toString("utf8");
+  return { meta: JSON.parse<_HttpMeta>(metaText), body: new Buffer(bodyBytes) };
+}
+
+/** @internal */
+export function _headersArrayToRecord(pairs: string[][] | undefined): Record<string, string> {
   const out: Record<string, string> = {};
-  if (pairs === undefined || pairs === null) return out;
-  const n: number = pairs.length;
-  for (let i = 0; i < n; i++) {
-    const pair: any = pairs[i];
-    const k = String(pair[0]).toLowerCase();
-    const v = String(pair[1]);
+  if (pairs === undefined) return out;
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    const k = pair[0].toLowerCase();
+    const v = pair[1];
     if (out[k] !== undefined) {
       out[k] = out[k] + ", " + v;
     } else {
@@ -354,7 +367,7 @@ export class ServerResponse extends EventEmitter {
   headersSent: boolean = false;
   /** `true` once {@link end} has been called. */
   writableEnded: boolean = false;
-  _reqId: i32;
+  _reqId: number;
   _headers: Record<string, string> = {};
 
   /**
@@ -362,7 +375,7 @@ export class ServerResponse extends EventEmitter {
    *
    * @param reqId - Internal request handle assigned by the host HTTP engine.
    */
-  constructor(reqId: i32) {
+  constructor(reqId: number) {
     super();
     this._reqId = reqId;
   }
@@ -509,7 +522,7 @@ export class ServerResponse extends EventEmitter {
     this.headersSent = true;
     _net.httpRespondHead(
       this._reqId,
-      i32(this.statusCode),
+      f64(this.statusCode),
       _recordToHeadersJson(this._headers)
     );
   }
@@ -541,8 +554,8 @@ export class ServerResponse extends EventEmitter {
     this._flushHeaders();
     const bytes =
       chunk instanceof Buffer
-        ? chunk._bytes
-        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8")._bytes;
+        ? chunk._raw()
+        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8")._raw();
     _net.httpRespondChunk(this._reqId, bytes);
     return true;
   }
@@ -597,8 +610,8 @@ export class ServerResponse extends EventEmitter {
     if (payload !== undefined) {
       finalBytes =
         payload instanceof Buffer
-          ? payload._bytes
-          : Buffer.from(payload, enc)._bytes;
+          ? payload._raw()
+          : Buffer.from(payload, enc)._raw();
     }
     _net.httpRespondEnd(this._reqId, finalBytes);
     this.emit("finish");
@@ -616,7 +629,7 @@ export class ServerResponse extends EventEmitter {
  * `"error"`, and `"close"` events.
  */
 export class Server extends EventEmitter {
-  _id: i32 = -1;
+  _id: number = -1;
   _closed: boolean = false;
   _mode: string;
   _cert: string;
@@ -698,7 +711,7 @@ export class Server extends EventEmitter {
     if (cb !== undefined) {
       this.once("listening", cb);
     }
-    this._id = _net.httpServerListen(host, i32(p), this._mode, this._cert, this._key);
+    this._id = _net.httpServerListen(host, f64(p), this._mode, this._cert, this._key);
     this.listening = true;
     this._closed = false;
     Promise.resolve(undefined).then(() => {
@@ -714,20 +727,20 @@ export class Server extends EventEmitter {
         const packed = await _net.httpServerNextRequest(this._id);
         if (packed.length === 0) return;
         const unpacked = _unpackMetaAndBody(packed);
-        const meta: any = unpacked.meta;
+        const meta = unpacked.meta;
         const req = new IncomingMessage();
-        req.method = String(meta.method);
-        req.url = String(meta.url);
-        req.httpVersion = String(meta.http_version);
+        req.method = meta.method ?? "";
+        req.url = meta.url ?? "";
+        req.httpVersion = meta.http_version ?? "";
         req.headers = _headersArrayToRecord(meta.headers);
         const rawHdrs: string[] = [];
-        const hp: any = meta.headers;
+        const hp = meta.headers ?? [];
         for (let i = 0; i < hp.length; i++) {
-          rawHdrs.push(String(hp[i][0]));
-          rawHdrs.push(String(hp[i][1]));
+          rawHdrs.push(hp[i][0]);
+          rawHdrs.push(hp[i][1]);
         }
         req.rawHeaders = rawHdrs;
-        const res = new ServerResponse(i32(Math.trunc(Number(meta.req_id))));
+        const res = new ServerResponse(f64(Math.trunc(meta.req_id ?? 0)));
         this.emit("request", req, res);
         req._deliver(unpacked.body);
       } catch (e) {
@@ -1031,18 +1044,18 @@ export class ClientRequest extends EventEmitter {
         this._method,
         url,
         _recordToHeadersJson(this._headers),
-        body._bytes,
+        body._raw(),
         protoHint,
         this._ca,
         this._rejectUnauthorized
       )
       .then((packed: u8[]) => {
         const unpacked = _unpackMetaAndBody(packed);
-        const meta: any = unpacked.meta;
+        const meta = unpacked.meta;
         const res = new IncomingMessage();
-        res.statusCode = Number(meta.status);
-        res.statusMessage = String(meta.status_message);
-        res.httpVersion = String(meta.http_version);
+        res.statusCode = meta.status ?? 0;
+        res.statusMessage = meta.status_message ?? "";
+        res.httpVersion = meta.http_version ?? "";
         res.headers = _headersArrayToRecord(meta.headers);
         this.emit("response", res);
         res._deliver(unpacked.body);

@@ -19,7 +19,7 @@ use crate::{
     class::{ClassInfo, MethodInfo, ResolveState, StaticMember},
     expr::error_expr,
     iface::{CtorSig, IfaceInfo, Members},
-    CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode,
+    Checker, FnCtx, GlobalInfo, RetMode,
 };
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -36,21 +36,21 @@ impl Checker<'_> {
     /// Whether `ty` is a constructor / class-value type (`typeof C`,
     /// `new (...) => T`, or an interface with a construct signature).
     pub(crate) fn is_ctor_type(&self, ty: Ty) -> bool {
-        if let Some(i) = self.ifaces.iter().find(|i| i.ty == ty) {
+        if let Some(i) = self.iface_index(ty).map(|i| &self.ifaces[i]) {
             return i.members.ctor.is_some()
                 || i.sigs
                     .iter()
                     .any(|s| matches!(s, ast::MemberSig::Ctor { .. }));
         }
         if let Some(c) = self.class_index(ty) {
-            return self.classes[c].name.starts_with("#class:");
+            return self.classes[c].kind == hir::ClassKind::ClassValue;
         }
         false
     }
 
     /// Construct signature of a constructor / class-value type, if any.
     pub(crate) fn ctor_sig_of(&mut self, ty: Ty) -> Option<CtorSig> {
-        self.members_of(ty).and_then(|m| m.ctor)
+        self.members_of(ty).and_then(|m| m.ctor.clone())
     }
 
     /// Whether a constructor returning `have` satisfies a construct signature
@@ -113,8 +113,9 @@ impl Checker<'_> {
         if !is_abstract {
             methods.push(("#new".to_string(), params.clone(), ret));
         }
-        methods.push(("#hasInstance".to_string(), vec![Ty::Any], Ty::Bool));
+        methods.push(("#hasInstance".to_string(), vec![Ty::Unknown], Ty::Bool));
         let members = Members {
+            overloads: Default::default(),
             fields: Vec::new(),
             methods,
             rest_methods: Default::default(),
@@ -131,12 +132,15 @@ impl Checker<'_> {
             ty,
             sigs: Vec::new(),
             extends: Vec::new(),
-            members,
+            members: std::rc::Rc::new(members),
             state: ResolveState::Done,
             type_params: Vec::new(),
             type_args: Vec::new(),
             template: None,
             generic_instances: Vec::new(),
+            class_base: None,
+            index: None,
+            index_ty: None,
         });
         self.ctor_ifaces.insert(key, ty);
         ty
@@ -174,12 +178,15 @@ impl Checker<'_> {
             ty,
             sigs: Vec::new(),
             extends: Vec::new(),
-            members: Members::default(),
+            members: Default::default(),
             state: ResolveState::InProgress,
             type_params: Vec::new(),
             type_args: Vec::new(),
             template: None,
             generic_instances: Vec::new(),
+            class_base: None,
+            index: None,
+            index_ty: None,
         });
         self.class_typeofs.insert(class, ty);
 
@@ -193,7 +200,7 @@ impl Checker<'_> {
         if !is_abstract {
             methods.push(("#new".to_string(), ctor_params.clone(), class_ty));
         }
-        methods.push(("#hasInstance".to_string(), vec![Ty::Any], Ty::Bool));
+        methods.push(("#hasInstance".to_string(), vec![Ty::Unknown], Ty::Bool));
 
         let mut statics: Vec<(String, StaticMember)> = self.classes[class]
             .statics
@@ -248,7 +255,8 @@ impl Checker<'_> {
             methods.push((getter("name"), Vec::new(), Ty::Str));
         }
 
-        self.ifaces[iface_idx].members = Members {
+        self.ifaces[iface_idx].members = std::rc::Rc::new(Members {
+            overloads: Default::default(),
             fields: Vec::new(),
             methods,
             rest_methods: Default::default(),
@@ -259,7 +267,7 @@ impl Checker<'_> {
                 rest: ctor_rest,
                 is_abstract,
             }),
-        };
+        });
         self.ifaces[iface_idx].state = ResolveState::Done;
         ty
     }
@@ -313,7 +321,7 @@ impl Checker<'_> {
         let before = self.diags.len();
         let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
         ctx.class_scope = Some(owner);
-        let ns = crate::namespace::ns_of(&self.classes[owner].name);
+        let ns = self.class_ns(owner);
         let mut ty = Ty::Error;
         self.with_ns(ns, |this| {
             this.probe(&mut ctx, None, |this, ctx| {
@@ -339,12 +347,10 @@ impl Checker<'_> {
 
         // Default empty constructor for the zero-field companion class.
         let comp_ctor = FuncId(self.funcs.len() as u32);
-        self.funcs.push(FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: format!("{comp_name}.constructor"),
-            source: FuncSource::Abstract,
             params: Vec::new(),
             ret: Some(Ty::Void),
-            state: CheckState::Done,
             hir: Some(hir::Function {
                 name: format!("{comp_name}.constructor"),
                 params: vec![LocalId(0)],
@@ -358,11 +364,8 @@ impl Checker<'_> {
                 span: Span::default(),
                 captures: None,
             }),
-            exported: false,
             this_class: Some(comp),
             class_scope: Some(comp),
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
 
         let mut methods: Vec<MethodInfo> = Vec::new();
@@ -390,12 +393,10 @@ impl Checker<'_> {
                 param_ids.push(id);
             }
             let func = FuncId(this.funcs.len() as u32);
-            this.funcs.push(FuncInfo {
+            this.push_synth_func(crate::SynthFunc {
                 name: format!("{comp_name}.{name}"),
-                source: FuncSource::Abstract,
                 params,
                 ret: Some(ret),
-                state: CheckState::Done,
                 hir: Some(hir::Function {
                     name: format!("{comp_name}.{name}"),
                     params: param_ids,
@@ -405,11 +406,8 @@ impl Checker<'_> {
                     span: Span::default(),
                     captures: None,
                 }),
-                exported: false,
                 this_class: Some(comp),
                 class_scope: Some(comp),
-                type_params: Vec::new(),
-                type_args: Vec::new(),
             });
             let slot = vtable.len() as u32;
             vtable.push(func);
@@ -465,7 +463,7 @@ impl Checker<'_> {
             ExprKind::InstanceOf {
                 expr: Box::new(mk(
                     ExprKind::Load(Place::Local(LocalId(1))),
-                    Ty::Any,
+                    Ty::Unknown,
                     Span::default(),
                 )),
                 class: hir::ClassId(class as u32),
@@ -478,7 +476,7 @@ impl Checker<'_> {
             &mut methods,
             &mut vtable,
             "#hasInstance".to_string(),
-            vec![Ty::Any],
+            vec![Ty::Unknown],
             Ty::Bool,
             vec![hir::Stmt::Return(Some(inst_expr))],
         );
@@ -604,18 +602,20 @@ impl Checker<'_> {
             fields: Vec::new(),
             methods,
             vtable,
-            statics: std::collections::HashMap::new(),
+            statics: tsl_diagnostics::map::HashMap::default(),
             ctor: comp_ctor,
             ctor_access: Access::Public,
             is_abstract: false,
             state: ResolveState::Done,
             anonymous: true,
+            kind: hir::ClassKind::ClassValue,
             type_params: Vec::new(),
             type_args: Vec::new(),
             template: None,
             generic_methods: Vec::new(),
             generic_slots: Vec::new(),
             filler_slots: Vec::new(),
+            operators: Vec::new(),
         });
 
         let global = GlobalId(self.globals.len() as u32);
@@ -829,6 +829,13 @@ impl Checker<'_> {
         if lhs.ty == Ty::Error || rhs.ty == Ty::Error {
             return error_expr(span);
         }
+        if lhs.ty == Ty::Never {
+            return hir::Expr {
+                kind: hir::ExprKind::Const(hir::Const::Bool(false)),
+                ty: Ty::Bool,
+                span,
+            };
+        }
         if !lhs.ty.is_reference() || lhs.ty == Ty::Str {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -854,7 +861,7 @@ impl Checker<'_> {
             return error_expr(span);
         };
         let iface = self.iface_id(rhs.ty);
-        let lhs_any = self.coerce(lhs, Ty::Any);
+        let lhs_any = self.coerce(lhs, Ty::Unknown);
         mk(
             ExprKind::CallIface {
                 iface,
@@ -884,10 +891,10 @@ impl Checker<'_> {
         if !generic_insts.is_empty() {
             let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
             for i in generic_insts {
-                let decl = self.class_decl(i).clone();
-                let ns = crate::namespace::ns_of(&self.classes[i].name);
+                let decl = self.class_decl(i);
+                let ns = self.class_ns(i);
                 self.with_ns(ns, |this| {
-                    this.init_statics_for(&mut ctx, i, &decl, &mut stmts);
+                    this.init_statics_for(&mut ctx, i, decl, &mut stmts);
                 });
             }
             if !ctx.locals.is_empty() {

@@ -1,0 +1,6 @@
+console.log: 5 1
+console.log: 7 2
+console.log: true Cannot set property x of #<C> which has only a getter
+console.log: 2
+console.log: 2 undefined true g7
+console.log: 3 x

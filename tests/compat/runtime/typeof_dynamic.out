@@ -1,0 +1,19 @@
+number number:2.5
+number number:1
+number number:NaN
+string string:3
+string string:0
+boolean boolean:false,other
+boolean boolean:true,other
+undefined undefined,other
+object null,other
+object object,other
+object object,other
+function function,other
+function function,other
+15
+number 2
+number 3
+string big
+boolean true
+undefined undefined undefined undefined,undefined,undefined

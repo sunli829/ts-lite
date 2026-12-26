@@ -105,7 +105,8 @@ impl<'a> Extractor<'a> {
         self.src[..off].bytes().filter(|&b| b == b'\n').count() + 1
     }
 
-    /// Extracts the module-level TSDoc comment at the top of the file if present.
+    /// Extracts the module-level TSDoc comment at the top of the file if
+    /// present.
     fn extract_module_doc(&mut self, body: &[o::Statement<'_>]) -> Option<DocComment> {
         let first_stmt_start = body.first().map(|s| s.span().start).unwrap_or(u32::MAX);
         // Find JSDoc comments before the first statement.
@@ -118,9 +119,11 @@ impl<'a> Extractor<'a> {
         let parsed = parse_tsdoc(self.slice(first.span));
         // Consider it a module doc if:
         // 1. It explicitly has `@module` / `@packageDocumentation`, OR
-        // 2. There is another JSDoc comment after it before the first statement, OR
+        // 2. There is another JSDoc comment after it before the first
+        //    statement, OR
         // 3. The first statement is an `import` declaration, OR
-        // 4. There is a blank line between this comment and the first statement.
+        // 4. There is a blank line between this comment and the first
+        //    statement.
         let first_is_import = matches!(body.first(), Some(o::Statement::ImportDeclaration(_)));
         let gap = if first_stmt_start < u32::MAX {
             let s = first.span.end as usize;
@@ -148,7 +151,8 @@ impl<'a> Extractor<'a> {
         raw.starts_with("/**") && !raw.starts_with("/***")
     }
 
-    /// Finds the immediately preceding `/** ... */` doc comment attached to `start`.
+    /// Finds the immediately preceding `/** ... */` doc comment attached to
+    /// `start`.
     fn doc_before(&mut self, start: u32) -> Option<DocComment> {
         let candidate = self.comments.iter().rev().find(|c| {
             c.span.end <= start && self.is_jsdoc(c) && !self.used_comments.contains(&c.span.start)
@@ -159,7 +163,8 @@ impl<'a> Extractor<'a> {
             return None;
         }
         let between = &self.src[s..e];
-        // Allow whitespace and line comments between JSDoc and declaration, but no code.
+        // Allow whitespace and line comments between JSDoc and declaration, but
+        // no code.
         for line in between.lines() {
             let t = line.trim();
             if !t.is_empty() && !t.starts_with("//") {
@@ -630,7 +635,8 @@ impl<'a> Extractor<'a> {
                     o::MethodDefinitionKind::Set => DocMemberKind::Setter,
                     o::MethodDefinitionKind::Method => DocMemberKind::Method,
                 };
-                // Also extract public/protected parameter properties from constructors!
+                // Also extract public/protected parameter properties from
+                // constructors!
                 if kind == DocMemberKind::Constructor {
                     for p in &m.value.params.items {
                         if p.accessibility.is_some()
@@ -1063,8 +1069,9 @@ impl<'a> Extractor<'a> {
             parts.push(normalize_ws(self.slice(tp.span)));
         }
         for p in &params.items {
-            // Strip `public`/`protected`/`private`/`readonly` from constructor param signatures
-            // so the constructor call signature reads cleanly like TS docs.
+            // Strip `public`/`protected`/`private`/`readonly` from constructor
+            // param signatures so the constructor call signature reads cleanly
+            // like TS docs.
             let raw = normalize_ws(self.slice(p.span));
             let cleaned = strip_param_modifiers(&raw);
             parts.push(cleaned.to_string());
@@ -1137,7 +1144,8 @@ fn strip_param_modifiers(mut s: &str) -> &str {
     }
 }
 
-/// Internal names (double-underscore helpers or ES private `#fields`) are omitted from public docs.
+/// Internal names (double-underscore helpers or ES private `#fields`) are
+/// omitted from public docs.
 fn is_hidden_name(name: &str) -> bool {
     name.starts_with("__") || name.starts_with('#')
 }
@@ -1187,8 +1195,8 @@ pub fn slugify(s: &str) -> String {
 }
 
 /// Collapses TypeScript function overload declarations + implementation into a
-/// single `DocItem` keeping the public overload signatures (dropping the trailing
-/// implementation signature when overloads precede it).
+/// single `DocItem` keeping the public overload signatures (dropping the
+/// trailing implementation signature when overloads precede it).
 fn merge_overloaded_items(raw: Vec<DocItem>) -> Vec<DocItem> {
     let mut out: Vec<DocItem> = Vec::new();
     let mut i = 0;
@@ -1262,15 +1270,17 @@ fn merge_overloaded_members(raw: Vec<DocMember>) -> Vec<DocMember> {
             let slice = &raw[i..j];
             let mut primary = slice[0].clone();
             let rest = if slice.len() >= 3 {
-                // Standard TS overload group: N overloads + 1 implementation at the end.
+                // Standard TS overload group: N overloads + 1 implementation at
+                // the end.
                 if primary.doc.is_none() {
                     primary.doc = slice.last().and_then(|m| m.doc.clone());
                 }
                 &slice[1..slice.len() - 1]
             } else {
-                // 2 entries: keep both if neither is obviously an implementation,
-                // or drop the 2nd if it is the implementation of a 1-overload method.
-                // In practice, TS overloads always have >= 2 overload signatures + 1 impl (= 3+).
+                // 2 entries: keep both if neither is obviously an
+                // implementation, or drop the 2nd if it is the implementation
+                // of a 1-overload method. In practice, TS overloads always have
+                // >= 2 overload signatures + 1 impl (= 3+).
                 &slice[1..]
             };
             for ov in rest {

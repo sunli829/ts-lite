@@ -4,7 +4,7 @@ error[TSL1008]: parameter `x` needs a type annotation
 1 | const f = (x) => x;
   |            ^
   |
-  = help: implicit `any` is not supported; write the type, or `any` explicitly
+  = help: implicit `any` is not supported; write the type
 
 error[TSL2001]: expected `(number) => number`, found `(string) => number`
  --> closures.ts:2:34
@@ -36,8 +36,8 @@ error[TSL3001]: cannot assign to `c` because it is a constant
 15 |     c = 2;
    |     ^
 
-error[TSL2001]: expected `(i32) => void`, found `(i32, i32) => void`
-  --> closures.ts:18:33
+error[TSL2001]: expected `(number) => void`, found `(number, number) => void`
+  --> closures.ts:18:36
    |
-18 | const wrong: (a: i32) => void = (a: i32, b: i32) => {};
-   |                                 ^^^^^^^^^^^^^^^^^^^^^^
+18 | const wrong: (a: number) => void = (a: number, b: number) => {};
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

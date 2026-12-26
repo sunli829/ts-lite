@@ -7,6 +7,9 @@
 
 use std::fmt::{self, Write as _};
 
+pub mod map;
+pub mod timing;
+
 /// Identifies a file inside a [`SourceMap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct FileId(pub u32);
@@ -143,6 +146,11 @@ impl Diagnostics {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Diagnostic> {
         self.items.iter_mut()
+    }
+
+    /// Removes and returns the diagnostics after the first `len`.
+    pub fn split_off(&mut self, len: usize) -> Vec<Diagnostic> {
+        self.items.split_off(len.min(self.items.len()))
     }
 
     /// Drops the diagnostics after the first `len`.
@@ -366,6 +374,12 @@ pub mod codes {
     pub const REFLECTION: &str = "TSL1007";
     pub const IMPLICIT_ANY: &str = "TSL1008";
     pub const PROTOTYPE: &str = "TSL1010";
+    /// The `any` type (not supported: design doc 11.14).
+    pub const ANY: &str = "TSL1011";
+    /// Intersection types that cannot be merged (classes, unions).
+    pub const INTERSECTION: &str = "TSL1012";
+    /// What a JavaScript build cannot express.
+    pub const NO_JAVASCRIPT: &str = "TSL1013";
 
     pub const TYPE_MISMATCH: &str = "TSL2001";
     pub const UNKNOWN_TYPE: &str = "TSL2002";
@@ -400,16 +414,21 @@ pub mod codes {
     // Performance warnings (design doc 1.2.4).
     /// A dictionary access (P1).
     pub const PERF_DICT: &str = "TSL-P1001";
-    /// A property read or write on `any`.
-    pub const PERF_DYN_ACCESS: &str = "TSL-P2001";
-    /// A call or method call through `any`.
-    pub const PERF_DYN_CALL: &str = "TSL-P2002";
-    /// An `any` value converted to a static type.
-    pub const PERF_FROM_ANY: &str = "TSL-P2003";
-    /// An object literal that becomes a dynamic object.
-    pub const PERF_DYN_OBJECT: &str = "TSL-P2004";
-    /// An `as` checked at run time.
-    pub const PERF_CHECKED_AS: &str = "TSL-P2005";
-    /// An operator on `any`.
-    pub const PERF_DYN_OP: &str = "TSL-P2006";
+    /// Dynamic paths (design doc 11.17), each P2: a property of an `any`
+    /// value read or written.
+    pub const PERF_ANY_ACCESS: &str = "TSL-P2001";
+    /// A call through `any`.
+    pub const PERF_ANY_CALL: &str = "TSL-P2002";
+    /// A property the value's type does not have, read through `as`, an
+    /// intersection or `in` (from the value's dynamic area), or a checked
+    /// conversion of an `any` value.
+    pub const PERF_DYN_PROP: &str = "TSL-P2003";
+    /// A property added, defined or deleted at run time
+    /// (`Object.defineProperty`, `delete`).
+    pub const PERF_DYN_DEFINE: &str = "TSL-P2004";
+    /// An interface whose fields are served from dynamic areas (an object
+    /// lacking them used as it).
+    pub const PERF_OPEN_IFACE: &str = "TSL-P2005";
+    /// An operator on `any` values.
+    pub const PERF_ANY_OP: &str = "TSL-P2006";
 }

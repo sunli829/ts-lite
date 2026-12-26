@@ -115,12 +115,12 @@ impl HostModule {
     ///     "net.ts",
     ///     r#"
     /// import { fetchLength } from "host:net";
-    /// let total: i32 = 0;
+    /// let total: number = 0;
     /// async function run(): Promise<void> {
     ///   total = await fetchLength("https://example.com");
     /// }
     /// run();
-    /// export function result(): i32 { return total; }
+    /// export function result(): number { return total; }
     /// "#,
     /// )
     /// .unwrap();
@@ -226,6 +226,12 @@ impl HostError {
     /// A `RangeError` with `message`.
     pub fn range_error(message: impl Into<String>) -> Self {
         Self(RuntimeError::range(message))
+    }
+
+    /// Ends the program with exit code `code` (`process.exit`; cannot be
+    /// caught by TypeScript code).
+    pub fn exit(code: i32) -> Self {
+        Self(RuntimeError::exit(code))
     }
 }
 

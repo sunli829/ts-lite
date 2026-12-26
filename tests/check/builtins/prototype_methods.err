@@ -1,0 +1,15 @@
+error[TSL1010]: modifying a prototype at run time is not supported
+ --> prototype_methods.ts:1:1
+  |
+1 | String.prototype.shout = function (this: string): string {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: write a function taking the value instead, e.g. `function shout(x: ...)`
+
+error[TSL1010]: modifying a prototype at run time is not supported
+ --> prototype_methods.ts:4:1
+  |
+4 | Array.prototype.second = function <T>(this: T[]): T {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: write a function taking the value instead, e.g. `function second(x: ...)`

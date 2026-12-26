@@ -24,6 +24,8 @@
  * @module
  */
 
+import { now as __dateNow } from "native:date";
+
 const __MS_PER_DAY = 86400000;
 const __DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const __MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -74,6 +76,136 @@ function __civil(t: number): number[] {
   const y = yoe + era * 400 + (m <= 2 ? 1 : 0);
   const wd = days - Math.floor((days + 4) / 7) * 7 + 4;
   return [y, m - 1, d, wd >= 7 ? wd - 7 : wd, t - days * __MS_PER_DAY];
+}
+
+const __DAY_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const __MONTH_LONG = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+/**
+ * The options of `toLocaleDateString`, `toLocaleTimeString` and
+ * `toLocaleString`: which parts of the date and time are written, and how
+ * (those of `Intl.DateTimeFormat`; see the differences document).
+ */
+interface DateTimeFormatOptions {
+  localeMatcher?: "lookup" | "best fit";
+  weekday?: "long" | "short" | "narrow";
+  era?: "long" | "short" | "narrow";
+  year?: "numeric" | "2-digit";
+  month?: "numeric" | "2-digit" | "long" | "short" | "narrow";
+  day?: "numeric" | "2-digit";
+  hour?: "numeric" | "2-digit";
+  minute?: "numeric" | "2-digit";
+  second?: "numeric" | "2-digit";
+  timeZoneName?: "short" | "long" | "shortOffset" | "longOffset" | "shortGeneric" | "longGeneric";
+  formatMatcher?: "basic" | "best fit";
+  hour12?: boolean;
+  timeZone?: string;
+}
+
+/**
+ * `t` (a valid time) written as `en-US` does with options `o`, the date
+ * and time parts defaulted as `which` (`"date"`, `"time"` or `"any"`)
+ * says when `o` names none of them.
+ */
+function __localeFormat(t: number, o: DateTimeFormatOptions | undefined, which: string): string {
+  let weekday = o?.weekday;
+  let year = o?.year;
+  let month = o?.month;
+  let day = o?.day;
+  let hour = o?.hour;
+  let minute = o?.minute;
+  let second = o?.second;
+  const hasDate = weekday !== undefined || year !== undefined || month !== undefined || day !== undefined;
+  const hasTime = hour !== undefined || minute !== undefined || second !== undefined;
+  if (which !== "time" && !hasDate && (which === "date" || !hasTime)) {
+    year = "numeric";
+    month = "numeric";
+    day = "numeric";
+  }
+  if (which !== "date" && !hasTime && (which === "time" || !hasDate)) {
+    hour = "numeric";
+    minute = "numeric";
+    second = "numeric";
+  }
+  const p = __civil(t);
+  const y = p[0];
+  const yearText = year === undefined ? "" : year === "2-digit" ? __pad(((y % 100) + 100) % 100, 2) : "" + y;
+  const dayText = day === undefined ? "" : day === "2-digit" ? __pad(p[2], 2) : "" + p[2];
+  const weekdayText =
+    weekday === undefined
+      ? ""
+      : weekday === "long"
+        ? __DAY_LONG[p[3]]
+        : weekday === "short"
+          ? __DAY_NAMES[p[3]]
+          : __DAY_LONG[p[3]].substring(0, 1);
+  const textual = month === "long" || month === "short" || month === "narrow";
+  let date = "";
+  if (textual) {
+    const m = month === "long" ? __MONTH_LONG[p[1]] : month === "short" ? __MONTH_NAMES[p[1]] : __MONTH_LONG[p[1]].substring(0, 1);
+    date = dayText !== "" ? m + " " + dayText : m;
+    if (yearText !== "") {
+      date = dayText !== "" ? date + ", " + yearText : date + " " + yearText;
+    }
+  } else {
+    const parts: string[] = [];
+    if (month !== undefined) {
+      parts.push(month === "2-digit" ? __pad(p[1] + 1, 2) : "" + (p[1] + 1));
+    }
+    if (dayText !== "") {
+      parts.push(dayText);
+    }
+    if (yearText !== "") {
+      parts.push(yearText);
+    }
+    date = parts.join("/");
+  }
+  if (weekdayText !== "") {
+    date = date === "" ? weekdayText : weekdayText + ", " + date;
+  }
+  let time = "";
+  if (hour !== undefined || minute !== undefined || second !== undefined) {
+    const ms = ((t % __MS_PER_DAY) + __MS_PER_DAY) % __MS_PER_DAY;
+    const h = Math.floor(ms / 3600000);
+    const mi = Math.floor(ms / 60000) % 60;
+    const se = Math.floor(ms / 1000) % 60;
+    const h12 = o?.hour12 !== false;
+    const parts: string[] = [];
+    if (hour !== undefined) {
+      const hv = h12 ? (h % 12 === 0 ? 12 : h % 12) : h;
+      parts.push(hour === "2-digit" || (!h12 && minute !== undefined) ? __pad(hv, 2) : "" + hv);
+    }
+    if (minute !== undefined) {
+      parts.push(hour !== undefined || minute === "2-digit" ? __pad(mi, 2) : "" + mi);
+    }
+    if (second !== undefined) {
+      parts.push(hour !== undefined || minute !== undefined || second === "2-digit" ? __pad(se, 2) : "" + se);
+    }
+    time = parts.join(":");
+    if (hour !== undefined && h12) {
+      time = time + (h < 12 ? " AM" : " PM");
+    }
+  }
+  if (date === "") {
+    return time;
+  }
+  if (time === "") {
+    return date;
+  }
+  return date + (textual ? " at " : ", ") + time;
 }
 
 function __pad(n: number, width: number): string {
@@ -225,7 +357,7 @@ class Date {
    * exceeding `±8.64e15` ms construct an invalid date whose {@link getTime}
    * returns `NaN`.
    *
-   * @param value - Epoch milliseconds, an ISO 8601 date string, or the year component when `month` is provided.
+   * @param value - Epoch milliseconds, an ISO 8601 date string, a `Date` (copied), or the year component when `month` is provided.
    * @param month - Zero-based month (`0` = January through `11` = December).
    * @param day - Day of the month (`1..31`, defaults to `1`).
    * @param hours - Hours (`0..23`, defaults to `0`).
@@ -244,7 +376,7 @@ class Date {
    * ```
    */
   constructor(
-    value?: number | string,
+    value?: number | string | Date,
     month?: number,
     day?: number,
     hours?: number,
@@ -256,6 +388,8 @@ class Date {
       this.t = __dateNow();
     } else if (typeof value === "string") {
       this.t = __parseDate(value);
+    } else if (value instanceof Date) {
+      this.t = value.t;
     } else if (month === undefined) {
       this.t = __timeClip(value);
     } else {
@@ -854,6 +988,38 @@ class Date {
     return this.toDateString() + " " + this.toTimeString();
   }
   /**
+   * Formats the date as `en-US` does (e.g. `"12/10/2026"`, or with
+   * `{ month: "long", day: "numeric", year: "numeric" }`
+   * `"December 10, 2026"`), or `"Invalid Date"` if invalid.
+   *
+   * @param locales - Ignored: the format is always `en-US`'s (see the
+   *   differences document).
+   * @param options - The parts written and how.
+   */
+  toLocaleDateString(locales?: string | string[], options?: DateTimeFormatOptions): string {
+    return isNaN(this.t) ? "Invalid Date" : __localeFormat(this.t, options, "date");
+  }
+  /**
+   * Formats the time as `en-US` does (e.g. `"8:30:00 AM"`), or
+   * `"Invalid Date"` if invalid.
+   *
+   * @param locales - Ignored, as for {@link toLocaleDateString}.
+   * @param options - The parts written and how.
+   */
+  toLocaleTimeString(locales?: string | string[], options?: DateTimeFormatOptions): string {
+    return isNaN(this.t) ? "Invalid Date" : __localeFormat(this.t, options, "time");
+  }
+  /**
+   * Formats the date and time as `en-US` does (e.g.
+   * `"12/10/2026, 8:30:00 AM"`), or `"Invalid Date"` if invalid.
+   *
+   * @param locales - Ignored, as for {@link toLocaleDateString}.
+   * @param options - The parts written and how.
+   */
+  toLocaleString(locales?: string | string[], options?: DateTimeFormatOptions): string {
+    return isNaN(this.t) ? "Invalid Date" : __localeFormat(this.t, options, "any");
+  }
+  /**
    * Formats the date in RFC 7231 / HTTP-date UTC format (e.g.
    * `"Thu, 10 Dec 2026 08:30:00 GMT"`), or `"Invalid Date"` if invalid.
    *
@@ -871,5 +1037,43 @@ class Date {
     }
     const p = __civil(this.t);
     return __DAY_NAMES[p[3]] + ", " + __pad(p[2], 2) + " " + __MONTH_NAMES[p[1]] + " " + this.year() + " " + this.time() + " GMT";
+  }
+}
+
+/**
+ * Internationalization: only `DateTimeFormat`, always formatting as
+ * `en-US` does (see the differences document).
+ */
+namespace Intl {
+  /** The locale and settings a `DateTimeFormat` uses. */
+  export interface ResolvedDateTimeFormatOptions {
+    locale: string;
+    calendar: string;
+    numberingSystem: string;
+    timeZone: string;
+  }
+  /** Formats dates and times (as `en-US` does, in UTC). */
+  export class DateTimeFormat {
+    private options: DateTimeFormatOptions | undefined;
+    /**
+     * @param locales - Ignored: the format is always `en-US`'s.
+     * @param options - The parts written and how.
+     */
+    constructor(locales?: string | string[], options?: DateTimeFormatOptions) {
+      this.options = options;
+    }
+    /**
+     * Formats `date` (now by default): its date part unless the options
+     * name other parts. Throws `RangeError` for an invalid date.
+     */
+    format(date?: Date | number): string {
+      const t = date === undefined ? Date.now() : typeof date === "number" ? date : date.getTime();
+      if (isNaN(t)) throw new RangeError("Invalid time value");
+      return __localeFormat(t, this.options, "date");
+    }
+    /** The locale and settings used: `en-US`, Gregorian, in UTC. */
+    resolvedOptions(): ResolvedDateTimeFormatOptions {
+      return { locale: "en-US", calendar: "gregory", numberingSystem: "latn", timeZone: "UTC" };
+    }
   }
 }

@@ -1,12 +1,12 @@
-function half(n: number): i32 {
+function half(n: number): number {
   return n / 2;
 }
 
-let small: u8 = 300;
+let small: number = 300;
 const fixed = 1;
 fixed = 2;
 
-let mixed = i64(1) + 1.5;
+let mixed = 1 + 1.5;
 print(missing);
 print("a", "b");
 

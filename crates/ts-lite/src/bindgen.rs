@@ -21,17 +21,14 @@ pub fn generate_rust_bindings(struct_name: &str, module: &CompiledModule) -> Str
     let mut skipped: Vec<(String, String)> = Vec::new();
 
     for exp in module.exports() {
-        if exp.name.starts_with("__") {
-            continue;
-        }
         let mut params = Vec::with_capacity(exp.params.len());
         let mut ok = true;
-        for &p in &exp.params {
+        for &p in exp.params {
             if let Some(rt) = rust_param_type(p) {
                 params.push(rt);
             } else {
                 skipped.push((
-                    exp.name.clone(),
+                    exp.name.to_string(),
                     format!("unsupported parameter type `{p}`"),
                 ));
                 ok = false;
@@ -43,13 +40,13 @@ pub fn generate_rust_bindings(struct_name: &str, module: &CompiledModule) -> Str
         }
         let Some(ret) = rust_ret_type(exp.ret) else {
             skipped.push((
-                exp.name.clone(),
+                exp.name.to_string(),
                 format!("unsupported return type `{}`", exp.ret),
             ));
             continue;
         };
-        let rust_name = to_snake_case(&exp.name);
-        fields.push((rust_name, exp.name.clone(), params, ret));
+        let rust_name = to_snake_case(exp.name);
+        fields.push((rust_name, exp.name.to_string(), params, ret));
     }
 
     for (name, reason) in &skipped {

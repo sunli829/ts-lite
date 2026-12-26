@@ -7,18 +7,18 @@ const SRC: &str = r#"
 class Node {
   constructor(
     public next: Node | null,
-    public value: f64,
+    public value: number,
   ) {}
 }
-function chain(n: i32): Node {
+function chain(n: number): Node {
   let head = new Node(null, 0.0);
-  for (let i: i32 = 1; i < n; i++) {
-    head = new Node(head, f64(i));
+  for (let i: number = 1; i < n; i++) {
+    head = new Node(head, (i));
   }
   return head;
 }
-function length(n: Node): i32 {
-  let k: i32 = 0;
+function length(n: Node): number {
+  let k: number = 0;
   let p: Node | null = n;
   while (p !== null) {
     k++;
@@ -26,11 +26,11 @@ function length(n: Node): i32 {
   }
   return k;
 }
-export function run(): i32 {
+export function run(): number {
   // Each chain is about 32 MiB; a dead chain must not stay reachable
   // through the root slot of its temporary.
-  let total: i32 = length(chain(1000000));
-  for (let i: i32 = 0; i < 4; i++) {
+  let total: number = length(chain(1000000));
+  for (let i: number = 0; i < 4; i++) {
     total += length(chain(1000000));
   }
   return total;
@@ -42,6 +42,8 @@ export function run(): i32 {
 fn dead_references_in_native_frames_are_not_roots() {
     let mut vm = Vm::with_config(VmConfig {
         jit: true,
+        // (Interpreted frames keep what their registers hold.)
+        jit_tier_calls: 0,
         max_heap: Some(56 << 20),
         ..VmConfig::default()
     });
@@ -53,11 +55,11 @@ fn dead_references_in_native_frames_are_not_roots() {
 
 /// Stores new objects into old ones in every way the write barrier must
 /// see (fields, arrays, boxes of captured variables, dictionaries,
-/// interface fields, `any` objects) while garbage keeps the collector
+/// interface fields, object-typed fields) while garbage keeps the collector
 /// busy.
 const MUTATE: &str = r#"
 class Node {
-  constructor(public value: i32, public next: Node | null) {}
+  constructor(public value: number, public next: Node | null) {}
 }
 interface Slot {
   node: Node | null;
@@ -67,15 +69,15 @@ class Holder implements Slot {
   items: Node[] = [];
   byName: Record<string, Node> = {};
 }
-export function run(): i32 {
+export function run(): number {
   const holders: Holder[] = [];
-  for (let i: i32 = 0; i < 64; i++) holders.push(new Holder());
+  for (let i: number = 0; i < 64; i++) holders.push(new Holder());
   let kept: Node | null = null;
   const keep = (n: Node): void => {
     kept = n;
   };
-  const dyn: any = { last: null };
-  for (let round: i32 = 0; round < 3000; round++) {
+  const dyn: { last: Node | null } = { last: null };
+  for (let round: number = 0; round < 3000; round++) {
     const h = holders[round % 64];
     const prev = h.node;
     h.node = new Node(round, prev === null ? null : prev.next);
@@ -87,12 +89,12 @@ export function run(): i32 {
     keep(new Node(round, kept));
     dyn.last = new Node(round, null);
     let garbage = "";
-    for (let k: i32 = 0; k < 8; k++) garbage += k;
+    for (let k: number = 0; k < 8; k++) garbage += k;
   }
-  let sum: i32 = 0;
+  let sum: number = 0;
   for (const h of holders) {
     let n = h.node;
-    let steps: i32 = 0;
+    let steps: number = 0;
     while (n !== null) {
       if (steps >= 50) break;
       sum = (sum + n!.value) | 0;
@@ -107,7 +109,7 @@ export function run(): i32 {
     sum = (sum + p.value) | 0;
     p = p.next;
   }
-  return sum + (dyn.last as Node).value;
+  return sum + dyn.last!.value;
 }
 "#;
 
@@ -145,17 +147,17 @@ fn incremental_marking_keeps_mutated_objects() {
 fn pauses_are_recorded_and_memory_limit_collects_earlier() {
     let src = r#"
 class Node {
-  constructor(public next: Node | null, public v: i32) {}
+  constructor(public next: Node | null, public v: number) {}
 }
 let sink: Node | null = null;
-export function run(): i32 {
+export function run(): number {
   let keep: Node | null = null;
-  for (let i: i32 = 0; i < 300000; i++) {
+  for (let i: number = 0; i < 300000; i++) {
     sink = new Node(null, i);
     if (i % 4 === 0) keep = new Node(keep, i);
   }
   sink = null;
-  let k: i32 = 0;
+  let k: number = 0;
   while (keep !== null) {
     k++;
     keep = keep.next;
@@ -203,16 +205,16 @@ class Node {
         this.right = r;
     }
 }
-function make(d: i32): Node {
+function make(d: number): Node {
     if (d <= 0) return new Node(null, null);
     return new Node(make(d - 1), make(d - 1));
 }
-function check(n: Node | null): i32 {
+function check(n: Node | null): number {
     if (n === null) return 0;
     return 1 + check(n.left) + check(n.right);
 }
 let root: Node | null = make(12);
-export function count(): i32 {
+export function count(): number {
     return check(root);
 }
 "#;
@@ -257,9 +259,9 @@ class Circle implements Area {
 function makeRect(w: number, h: number): Area {
     return new Rect(w, h);
 }
-export function work(n: i32): number {
+export function work(n: number): number {
     let sum = 0;
-    for (let i: i32 = 0; i < n; i++) {
+    for (let i: number = 0; i < n; i++) {
         const p = new Rect(i, i + 1);
         const pair: [number, number] = [p.w, p.h];
         const nested = { a: new Rect(pair[0], 2), b: pair[1] };
@@ -306,7 +308,7 @@ export function keepCircle(): number {
 fn weak_ref_map_and_set_reclaim_dead_targets() {
     let src = r#"
 class Tag {
-  constructor(public id: i32, public refBack: Tag | null = null) {}
+  constructor(public id: number, public refBack: Tag | null = null) {}
 }
 
 let kept: Tag | null = new Tag(1);
@@ -314,7 +316,7 @@ let ephemeral: Tag | null = new Tag(2);
 const wrKept = new WeakRef(kept);
 const wrEph = new WeakRef(ephemeral);
 
-const wm = new WeakMap<Tag, i32>();
+const wm = new WeakMap<Tag, number>();
 wm.set(kept, 100);
 wm.set(ephemeral, 200);
 
@@ -408,21 +410,21 @@ export function badWeakRef(): string {
 fn gc_verify_and_heap_dump() {
     let src = r#"
 class Widget {
-  constructor(public id: i32, public child: Widget | null = null) {}
+  constructor(public id: number, public child: Widget | null = null) {}
 }
 
 let root: Widget[] = [];
-export function run(): i32 {
-  for (let i: i32 = 0; i < 400; i++) {
+export function run(): number {
+  for (let i: number = 0; i < 400; i++) {
     root.push(new Widget(i, new Widget(i + 1000)));
   }
   // Mutate old containers with young objects to exercise generational write barriers.
-  for (let round: i32 = 0; round < 40; round++) {
-    for (let i: i32 = 0; i < 200; i++) {
+  for (let round: number = 0; round < 40; round++) {
+    for (let i: number = 0; i < 200; i++) {
       root[i].child = new Widget(round * 1000 + i);
     }
     let tmp: Widget[] = [];
-    for (let j: i32 = 0; j < 300; j++) {
+    for (let j: number = 0; j < 300; j++) {
       tmp.push(new Widget(j));
     }
   }
@@ -456,19 +458,21 @@ export function run(): i32 {
 }
 
 #[test]
-fn dynamic_value_localization_eliminates_loop_boxing() {
+fn boxed_value_localization_eliminates_loop_boxing() {
     let src = r#"
-export function sumAny(n: i32): number {
-  let acc: any = 0;
-  for (let i: i32 = 0; i < n; i++) {
-    acc = acc + 1.5;
+export function sumAny(n: number): number {
+  let acc: unknown = 0;
+  for (let i: number = 0; i < n; i++) {
+    if (typeof acc === "number") {
+      acc = acc + 1.5;
+    }
   }
-  return acc as number;
+  return typeof acc === "number" ? acc : -1;
 }
 
-export function unionLoop(n: i32): number {
+export function unionLoop(n: number): number {
   let x: number | string = 1;
-  for (let i: i32 = 0; i < n; i++) {
+  for (let i: number = 0; i < n; i++) {
     if (typeof x === "number") {
       x = x + 2;
     }
@@ -498,7 +502,7 @@ export function unionLoop(n: i32): number {
         let after = vm.gc_stats();
         assert_eq!(
             after.collections, before.collections,
-            "localized any/union loops should allocate zero boxed primitives (jit={jit})"
+            "localized unknown/union loops should allocate zero boxed primitives (jit={jit})"
         );
         assert!(
             after.bytes_in_use <= before.bytes_in_use + 4096,
@@ -512,7 +516,7 @@ export function unionLoop(n: i32): number {
 #[test]
 fn int_range_loop_narrowing_preserves_semantics() {
     let src = r#"
-export function sumArray(n: i32): number {
+export function sumArray(n: number): number {
   const arr: number[] = [];
   for (let i = 0; i < n; i++) {
     arr.push(i * 2 + 1);
@@ -537,7 +541,7 @@ export function reverseAndBreak(): string {
       break;
     }
   }
-  // Large bound exceeding i32::MAX must remain f64 and not overflow.
+  // Large bound exceeding number::MAX must remain number and not overflow.
   let bigCount = 0;
   for (let i = 2_147_483_640; i < 2_147_483_660; i += 5) {
     bigCount += i;

@@ -6,7 +6,7 @@
 //! join points; a branch that cannot complete (return, break, ...) does
 //! not contribute. Loops drop the facts about paths assigned in the loop.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind, TypeTest};
@@ -80,25 +80,58 @@ impl Checker<'_> {
             // A union is accepted when each of its members is a member of
             // the target, or a reference to a subtype of one (the
             // representation is the same).
+            let to_object = members.contains(&Ty::AnyObject);
             if e.ty.members().iter().all(|m| {
                 members.contains(m)
+                    || members.iter().any(|t| m.lit_within(*t))
                     || (m.is_reference()
                         && !m.is_nullish()
-                        && members.iter().any(|t| self.upcasts_to(*m, *t)))
+                        && members.iter().any(|t| {
+                            self.upcasts_to(*m, *t)
+                                || (t.is_structural()
+                                    && self.structural_mismatch(*m, *t) == Some(None))
+                        }))
+                    || (to_object && self.is_non_primitive(*m))
             }) {
+                for m in e.ty.members() {
+                    if crate::proto::is_builtin_impl(m) {
+                        for t in members.iter().filter(|t| t.is_structural()) {
+                            if self.structural_mismatch(m, *t) == Some(None) {
+                                self.note_builtin_impl(m, *t, e.span);
+                            }
+                        }
+                    }
+                }
+                // (Wrapped: an expression whose lowering depends on its
+                // type, a checked cast, keeps it.)
+                if !matches!(e.kind, ExprKind::Load(_) | ExprKind::Const(_)) {
+                    let span = e.span;
+                    return Ok(mk(
+                        ExprKind::Seq {
+                            stmts: Vec::new(),
+                            value: Box::new(e),
+                        },
+                        target,
+                        span,
+                    ));
+                }
                 let mut e = e;
                 e.ty = target;
                 return Ok(e);
             }
             return Err(e);
         }
-        let exact = members.iter().copied().find(|m| *m == e.ty);
+        let exact = members
+            .iter()
+            .copied()
+            .find(|m| *m == e.ty || e.ty.lit_within(*m));
         let member = match exact {
             Some(m) => Some(m),
             None => members.iter().copied().find(|m| {
                 !m.is_nullish()
                     && (e.ty.widens_to(*m)
                         || self.upcasts_to(e.ty, *m)
+                        || (*m == Ty::AnyObject && self.is_non_primitive(e.ty))
                         || (m.is_structural() && self.structural_mismatch(e.ty, *m) == Some(None)))
             }),
         };
@@ -128,17 +161,138 @@ impl Checker<'_> {
         }
     }
 
+    /// The type a variable declared with union type `declared` has after
+    /// its initializer of type `it`: `it` (`let x: T | null = new T()`), or
+    /// for a function adapted to a member of another signature (`() =>
+    /// boolean` for `(() => boolean | undefined) | undefined`) that member,
+    /// as TypeScript narrows to the members the value is assignable to.
+    pub(crate) fn declared_narrowing(&mut self, it: Ty, declared: Ty) -> Option<Ty> {
+        if !declared.is_union() || it == declared || !it.is_value() || it == Ty::Error {
+            return None;
+        }
+        // (Each member of a union: `true | (() => boolean)` likewise.)
+        let all = declared.members();
+        let mut out = Vec::new();
+        for m in it.members() {
+            if all.contains(&m) {
+                out.push(m);
+                continue;
+            }
+            // (An object for a union of other types and one object type
+            // it converts to, `{ topLeft: number }` for `number | {
+            // topLeft?: number; bottomLeft?: number }`: that member, whose
+            // properties it may lack, as TypeScript narrows to the
+            // declared members.)
+            // (An object for a dictionary among them, its copy: the
+            // dictionary.)
+            if matches!(m.kind_ref(), tsl_hir::TyKind::Object(_)) {
+                if let Some(d) = Self::dict_member(declared) {
+                    out.push(d);
+                    continue;
+                }
+            }
+            if m.is_structural() && matches!(m.kind_ref(), tsl_hir::TyKind::Object(_)) {
+                let fits: Vec<Ty> = all
+                    .iter()
+                    .copied()
+                    .filter(|d| d.is_structural() && !d.is_nullish())
+                    .collect();
+                if let [d] = fits[..] {
+                    if self.can_coerce_to(m, d) && !self.can_coerce_to(d, m) {
+                        out.push(d);
+                        continue;
+                    }
+                }
+            }
+            if m.signature().is_none() {
+                out.push(m);
+                continue;
+            }
+            let fits: Vec<Ty> = all
+                .iter()
+                .copied()
+                .filter(|d| d.signature().is_some() && self.can_coerce_to(m, *d))
+                .collect();
+            match fits[..] {
+                [d] => out.push(d),
+                _ => return None,
+            }
+        }
+        Some(Ty::union(out)).filter(|n| *n != declared)
+    }
+
+    /// The interface types a checked cast to `to` tests for (also as
+    /// elements, or with `null` / `undefined`) are accessed dynamically.
+    pub(crate) fn register_cast_target(&mut self, to: Ty) {
+        self.register_cast_target_in(to, &mut Vec::new());
+    }
+
+    /// [`Self::register_cast_target`]; `seen` the array types entered (a
+    /// recursive type's, `type R = (T | R)[]`, once).
+    fn register_cast_target_in(&mut self, to: Ty, seen: &mut Vec<Ty>) {
+        let t = to.non_null();
+        if t.is_union() {
+            for m in t.members() {
+                self.register_cast_target_in(m, seen);
+            }
+            return;
+        }
+        if t.is_dynamic() {
+            return;
+        }
+        if let Some(e) = t.elem() {
+            if !seen.contains(&t) {
+                seen.push(t);
+                self.register_cast_target_in(e, seen);
+            }
+        } else if let (Some(elems), None) = (t.tuple_fields(), t.tuple_array()) {
+            // A tuple stored as an object: an array converts into a new one
+            // of its class.
+            let order: Vec<String> = (0..elems.len()).map(|i| i.to_string()).collect();
+            self.shape_class(t, &order);
+            for e in elems {
+                self.register_cast_target_in(e, seen);
+            }
+        } else if t.is_structural() && self.class_index(t).is_none() {
+            self.iface_id(t);
+        }
+    }
+
     /// Gives `e` (whose static type is a union, or nullable) the narrowed
     /// type `to`.
+    /// `undefined` in the representation of `t`: the value of a variable
+    /// declared without one (`let x: number;`). The extension types, which
+    /// cannot hold it, get their zero.
+    pub(crate) fn missing_value(&mut self, t: Ty, span: Span) -> hir::Expr {
+        if t.is_reference() || !t.holds_missing() {
+            return crate::zero_value(t, span);
+        }
+        let undefined = mk(
+            ExprKind::Const(hir::Const::Undefined),
+            Ty::union([t, Ty::Undefined]),
+            span,
+        );
+        self.narrow_expr(undefined, t)
+    }
+
     pub(crate) fn narrow_expr(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
         if e.ty == to || to == Ty::Error {
             return e;
         }
         let span = e.span;
-        if e.ty.is_dynamic() && !to.is_dynamic() {
+        if e.ty.is_dynamic() && !to.is_dynamic() && to != Ty::Never {
+            self.register_cast_target(to);
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
-        if !to.is_union() && !to.is_nullish() && is_boxed_in_union(to) && e.ty.is_union() {
+        // (Narrowed to nothing: the code is unreachable, there is nothing to
+        // unbox; see `coerce` for its uses.)
+        if !to.is_union()
+            && to != Ty::Never
+            && !to.is_nullish()
+            && to != Ty::Void
+            && is_boxed_in_union(to)
+            && e.ty.is_union()
+        {
             return mk(ExprKind::UnboxValue(Box::new(e)), to, span);
         }
         let mut e = e;
@@ -150,6 +304,34 @@ impl Checker<'_> {
     /// change (fields and module variables), unlike locals. Removing
     /// `null` / `undefined` is a `!`; other narrowing a checked cast.
     pub(crate) fn narrow_checked(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
+        // (`any` as `void`: evaluated, its value dropped, as TypeScript
+        // allows: an overload returning `void` of an implementation
+        // returning `any`.)
+        if e.ty == Ty::Any && to == Ty::Void {
+            let span = e.span;
+            return crate::expr::mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(e)],
+                    value: Box::new(crate::expr::mk(
+                        ExprKind::Const(hir::Const::Undefined),
+                        Ty::Undefined,
+                        span,
+                    )),
+                },
+                Ty::Undefined,
+                span,
+            );
+        }
+        // (`unknown` to a type a value cannot be tested for, as `as` reports.)
+        if e.ty.is_dynamic() && !to.is_dynamic() && to != Ty::Error && !self.castable(to) {
+            let span = e.span;
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!("cannot convert `{}` to `{to}`", e.ty),
+                span,
+            );
+            return crate::expr::error_expr(span);
+        }
         if e.ty == to || to == Ty::Error || e.ty.is_dynamic() {
             return self.narrow_expr(e, to);
         }
@@ -159,6 +341,7 @@ impl Checker<'_> {
             return self.narrow_expr(mk(ExprKind::NonNull(Box::new(e)), ty, span), to);
         }
         if e.ty.is_reference() && self.castable(to) {
+            self.register_cast_target(to);
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
         self.narrow_expr(e, to)
@@ -196,7 +379,28 @@ impl Checker<'_> {
 
     pub(crate) fn apply_facts(&self, ctx: &mut FnCtx, facts: &Facts) {
         for (k, t) in facts {
+            if matches!(k, NKey::Field(..) | NKey::Global(_)) {
+                ctx.fresh.insert(k.clone(), ctx.effects);
+            }
             ctx.narrow.insert(k.clone(), *t);
+        }
+    }
+
+    /// A read of path `key` narrowed to `to`: checked at run time (a call
+    /// may have changed the field or module variable since the test),
+    /// unless nothing that could change it was checked since (see
+    /// `FnCtx::fresh`).
+    pub(crate) fn narrow_path_read(
+        &mut self,
+        ctx: &FnCtx,
+        key: &NKey,
+        e: hir::Expr,
+        to: Ty,
+    ) -> hir::Expr {
+        if ctx.fresh.get(key) == Some(&ctx.effects) {
+            self.narrow_expr(e, to)
+        } else {
+            self.narrow_checked(e, to)
         }
     }
 
@@ -232,7 +436,7 @@ impl Checker<'_> {
         match (a, b) {
             (Some(a), None) => a,
             (None, Some(b)) => b,
-            (None, None) => HashMap::new(),
+            (None, None) => HashMap::default(),
             (Some(a), Some(b)) => {
                 let unassigned: Vec<(NKey, Ty)> = a
                     .iter()
@@ -255,6 +459,68 @@ impl Checker<'_> {
 
     // ----- conditions -----
 
+    /// How to tell apart at run time the members of the union of object
+    /// types that variable `x` holds: each member's test (`None` for the
+    /// last, which it is when it is no other) and the facts when it holds.
+    /// By a discriminant (`x.tag === "path"`, see `discriminated_members`),
+    /// or else by whether its value is one of each member's object type
+    /// (members with more properties first, so `{ a; b }` is not taken
+    /// for `{ a }`).
+    pub(crate) fn member_split(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: &ast::Expr,
+    ) -> Option<Vec<(Option<hir::Expr>, Facts)>> {
+        let (key, ty) = self.path_of(ctx, x)?;
+        let members = ty.members();
+        if members.len() < 2 {
+            return None;
+        }
+        let mut out = Vec::new();
+        if let Some((name, split)) = self.discriminated_members(ty) {
+            let n = split.len();
+            for (i, (m, values)) in split.into_iter().enumerate() {
+                let test = (i + 1 < n).then(|| {
+                    let t = Self::discriminant_test(x, &name, &values);
+                    self.check_expr(ctx, &t, Some(Ty::Bool))
+                });
+                out.push((test, vec![(key.clone(), m)]));
+            }
+            return Some(out);
+        }
+        if members
+            .iter()
+            .any(|m| !m.is_structural() || m.elem().is_some() || m.dict_value().is_some())
+        {
+            return None;
+        }
+        let mut sized = Vec::new();
+        for m in members {
+            let n = self.fields_of(m)?.len();
+            sized.push((m, n));
+        }
+        sized.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let n = sized.len();
+        for (i, (m, _)) in sized.into_iter().enumerate() {
+            let test = if i + 1 < n {
+                let id = self.iface_id(m);
+                let v = self.check_expr(ctx, x, None);
+                Some(crate::expr::mk(
+                    hir::ExprKind::TypeTest {
+                        expr: Box::new(v),
+                        test: hir::TypeTest::Iface(id),
+                    },
+                    Ty::Bool,
+                    x.span,
+                ))
+            } else {
+                None
+            };
+            out.push((test, vec![(key.clone(), m)]));
+        }
+        Some(out)
+    }
+
     /// The path an expression denotes, with its current (narrowed) type.
     pub(crate) fn path_of(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<(NKey, Ty)> {
         match &e.kind {
@@ -264,7 +530,10 @@ impl Checker<'_> {
                 op: None, target, ..
             } => match &target.kind {
                 ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
-                    Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
+                    Binding::Local { id: l, .. }
+                        if !ctx.locals[l.0 as usize].boxed
+                            || !ctx.closure_assigned.contains(&id.name) =>
+                    {
                         Some((NKey::Local(l), ctx.locals[l.0 as usize].ty))
                     }
                     Binding::Global { id: g, .. } => {
@@ -275,14 +544,17 @@ impl Checker<'_> {
                 _ => None,
             },
             ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
-                Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
+                // (A boxed variable closures assign is read with a check,
+                // see `ident`.)
+                Binding::Local { id: l, .. } => {
                     let key = NKey::Local(l);
                     let ty = self
                         .narrowed(ctx, &key)
                         .unwrap_or(ctx.locals[l.0 as usize].ty);
                     Some((key, ty))
                 }
-                Binding::Captured(i) if !ctx.captures[i as usize].boxed => {
+                // (Boxed: read with a check, see `read_capture`.)
+                Binding::Captured(i) => {
                     let key = NKey::Capture(i);
                     let ty = self
                         .narrowed(ctx, &key)
@@ -345,6 +617,33 @@ impl Checker<'_> {
                 let ty = self.narrowed(ctx, &key).unwrap_or(field_ty);
                 Some((key, ty))
             }
+            // A tuple element by a constant index (`r[0]`): as a field.
+            ast::ExprKind::Index {
+                object,
+                index,
+                optional: false,
+            } => {
+                let ast::ExprKind::Number { value, .. } = &index.kind else {
+                    return None;
+                };
+                if value.fract() != 0.0 || *value < 0.0 {
+                    return None;
+                }
+                let (_, owner) = self.path_of(ctx, object)?;
+                crate::typeops::tuple_elems(owner)?;
+                let member = ast::Expr {
+                    kind: ast::ExprKind::Member {
+                        object: object.clone(),
+                        property: ast::Ident {
+                            name: (*value as u64).to_string(),
+                            span: index.span,
+                        },
+                        optional: false,
+                    },
+                    span: e.span,
+                };
+                self.path_of(ctx, &member)
+            }
             _ => None,
         }
     }
@@ -352,6 +651,23 @@ impl Checker<'_> {
     /// Facts that hold when `cond` is true and when it is false.
     pub(crate) fn cond_facts(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
         use ast::ExprKind as E;
+        // `(x = e)` tests `x` once assigned (`while ((m = re.exec(s)))`):
+        // what was known of `x` before does not hold (`else if ((m = ...))`).
+        let assigned = !std::ptr::eq(assigned_var(cond), cond);
+        let cond = assigned_var(cond);
+        if assigned {
+            if let ast::ExprKind::Ident(id) = &cond.kind {
+                match self.lookup(ctx, &id.name) {
+                    Some(Binding::Local { id, .. }) => {
+                        ctx.narrow.remove(&NKey::Local(id));
+                    }
+                    Some(Binding::Global { id, .. }) => {
+                        ctx.narrow.remove(&NKey::Global(id));
+                    }
+                    _ => {}
+                }
+            }
+        }
         match &cond.kind {
             E::Unary {
                 op: ast::UnaryOp::Not,
@@ -377,14 +693,24 @@ impl Checker<'_> {
                 lhs,
                 rhs,
             } => {
-                let (_, f1) = self.cond_facts(ctx, lhs);
+                let (t1, f1) = self.cond_facts(ctx, lhs);
                 let saved = ctx.narrow.clone();
                 self.apply_facts(ctx, &f1);
-                let (_, f2) = self.cond_facts(ctx, rhs);
+                let (t2, f2) = self.cond_facts(ctx, rhs);
                 ctx.narrow = saved;
-                (Vec::new(), f1.into_iter().chain(f2).collect())
+                // True: what either side gives a path (`k === "a" || k ===
+                // "b"`: `"a" | "b"`), for paths both narrow.
+                let t: Facts = t1
+                    .iter()
+                    .filter_map(|(k, a)| {
+                        let (_, b) = t2.iter().rev().find(|(k2, _)| k2 == k)?;
+                        Some((k.clone(), Ty::union([*a, *b])))
+                    })
+                    .collect();
+                (t, f1.into_iter().chain(f2).collect())
             }
             E::Binary { op, lhs, rhs } if op.is_equality() => {
+                let (lhs, rhs) = (assigned_var(lhs), assigned_var(rhs));
                 let loose = op.strict() != *op;
                 let eq = op.strict() == ast::BinaryOp::Eq;
                 let facts = if let Some(lit) = nullish_literal(rhs) {
@@ -409,10 +735,26 @@ impl Checker<'_> {
                 ) = (&lhs.kind, &rhs.kind)
                 {
                     self.typeof_facts(ctx, expr, s)
-                } else if let Some(f) = self.discriminant_facts(ctx, lhs, rhs) {
-                    f
                 } else {
-                    self.discriminant_facts(ctx, rhs, lhs).unwrap_or_default()
+                    let lit = match self.literal_facts(ctx, lhs, rhs) {
+                        Some(f) => Some(f),
+                        None => self.literal_facts(ctx, rhs, lhs),
+                    };
+                    let disc = match self.discriminant_facts(ctx, lhs, rhs) {
+                        Some(f) => Some(f),
+                        None => self.discriminant_facts(ctx, rhs, lhs),
+                    };
+                    match (lit, disc) {
+                        // (`x.kind === "b"` on a member `x` left by
+                        // narrowing: the field's facts and `x`'s.)
+                        (Some(mut l), Some(d)) => {
+                            l.0.extend(d.0);
+                            l.1.extend(d.1);
+                            l
+                        }
+                        (Some(f), None) | (None, Some(f)) => f,
+                        (None, None) => Default::default(),
+                    }
                 };
                 if eq {
                     facts
@@ -431,39 +773,24 @@ impl Checker<'_> {
                 let matched: Vec<Ty> = ty
                     .members()
                     .into_iter()
-                    .filter(|m| self.class_index(*m).is_some_and(|k| self.is_subclass(k, c)))
+                    .filter(|m| {
+                        self.class_index(*m)
+                            .is_some_and(|k| self.is_instance_of(k, c))
+                    })
                     .collect();
-                let t = if matched.is_empty() {
+                // (No instantiation of a generic class among the members:
+                // never, as in TypeScript.)
+                let t = if matched.is_empty()
+                    && !self.classes[c].type_params.is_empty()
+                    && !ty.is_dynamic()
+                {
+                    Ty::Never
+                } else if matched.is_empty() {
                     class_ty
                 } else {
                     Ty::union(matched.clone())
                 };
                 let f = ty.without(Ty::union(matched));
-                (vec![(key.clone(), t)], vec![(key, f)])
-            }
-            // `Array.isArray(x)`.
-            E::Call { callee, args, .. }
-                if args.len() == 1
-                    && matches!(&callee.kind, E::Member { object, property, optional: false }
-                        if property.name == "isArray"
-                            && self.builtin_object(ctx, object) == Some("Array")) =>
-            {
-                let Some((key, ty)) = self.path_of(ctx, &args[0]) else {
-                    return (Vec::new(), Vec::new());
-                };
-                if ty.is_dynamic() || ty == Ty::Unknown {
-                    return (vec![(key, Ty::array(Ty::Any))], Vec::new());
-                }
-                let matched: Vec<Ty> = ty
-                    .members()
-                    .into_iter()
-                    .filter(|m| m.elem().is_some() || crate::typeops::tuple_elems(*m).is_some())
-                    .collect();
-                if matched.is_empty() {
-                    return (Vec::new(), Vec::new());
-                }
-                let t = Ty::union(matched);
-                let f = ty.without(t);
                 (vec![(key.clone(), t)], vec![(key, f)])
             }
             // `"prop" in x` narrowing on union types.
@@ -478,6 +805,16 @@ impl Checker<'_> {
                 let Some((key, ty)) = self.path_of(ctx, rhs) else {
                     return (Vec::new(), Vec::new());
                 };
+                // A class instance with a property its class does not
+                // declare: `C & { prop: unknown }`, as in TypeScript.
+                if !ty.is_union()
+                    && self.class_index(ty).is_some()
+                    && self.type_has_prop(ty, prop) == PropPresence::Never
+                {
+                    let (base, mut extra) = ty.ext_parts().unwrap_or((ty, Vec::new()));
+                    extra.push((prop.clone(), Ty::Unknown));
+                    return (vec![(key, Ty::ext(base, extra))], Vec::new());
+                }
                 if !ty.is_union() {
                     return (Vec::new(), Vec::new());
                 }
@@ -521,7 +858,9 @@ impl Checker<'_> {
                 if pred.asserts {
                     return (Vec::new(), Vec::new());
                 }
-                let Some(pred_ty) = pred.target else {
+                // (A predicate type that does not resolve, as `__ArrayPart<T>`
+                // for an `any` argument, narrows nothing: `any` stays.)
+                let Some(pred_ty) = pred.target.filter(|t| *t != Ty::Error) else {
                     return (Vec::new(), Vec::new());
                 };
                 let target_expr = if pred.param_index == usize::MAX {
@@ -546,12 +885,124 @@ impl Checker<'_> {
                     } else {
                         Vec::new()
                     }
+                } else if pred_ty == cur_ty && cur_ty != Ty::Unknown && cur_ty != Ty::Any {
+                    // The whole type passes the test (in a generic
+                    // instance): the false branch is unreachable.
+                    vec![(key, Ty::Never)]
                 } else {
                     Vec::new()
                 };
                 (t, f)
             }
-            E::Ident(_) | E::Member { .. } => {
+            E::Chain(x) => {
+                // `if (o?.p)`: the objects of the `?.` links are not `null`
+                // / `undefined` (innermost first), and the chain is then
+                // tested as a plain one (`o.p`), as in TypeScript.
+                let mut plain = (**x).clone();
+                let mut objects = Vec::new();
+                let mut link = &mut plain;
+                while let Some((object, flag)) = chain_link_mut(link) {
+                    if let Some(f) = flag {
+                        if *f {
+                            *f = false;
+                            objects.push(object.clone());
+                        }
+                    }
+                    link = object;
+                }
+                // (Objects were cloned before the inner flags were
+                // cleared: clear them in the clones too.)
+                for o in &mut objects {
+                    let mut l = o;
+                    while let Some((object, flag)) = chain_link_mut(l) {
+                        if let Some(f) = flag {
+                            *f = false;
+                        }
+                        l = object;
+                    }
+                }
+                let saved = ctx.narrow.clone();
+                let mut facts = Vec::new();
+                for o in objects.iter().rev() {
+                    if let Some((key, ty)) = self.path_of(ctx, o) {
+                        if ty.is_nullable() {
+                            let f = vec![(key, ty.non_null())];
+                            self.apply_facts(ctx, &f);
+                            facts.extend(f);
+                        }
+                    }
+                }
+                let (t, _) = self.cond_facts(ctx, &plain);
+                ctx.narrow = saved;
+                facts.extend(t);
+                (facts, Vec::new())
+            }
+            E::Ident(_)
+            | E::Member { .. }
+            | E::Index {
+                optional: false, ..
+            } => {
+                // `const ok = x !== null && ...; if (ok)`: the facts of the
+                // condition `ok` holds, for the `const` locals it narrows (as
+                // TypeScript's aliased conditions, up to 5 deep).
+                let mut aliased = (Vec::new(), Vec::new());
+                if let E::Ident(id) = &cond.kind {
+                    if let Some(Binding::Local {
+                        id: l,
+                        mutable: false,
+                    }) = self.lookup(ctx, &id.name)
+                    {
+                        if let Some(init) = ctx.cond_aliases.get(&l).cloned() {
+                            if self.alias_depth < 5 {
+                                self.alias_depth += 1;
+                                let (t, f) = self.cond_facts(ctx, &init);
+                                self.alias_depth -= 1;
+                                // (`const` locals, and others the function
+                                // never assigns: parameters.)
+                                let stable = |facts: Facts, ctx: &FnCtx| -> Facts {
+                                    facts
+                                        .into_iter()
+                                        .filter(|(k, _)| match k {
+                                            NKey::Local(x) => ctx.scopes.iter().any(|s| {
+                                                s.iter().any(|(n, b)| match b {
+                                                    Binding::Local { id, mutable } if id == x => {
+                                                        !mutable
+                                                            || ctx
+                                                                .assigned_names
+                                                                .as_ref()
+                                                                .is_some_and(|a| {
+                                                                    !a.contains(n)
+                                                                        && !ctx
+                                                                            .closure_assigned
+                                                                            .contains(n)
+                                                                })
+                                                    }
+                                                    _ => false,
+                                                })
+                                            }),
+                                            _ => false,
+                                        })
+                                        .collect()
+                                };
+                                aliased = (stable(t, ctx), stable(f, ctx));
+                            }
+                        }
+                    }
+                }
+                let (mut t, mut f) = self.cond_facts_path(ctx, cond);
+                t.extend(aliased.0);
+                f.extend(aliased.1);
+                (t, f)
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// The facts of testing a path (`if (x)`, `if (x.done)`).
+    fn cond_facts_path(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
+        use ast::ExprKind as E;
+        {
+            {
                 // `if (x.done)` / `if (!x.done)` on a boolean-discriminated
                 // union.
                 if let E::Member {
@@ -586,29 +1037,66 @@ impl Checker<'_> {
                 let Some((key, ty)) = self.path_of(ctx, cond) else {
                     return (Vec::new(), Vec::new());
                 };
-                if ty.is_nullable() && !ty.non_null().members().iter().any(|m| is_falsy_able(*m)) {
-                    (
-                        vec![(key.clone(), ty.non_null())],
-                        vec![(key, ty.nullish_part())],
-                    )
-                } else if ty.is_nullable() {
-                    (vec![(key, ty.non_null())], Vec::new())
-                } else {
-                    (Vec::new(), Vec::new())
+                // (Literal members always falsy, `false`, `0`, `""`, are not
+                // in the true branch; as in TypeScript.)
+                let inner = ty.non_null().members();
+                let falsy_lits: Vec<Ty> = inner
+                    .iter()
+                    .copied()
+                    .filter(|m| m.literals().is_some_and(|(_, vs)| vs.iter().all(lit_falsy)))
+                    .collect();
+                if !ty.is_nullable() && falsy_lits.is_empty() {
+                    return (Vec::new(), Vec::new());
                 }
+                let truthy = Ty::union(inner.iter().copied().filter(|m| !falsy_lits.contains(m)));
+                let maybe_falsy = inner.iter().any(|m| {
+                    is_falsy_able(*m)
+                        || m.literals().is_some_and(|(_, vs)| {
+                            vs.iter().any(lit_falsy) && !falsy_lits.contains(m)
+                        })
+                });
+                let falsy = Ty::union(
+                    ty.nullish_part()
+                        .members()
+                        .into_iter()
+                        .filter(|m| m.is_nullish())
+                        .chain(falsy_lits.iter().copied()),
+                );
+                (
+                    vec![(key.clone(), truthy)],
+                    if maybe_falsy {
+                        Vec::new()
+                    } else {
+                        vec![(key, falsy)]
+                    },
+                )
             }
-            _ => (Vec::new(), Vec::new()),
         }
     }
 
     /// Whether a single (non-union) type has property or method `prop`.
     pub(crate) fn type_has_prop(&mut self, ty: Ty, prop: &str) -> PropPresence {
-        if ty == Ty::Any || ty == Ty::Unknown || ty.dict_value().is_some() {
+        if ty.is_dynamic() || ty.dict_value().is_some() {
             return PropPresence::Maybe;
+        }
+        if let Some((_, extra)) = ty.ext_parts() {
+            if let Some((_, t)) = extra.iter().find(|f| f.0 == prop) {
+                return if t.has_member(Ty::Undefined) {
+                    PropPresence::Maybe
+                } else {
+                    PropPresence::Always
+                };
+            }
         }
         if let Some(c) = self.class_index(ty) {
             if self.classes[c].field(prop).is_some()
                 || self.classes[c].method(prop).is_some()
+                || self.classes[c]
+                    .method(&crate::accessor::getter(prop))
+                    .is_some()
+                || self.classes[c]
+                    .method(&crate::accessor::setter(prop))
+                    .is_some()
                 || self.classes[c]
                     .generic_methods
                     .iter()
@@ -619,7 +1107,12 @@ impl Checker<'_> {
             return PropPresence::Never;
         }
         if let Some(m) = self.members_of(ty) {
-            if m.methods.iter().any(|f| f.0 == prop) || m.generic.iter().any(|f| f.0 == prop) {
+            let (g, s) = (crate::accessor::getter(prop), crate::accessor::setter(prop));
+            if m.methods
+                .iter()
+                .any(|f| f.0 == prop || f.0 == g || f.0 == s)
+                || m.generic.iter().any(|f| f.0 == prop)
+            {
                 return PropPresence::Always;
             }
             if let Some((_, fty, _)) = m.fields.iter().find(|f| f.0 == prop) {
@@ -632,6 +1125,79 @@ impl Checker<'_> {
             return PropPresence::Never;
         }
         PropPresence::Never
+    }
+
+    /// The type predicate `x is T` TypeScript (5.5) infers for `lam`, of
+    /// parameter types `params`: without a return type, its value one
+    /// expression (`(r) => r.name === "demo"`) true exactly when parameter
+    /// `x` is a `T` (narrowed to `T` when true and to the rest of its type
+    /// when false). The parameter's index and `T`.
+    pub(crate) fn inferred_predicate(
+        &mut self,
+        ctx: &mut FnCtx,
+        lam: &ast::Lambda,
+        params: &[Ty],
+    ) -> Option<(usize, Ty)> {
+        if lam.ret.is_some() || lam.is_async || lam.is_generator {
+            return None;
+        }
+        let body = match &lam.body {
+            ast::LambdaBody::Expr(e) => &**e,
+            ast::LambdaBody::Block(b) => match &b.stmts[..] {
+                [ast::Stmt {
+                    kind: ast::StmtKind::Return(Some(e)),
+                    ..
+                }] => e,
+                _ => return None,
+            },
+        };
+        for (i, p) in lam.params.iter().enumerate() {
+            let Some(&pt) = params.get(i) else {
+                break;
+            };
+            if p.rest || p.pattern.is_some() || p.default.is_some() || p.optional || pt == Ty::Error
+            {
+                continue;
+            }
+            let name = p.name.clone();
+            let mut found = None;
+            self.probe(ctx, None, |this, ctx| {
+                ctx.scopes.push(HashMap::default());
+                let local = ctx.add_local(&name.name, pt);
+                this.declare_local(
+                    ctx,
+                    &name,
+                    Binding::Local {
+                        id: local,
+                        mutable: false,
+                    },
+                );
+                let (t, f) = this.cond_facts(ctx, body);
+                let of = |facts: &Facts| {
+                    facts
+                        .iter()
+                        .find(|(k, _)| *k == NKey::Local(local))
+                        .map(|(_, t)| *t)
+                };
+                if let (Some(yes), Some(no)) = (of(&t), of(&f)) {
+                    // (Exactly: the rest when false.)
+                    let all = pt.members();
+                    let (ym, nm) = (yes.members(), no.members());
+                    let exact = yes != pt
+                        && yes != Ty::Never
+                        && ym.iter().all(|m| all.contains(m))
+                        && all.iter().all(|m| ym.contains(m) != nm.contains(m));
+                    if exact {
+                        found = Some(yes);
+                    }
+                }
+                ctx.scopes.pop();
+            });
+            if let Some(t) = found {
+                return Some((i, t));
+            }
+        }
+        None
     }
 
     /// Resolves a `TypeExpr::Predicate` return type against `params`.
@@ -689,18 +1255,17 @@ impl Checker<'_> {
                         if !matches!(decl.ret, Some(ast::TypeExpr::Predicate(_))) {
                             return None;
                         }
-                        let mut probe = self.probe_diagnostics();
                         let sig = crate::generics::GenericSig {
-                            name: &decl.name.name,
                             type_params: &decl.type_params,
                             params: &decl.params,
                             ret: decl.ret.as_ref(),
                             outer: Vec::new(),
+                            ns: self.item_ns(item),
                         };
-                        let inst = self
-                            .infer_call(ctx, &sig, type_args, args, span)
-                            .and_then(|(tys, _)| self.instantiate_fn(fid, tys, span));
-                        self.restore_diagnostics(&mut probe);
+                        let (inst, _) = self.speculate(|c| {
+                            c.infer_call(ctx, &sig, type_args, args, span)
+                                .and_then(|(tys, _)| c.instantiate_fn(fid, tys, span))
+                        });
                         return inst.and_then(|f| self.predicates.get(&f).cloned());
                     }
                     self.predicates.get(&fid).cloned()
@@ -714,6 +1279,20 @@ impl Checker<'_> {
                 property,
                 optional: false,
             } => {
+                // A function of a namespace (`Array.isArray`).
+                if let ast::ExprKind::Ident(ns) = &object.kind {
+                    let dotted = format!("{}.{}", ns.name, property.name);
+                    if let Some(Binding::Func(_)) = self.resolve_name(ctx, &dotted) {
+                        let e = ast::Expr {
+                            kind: ast::ExprKind::Ident(ast::Ident {
+                                name: dotted,
+                                span: callee.span,
+                            }),
+                            span: callee.span,
+                        };
+                        return self.resolve_call_predicate(ctx, &e, type_args, args, span);
+                    }
+                }
                 if let ast::ExprKind::Ident(cls_id) = &object.kind {
                     if let Some(Binding::Class(c)) = self.lookup(ctx, &cls_id.name) {
                         if let Some(crate::class::StaticMember::Method { func, .. }) =
@@ -723,9 +1302,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                let mut probe = self.probe_diagnostics();
-                let obj_ty = self.check_expr(ctx, object, None).ty;
-                self.restore_diagnostics(&mut probe);
+                let (obj_ty, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
                 if let Some(c) = self.class_index(obj_ty) {
                     if let Some(m) = self.classes[c].method(&property.name) {
                         let func = m.func;
@@ -765,6 +1342,7 @@ impl Checker<'_> {
             return;
         };
         match pred.target {
+            Some(Ty::Error) => {}
             Some(pred_ty) => {
                 if let Some((key, _)) = self.path_of(ctx, arg) {
                     self.apply_facts(ctx, &vec![(key, pred_ty)]);
@@ -815,6 +1393,39 @@ impl Checker<'_> {
         }
     }
 
+    /// `x === "up"` where `x` has literal types (`"up" | "down"`): the
+    /// facts when equal and when not.
+    pub(crate) fn literal_facts(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        value: &ast::Expr,
+    ) -> Option<(Facts, Facts)> {
+        let lit = match self.const_of(ctx, value)? {
+            hir::Const::Str(s) => hir::Lit::Str(s),
+            hir::Const::F64(x) => hir::Lit::num(x),
+            hir::Const::Bool(b) => hir::Lit::Bool(b),
+            _ => return None,
+        };
+        let (key, ty) = self.path_of(ctx, e)?;
+        let base = lit.base();
+        let members = ty.members();
+        let one = Ty::lit(lit.clone());
+        let Some(set) = members
+            .iter()
+            .find_map(|m| m.literals().filter(|(b, _)| *b == base))
+        else {
+            // `s === "linux"` on a `string`: the literal when equal (as in
+            // TypeScript); unchanged otherwise.
+            return members
+                .contains(&base)
+                .then(|| (vec![(key.clone(), one)], vec![(key, ty)]));
+        };
+        let yes = if set.1.contains(&lit) { one } else { Ty::Never };
+        let no = without_lits(ty, &[lit]);
+        Some((vec![(key.clone(), yes)], vec![(key, no)]))
+    }
+
     /// `x.kind === "circle"` on a discriminated union `x`: the facts when
     /// equal and when not.
     pub(crate) fn discriminant_facts(
@@ -823,21 +1434,52 @@ impl Checker<'_> {
         member: &ast::Expr,
         value: &ast::Expr,
     ) -> Option<(Facts, Facts)> {
-        let ast::ExprKind::Member {
-            object,
-            property,
-            optional: false,
-        } = &member.kind
-        else {
-            return None;
+        // (`x?.kind === "a"`: `x` is not null when equal, as in TypeScript.)
+        let (object, property, chained) = match &member.kind {
+            ast::ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } => (object, property, false),
+            ast::ExprKind::Chain(inner) => match &inner.kind {
+                ast::ExprKind::Member {
+                    object,
+                    property,
+                    optional: true,
+                } => (object, property, true),
+                _ => return None,
+            },
+            _ => return None,
         };
         let c = self.const_of(ctx, value)?;
-        let (key, ty) = self.path_of(ctx, object)?;
-        if !ty.is_union() {
+        if chained && matches!(c, hir::Const::Null | hir::Const::Undefined) {
             return None;
         }
+        let (key, ty) = self.path_of(ctx, object)?;
+        let nullish = ty.nullish_part();
+        let ty = if chained { ty.non_null() } else { ty };
+        if !ty.is_union() {
+            // (Equal: not null. Unequal for the one value a member left by
+            // narrowing has: `never`.)
+            let no = match self.discriminate_out(ty, &property.name, &c) {
+                Some(Ty::Never) if !chained => vec![(key.clone(), Ty::Never)],
+                _ => Vec::new(),
+            };
+            let yes = if chained && ty != Ty::Never {
+                vec![(key, ty)]
+            } else {
+                Vec::new()
+            };
+            return (!yes.is_empty() || !no.is_empty()).then_some((yes, no));
+        }
         let yes = self.discriminate(ty, &property.name, &c, true);
-        let no = self.discriminate(ty, &property.name, &c, false);
+        let no = self.discriminate(ty, &property.name, &c, false).map(|t| {
+            if chained {
+                Ty::union([t, nullish])
+            } else {
+                t
+            }
+        });
         if yes.is_none() && no.is_none() {
             return None;
         }
@@ -891,13 +1533,20 @@ impl Checker<'_> {
             };
             return (vec![(key, t)], Vec::new());
         }
+        if tag == "string" && self.holds_strings(ty) {
+            // An interface value that may be a string.
+            return (vec![(key, Ty::Str)], Vec::new());
+        }
         let matched: Vec<Ty> = ty
             .members()
             .into_iter()
             .filter(|m| self.typeof_tag_of(*m) == tag)
             .collect();
         if matched.is_empty() {
-            return (Vec::new(), Vec::new());
+            // No member has this tag: the value is `never` there (as in
+            // TypeScript; e.g. `typeof x === "number"` in an instance of a
+            // generic function with `x: string`).
+            return (vec![(key, Ty::Never)], Vec::new());
         }
         let t = Ty::union(matched.clone());
         let f = ty.without(t);
@@ -906,10 +1555,32 @@ impl Checker<'_> {
 
     // ----- expressions -----
 
+    /// Whether values of interface type `t` may be strings (which
+    /// implement interfaces with the methods of their prototype).
+    pub(crate) fn holds_strings(&mut self, t: Ty) -> bool {
+        t.is_structural() && self.structural_mismatch(Ty::Str, t) == Some(None)
+    }
+
     /// `typeof` tag for a non-union type (including constructor types, which
     /// are `"function"` in JavaScript).
     pub(crate) fn typeof_tag_of(&self, t: Ty) -> &'static str {
         if self.is_ctor_type(t) {
+            return "function";
+        }
+        // The prelude's classes for the `bigint` and `symbol` primitives.
+        if self.is_bigint(t) {
+            return "bigint";
+        }
+        if matches!(self.prelude_get("__symbol").as_ref(),
+            Some(Binding::Class(c)) if self.classes[*c].ty == t)
+        {
+            return "symbol";
+        }
+        // A function with properties.
+        if self
+            .class_index(t)
+            .is_some_and(|c| self.classes[c].field(ast::CALL_MEMBER).is_some())
+        {
             return "function";
         }
         typeof_tag(t)
@@ -932,7 +1603,9 @@ impl Checker<'_> {
         let loose = op.strict() != op;
         let equal = op.strict() == ast::BinaryOp::Eq;
         let matches = |t: Ty| if loose { t.is_nullish() } else { t == lit };
-        if x.ty.is_dynamic() || x.ty.members().into_iter().any(matches) {
+        // (A slot of a type without `null` / `undefined` may still hold
+        // them: tested at run time too.)
+        if x.ty.is_dynamic() || x.ty.holds_missing() || x.ty.members().into_iter().any(matches) {
             let test = match (loose, lit) {
                 (true, _) => TypeTest::Nullish,
                 (false, Ty::Null) => TypeTest::Null,
@@ -941,7 +1614,7 @@ impl Checker<'_> {
             return self.null_compare(x, test, equal, span);
         }
         // Decided by the type (TypeScript allows the comparison): a `void`
-        // result is `undefined`, other values are never null or undefined.
+        // result is `undefined`, integers are never null or undefined.
         let result = (x.ty == Ty::Void && matches(Ty::Undefined)) == equal;
         mk(
             ExprKind::Seq {
@@ -990,7 +1663,7 @@ impl Checker<'_> {
 
     /// `typeof e` as a string.
     pub(crate) fn type_of(&mut self, e: hir::Expr, span: Span) -> hir::Expr {
-        let symbol = matches!(self.module_scope.get("__symbol"),
+        let symbol = matches!(self.prelude_get("__symbol").as_ref(),
             Some(Binding::Class(c)) if self.classes[*c].ty == e.ty);
         if self.is_bigint(e.ty) || symbol {
             let tag = if symbol { "symbol" } else { "bigint" };
@@ -1007,7 +1680,9 @@ impl Checker<'_> {
                 span,
             );
         }
-        if e.ty.is_union() || e.ty.is_dynamic() {
+        // (A slot may hold `undefined` / `null` whatever its type.)
+        if e.ty.is_union() || e.ty.is_dynamic() || e.ty.holds_missing() || self.holds_strings(e.ty)
+        {
             return mk(ExprKind::TypeOf(Box::new(e)), Ty::Str, span);
         }
         let tag = self.typeof_tag_of(e.ty).to_string();
@@ -1045,13 +1720,18 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        // (A literal type of the left operand is kept where one is
+        // expected.)
+        self.keep_literals = crate::expr::wants_literal(expected);
         let l = self.check_maybe_missing(ctx, lhs, None);
+        self.keep_literals = false;
         if l.ty == Ty::Error {
             return crate::expr::error_expr(span);
         }
-        if !l.ty.is_nullable() {
-            // Never null: the right-hand side is not evaluated.
-            self.check_expr(ctx, rhs, None);
+        if !l.ty.is_nullable() && !l.ty.holds_missing() {
+            // Never null: the right-hand side is not evaluated (checked as a
+            // value of the left side's type: `(a[i] ??= []).push(x)`).
+            self.check_expr(ctx, rhs, expected.or(Some(l.ty)));
             return l;
         }
         let inner = l.ty.non_null();
@@ -1071,11 +1751,39 @@ impl Checker<'_> {
         }
         let mut stmts = Vec::new();
         let tmp = self.temp(ctx, l, &mut stmts);
-        let r = self.check_expr(ctx, rhs, expected.or(Some(inner)));
+        // (A literal default for a union of literals keeps its literal type:
+        // `tone ?? "faint"`, as in TypeScript.)
+        self.keep_literals = crate::expr::wants_literal(Some(inner));
+        // (An object literal not of the left side's type, `m ?? { control:
+        // false }` for `Modifiers | undefined` without `altGraph`: its own,
+        // the result their union, as TypeScript gives it no contextual type
+        // but the whole expression's.)
+        let own = expected.is_none() && matches!(rhs.kind, ast::ExprKind::Object(_)) && {
+            let keep = self.keep_literals;
+            let (_, d) = self.speculate(|c| c.check_expr(ctx, rhs, Some(inner)));
+            self.keep_literals = keep;
+            d.has_errors()
+        };
+        let r = if own {
+            self.check_expr(ctx, rhs, None)
+        } else {
+            self.check_expr(ctx, rhs, expected.or(Some(inner)))
+        };
         let present = self.narrow_expr(tmp.clone(), inner);
-        let (a, b, ty) = match self.unify_branches(present, r, span) {
-            Some(v) => v,
-            None => return crate::expr::error_expr(span),
+        // Both converting to the expected type: of that type (literal
+        // types kept, `s?.d ?? t.d` for `"a" | "b" | undefined`).
+        let to_expected = expected.filter(|&t| {
+            t != Ty::Error
+                && !t.is_dynamic()
+                && self.can_coerce_to(present.ty, t)
+                && self.can_coerce_to(r.ty, t)
+        });
+        let (a, b, ty) = match to_expected {
+            Some(t) if present.ty != r.ty => (self.coerce(present, t), self.coerce(r, t), t),
+            _ => match self.unify_branches(present, r, span) {
+                Some(v) => v,
+                None => return crate::expr::error_expr(span),
+            },
         };
         let test = self.null_compare(tmp, TypeTest::Nullish, true, span);
         mk(
@@ -1109,6 +1817,10 @@ impl Checker<'_> {
             Ok(v) => Some(v),
             Err(_) if at.is_value() && bt.is_value() => {
                 let u = Ty::union([at, bt]);
+                if u == Ty::Unknown || u == Ty::Any {
+                    let (a, b) = (self.coerce(a, u), self.coerce(b, u));
+                    return Some((a, b, u));
+                }
                 match (self.coerce_to_union(a, u), self.coerce_to_union(b, u)) {
                     (Ok(a), Ok(b)) => Some((a, b, u)),
                     _ => {
@@ -1145,6 +1857,8 @@ impl Checker<'_> {
         maybe_missing: bool,
     ) -> hir::Expr {
         let Some(depth) = innermost_optional(e) else {
+            // (The end of the chain keeps a literal type as the whole.)
+            self.keep_literals = self.literal_ctx;
             return if maybe_missing {
                 self.check_maybe_missing(ctx, e, expected)
             } else {
@@ -1188,7 +1902,15 @@ impl Checker<'_> {
             let (subject, optional) = chain_link_mut(link).expect("optional link");
             *subject = name;
             *optional.expect("optional link") = false;
-            let value = this.optional_chain(ctx, &rest, None, maybe_missing);
+            // (After `?.`, `undefined` is a result: a missing dictionary
+            // entry or element at the end gives it as in TypeScript.)
+            // (The rest has the expected type without `undefined`: `nodes?.
+            // map(...)` for `N[] | undefined` maps to `N`, as TypeScript's
+            // contextual type of the chain.)
+            let rest_expected = expected
+                .map(|t| t.flat().non_null())
+                .filter(|t| *t != Ty::Never && !t.is_dynamic());
+            let value = this.optional_chain(ctx, &rest, rest_expected, true);
             let ty = value.ty;
             mk(
                 ExprKind::Seq {
@@ -1211,23 +1933,45 @@ impl Checker<'_> {
         span: Span,
         access: impl FnOnce(&mut Self, &mut FnCtx, hir::Expr) -> hir::Expr,
     ) -> hir::Expr {
-        if !object.ty.is_nullable() {
+        // (A slot of a type without `null` / `undefined` may still hold
+        // them: the chain short-circuits then too, to `undefined` in the
+        // representation of the result, whose type stays as TypeScript's.)
+        let nullable = object.ty.is_nullable();
+        if !nullable && !object.ty.holds_missing() {
             return access(self, ctx, object);
         }
         let inner = object.ty.non_null();
         let mut stmts = Vec::new();
         let tmp = self.temp(ctx, object, &mut stmts);
         let present = self.narrow_expr(tmp.clone(), inner);
-        let value = access(self, ctx, present);
+        let mut value = access(self, ctx, present);
         if value.ty == Ty::Error {
             return value;
         }
+        if !nullable && value.ty.is_integer() && value.ty.widens_to(Ty::F64) {
+            // (An integer result such as `s.length` is a `number`, which
+            // can be `undefined`.)
+            value = self.coerce(value, Ty::F64);
+        }
         let result_ty = if value.ty == Ty::Void {
             Ty::Void
-        } else {
+        } else if nullable {
             Ty::union([value.ty, Ty::Undefined])
+        } else if value.ty.holds_missing() {
+            value.ty
+        } else {
+            // (An integer result cannot be `undefined`.)
+            let ty = value.ty;
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                ty,
+                span,
+            );
         };
-        let value = if result_ty == Ty::Void {
+        let value = if result_ty == Ty::Void || !nullable {
             value
         } else {
             match self.coerce_to_union(value, result_ty) {
@@ -1244,8 +1988,15 @@ impl Checker<'_> {
                 Ty::Void,
                 span,
             )
-        } else {
+        } else if nullable {
             mk(ExprKind::Const(hir::Const::Undefined), result_ty, span)
+        } else {
+            let undefined = mk(
+                ExprKind::Const(hir::Const::Undefined),
+                Ty::union([result_ty, Ty::Undefined]),
+                span,
+            );
+            self.narrow_expr(undefined, result_ty)
         };
         let test = self.null_compare(tmp, TypeTest::Nullish, true, span);
         mk(
@@ -1269,8 +2020,8 @@ impl Checker<'_> {
 
 /// Names (locals) and field names assigned anywhere in `stmts`.
 pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<String>) {
-    let mut locals = HashSet::new();
-    let mut fields = HashSet::new();
+    let mut locals = HashSet::default();
+    let mut fields = HashSet::default();
     fn target(t: &ast::Expr, locals: &mut HashSet<String>, fields: &mut HashSet<String>) {
         match &t.kind {
             ast::ExprKind::Ident(id) => {
@@ -1298,7 +2049,8 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             | E::Chain(x)
             | E::As { expr: x, .. }
             | E::Satisfies { expr: x, .. }
-            | E::ConstAssert(x) => expr(x, l, f),
+            | E::ConstAssert(x)
+            | E::Jsx(x, _) => expr(x, l, f),
             E::Binary { lhs, rhs, .. } | E::Logical { lhs, rhs, .. } => {
                 expr(lhs, l, f);
                 expr(rhs, l, f);
@@ -1333,6 +2085,10 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
                         }
                     }
                 }
+            }
+            E::Mapped { source, value, .. } => {
+                expr(source, l, f);
+                expr(value, l, f);
             }
             E::New { args, .. } => args.iter().for_each(|x| expr(x, l, f)),
             E::InstanceOf { expr: x, .. } | E::Spread(x) | E::Instantiation { expr: x, .. } => {
@@ -1443,11 +2199,44 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
 }
 
 /// The type of a `null` or `undefined` literal.
+/// `ty` without the literal values `lits` (`never` when nothing is left).
+pub(crate) fn without_lits(ty: Ty, lits: &[hir::Lit]) -> Ty {
+    let kept: Vec<Ty> = ty
+        .members()
+        .into_iter()
+        .filter_map(|m| match m.literals() {
+            Some((base, values)) => {
+                let rest: Vec<hir::Lit> =
+                    values.into_iter().filter(|l| !lits.contains(l)).collect();
+                (!rest.is_empty()).then(|| Ty::literal(base, rest))
+            }
+            None => Some(m),
+        })
+        .collect();
+    if kept.is_empty() {
+        Ty::Never
+    } else {
+        Ty::union(kept)
+    }
+}
+
 pub(crate) fn nullish_literal(e: &ast::Expr) -> Option<Ty> {
     match &e.kind {
         ast::ExprKind::Null => Some(Ty::Null),
         ast::ExprKind::Ident(id) if id.name == "undefined" => Some(Ty::Undefined),
         _ => None,
+    }
+}
+
+/// Whether a literal value is falsy (`false`, `0`, `""`).
+pub(crate) fn lit_falsy(v: &hir::Lit) -> bool {
+    match v {
+        hir::Lit::Bool(b) => !b,
+        hir::Lit::Num(bits) => {
+            let x = f64::from_bits(*bits);
+            x == 0.0 || x.is_nan()
+        }
+        hir::Lit::Str(s) => s.is_empty(),
     }
 }
 
@@ -1458,6 +2247,10 @@ fn is_falsy_able(t: Ty) -> bool {
 
 /// The result of `typeof` for a value of a (non-union) type.
 pub(crate) fn typeof_tag(t: Ty) -> &'static str {
+    // (A literal type: as its base, `"a"` is a string.)
+    if let Some((base, _)) = t.literals() {
+        return typeof_tag(base);
+    }
     if t.is_numeric() {
         return "number";
     }
@@ -1466,6 +2259,7 @@ pub(crate) fn typeof_tag(t: Ty) -> &'static str {
         TyKind::Bool => "boolean",
         TyKind::Str => "string",
         TyKind::Func(..) => "function",
+        TyKind::Object(fields) if fields.iter().any(|f| f.0 == ast::CALL_MEMBER) => "function",
         _ => "object",
     }
 }
@@ -1511,5 +2305,15 @@ fn innermost_optional(e: &ast::Expr) -> Option<usize> {
     match innermost_optional(child) {
         Some(d) => Some(d + 1),
         None => optional.then_some(0),
+    }
+}
+
+/// The variable a plain assignment `(x = e)` assigns, or the expression.
+fn assigned_var(e: &ast::Expr) -> &ast::Expr {
+    match &e.kind {
+        ast::ExprKind::Assign {
+            op: None, target, ..
+        } if matches!(target.kind, ast::ExprKind::Ident(_)) => target,
+        _ => e,
     }
 }

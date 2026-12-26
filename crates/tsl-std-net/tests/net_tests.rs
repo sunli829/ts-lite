@@ -40,7 +40,7 @@ assert.strictEqual(isIPv6("2001:db8::1"), true);
 
 let gotReply = "";
 const server = createServer((sock: Socket) => {
-  sock.on("data", (chunk: any) => {
+  sock.on("data", (chunk: unknown) => {
     const msg = chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
     sock.end(`echo:${msg}`);
   });
@@ -52,7 +52,7 @@ server.listen(0, "127.0.0.1", () => {
   const client = createConnection(addr!.port, "127.0.0.1", () => {
     client.write("ping-tcp");
   });
-  client.on("data", (chunk: any) => {
+  client.on("data", (chunk: unknown) => {
     gotReply += chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
   });
   client.on("end", () => {
@@ -118,7 +118,7 @@ assert.ok(http.METHODS.includes("POST"));
 
 const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
   let body = "";
-  req.on("data", (chunk: any) => {
+  req.on("data", (chunk: unknown) => {
     body += chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
   });
   req.on("end", () => {
@@ -150,11 +150,11 @@ server.listen(0, "127.0.0.1", () => {
       assert.strictEqual(res.headers["x-method"], "POST");
       let text = "";
       res.setEncoding("utf8");
-      res.on("data", (chunk: any) => {
+      res.on("data", (chunk: unknown) => {
         text += String(chunk);
       });
       res.on("end", () => {
-        const parsed: any = JSON.parse(text);
+        const parsed = JSON.parse<{ url: string; body: string; header: string }>(text);
         assert.strictEqual(parsed.url, "/api/items?k=1");
         assert.strictEqual(parsed.body, "payload-123");
         assert.strictEqual(parsed.header, "ts-lite-hyper");
@@ -193,7 +193,7 @@ const server = tls.createServer(
   (sock: TLSSocket) => {{
     assert.strictEqual(sock.encrypted, true);
     assert.strictEqual(sock.alpnProtocol, "tsl-proto");
-    sock.on("data", (chunk: any) => {{
+    sock.on("data", (chunk: unknown) => {{
       const s = chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
       sock.end("tls-echo:" + s);
     }});
@@ -217,7 +217,7 @@ server.listen(0, "127.0.0.1", () => {{
       client.write("secret-tls-msg");
     }}
   );
-  client.on("data", (chunk: any) => {{
+  client.on("data", (chunk: unknown) => {{
     gotReply += chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
   }});
   client.on("end", () => {{
@@ -261,7 +261,7 @@ server.listen(0, "127.0.0.1", () => {{
       assert.strictEqual(res.headers["x-tls"], "ok");
       let body = "";
       res.setEncoding("utf8");
-      res.on("data", (c: any) => {{ body += String(c); }});
+      res.on("data", (c: unknown) => {{ body += String(c); }});
       res.on("end", () => {{
         assert.strictEqual(body, "https-ok:/secure-check");
         done = true;
@@ -290,16 +290,17 @@ fn http2_h2c_and_secure_h2_multiplexed_loopback() {
 import http2, {{ ServerHttp2Stream }} from "http2";
 import {{ Buffer }} from "buffer";
 import assert from "assert";
+import {{ getField }} from "reflect";
 
 const CERT = {cert};
 const KEY = {key};
 
 // 1. Cleartext HTTP/2 (h2c) with multiplexed streams on a single ClientHttp2Session
 const h2cServer = http2.createServer();
-h2cServer.on("stream", (stream: ServerHttp2Stream, headers: any) => {{
-  const path = String(headers[":path"]);
+h2cServer.on("stream", (stream: ServerHttp2Stream, headers: unknown) => {{
+  const path = String(getField(headers, ":path"));
   let reqBody = "";
-  stream.on("data", (c: any) => {{
+  stream.on("data", (c: unknown) => {{
     reqBody += c instanceof Buffer ? c.toString("utf8") : String(c);
   }});
   stream.on("end", () => {{
@@ -312,23 +313,23 @@ let h2cCount = 0;
 let h2TlsDone = false;
 let errs: string[] = [];
 
-const errStr = (e: any): string => (e instanceof Error ? e.message : String(e));
-h2cServer.on("error", (e: any) => {{ errs.push("h2cServer:" + errStr(e)); }});
+const errStr = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+h2cServer.on("error", (e: unknown) => {{ errs.push("h2cServer:" + errStr(e)); }});
 h2cServer.listen(0, "127.0.0.1", () => {{
   const addr = h2cServer.address();
   assert.ok(addr !== null && addr.port > 0);
   const client = http2.connect(`http://127.0.0.1:${{addr!.port}}`);
-  client.on("error", (e: any) => {{ errs.push("h2cClient:" + errStr(e)); }});
+  client.on("error", (e: unknown) => {{ errs.push("h2cClient:" + errStr(e)); }});
 
   const s1 = client.request({{ ":path": "/one", ":method": "GET" }});
-  s1.on("error", (e: any) => {{ errs.push("s1:" + errStr(e)); }});
+  s1.on("error", (e: unknown) => {{ errs.push("s1:" + errStr(e)); }});
   let b1 = "";
   s1.setEncoding("utf8");
-  s1.on("response", (h: any) => {{
-    assert.strictEqual(h[":status"], 200);
-    assert.strictEqual(h["x-proto"], "h2c");
+  s1.on("response", (h: unknown) => {{
+    assert.strictEqual(getField(h, ":status"), 200);
+    assert.strictEqual(getField(h, "x-proto"), "h2c");
   }});
-  s1.on("data", (c: any) => {{ b1 += String(c); }});
+  s1.on("data", (c: unknown) => {{ b1 += String(c); }});
   s1.on("end", () => {{
     assert.strictEqual(b1, "h2c:/one:");
     h2cCount += 1;
@@ -339,13 +340,13 @@ h2cServer.listen(0, "127.0.0.1", () => {{
   }});
 
   const s2 = client.request({{ ":path": "/two", ":method": "POST" }}, {{ endStream: false }});
-  s2.on("error", (e: any) => {{ errs.push("s2:" + errStr(e)); }});
+  s2.on("error", (e: unknown) => {{ errs.push("s2:" + errStr(e)); }});
   let b2 = "";
   s2.setEncoding("utf8");
-  s2.on("response", (h: any) => {{
-    assert.strictEqual(h[":status"], 200);
+  s2.on("response", (h: unknown) => {{
+    assert.strictEqual(getField(h, ":status"), 200);
   }});
-  s2.on("data", (c: any) => {{ b2 += String(c); }});
+  s2.on("data", (c: unknown) => {{ b2 += String(c); }});
   s2.on("end", () => {{
     assert.strictEqual(b2, "h2c:/two:hello-h2c-post");
     h2cCount += 1;
@@ -359,25 +360,25 @@ h2cServer.listen(0, "127.0.0.1", () => {{
 
 // 2. Secure HTTP/2 (h2 over TLS ALPN)
 const h2Server = http2.createSecureServer({{ cert: CERT, key: KEY }});
-h2Server.on("stream", (stream: ServerHttp2Stream, headers: any) => {{
-  stream.respond({{ ":status": 200, "x-scheme": String(headers[":scheme"]) }});
-  stream.end("secure-h2:" + String(headers[":path"]));
+h2Server.on("stream", (stream: ServerHttp2Stream, headers: unknown) => {{
+  stream.respond({{ ":status": 200, "x-scheme": String(getField(headers, ":scheme")) }});
+  stream.end("secure-h2:" + String(getField(headers, ":path")));
 }});
 
 h2Server.listen(0, "127.0.0.1", () => {{
   const addr = h2Server.address();
   assert.ok(addr !== null && addr.port > 0);
   const session = http2.connect(`https://localhost:${{addr!.port}}`, {{ ca: CERT }});
-  session.on("error", (e: any) => {{ errs.push("h2Session:" + errStr(e)); }});
+  session.on("error", (e: unknown) => {{ errs.push("h2Session:" + errStr(e)); }});
   const st = session.request({{ ":path": "/alpn-h2" }});
-  st.on("error", (e: any) => {{ errs.push("h2St:" + errStr(e)); }});
+  st.on("error", (e: unknown) => {{ errs.push("h2St:" + errStr(e)); }});
   let body = "";
   st.setEncoding("utf8");
-  st.on("response", (h: any) => {{
-    assert.strictEqual(h[":status"], 200);
+  st.on("response", (h: unknown) => {{
+    assert.strictEqual(getField(h, ":status"), 200);
     assert.strictEqual(session.alpnProtocol, "h2");
   }});
-  st.on("data", (c: any) => {{ body += String(c); }});
+  st.on("data", (c: unknown) => {{ body += String(c); }});
   st.on("end", () => {{
     assert.strictEqual(body, "secure-h2:/alpn-h2");
     h2TlsDone = true;

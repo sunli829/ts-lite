@@ -60,7 +60,7 @@ console.log(fib(10), isEven(4), isOdd(4), join(["a", "b"], 0), new Depth().depth
 function add(a: number, b: number, c: number): number { return a + b + c; }
 const nums = [1, 2, 3];
 console.log(Math.max(...nums), Math.min(0.5, ...nums), Math.max(...[] as number[]));
-console.log(add(...(nums as [number, number, number])));
+console.log(add(nums[0], nums[1], nums[2]));
 const t: [number, string] = [4, "s"];
 function pair(n: number, s: string): string { return s + n; }
 console.log(pair(...t));
@@ -96,3 +96,11 @@ let na: number | null = null;
 na ??= 4;
 const nf: (() => number) | undefined = undefined;
 console.log(na, nf?.());
+
+// A function declaration with a rest parameter used as a value keeps it.
+function countAll(...xs: number[]): number {
+  return xs.length;
+}
+const counter: (...xs: number[]) => number = countAll;
+const counter2 = countAll;
+print(`${counter(1, 2)} ${counter2(1, 2, 3)} ${counter()}`);

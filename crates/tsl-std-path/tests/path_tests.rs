@@ -43,7 +43,7 @@ assert.strictEqual(pParsed.dir, "/home/user/dir");
 assert.strictEqual(pParsed.base, "file.txt");
 assert.strictEqual(pParsed.ext, ".txt");
 assert.strictEqual(pParsed.name, "file");
-assert.strictEqual(posix.format(pParsed), "/home/user/dir/file.txt");
+assert.strictEqual(posix.format({ ...pParsed }), "/home/user/dir/file.txt");
 
 // WIN32
 assert.strictEqual(win32.sep, "\\");
@@ -103,7 +103,8 @@ fn private_native_modules_are_enforced_and_hidden_from_dts() {
         );
     }
 
-    // 3. Private native modules are omitted from public host declarations (`tsl dts`).
+    // 3. Private native modules are omitted from public host declarations (`tsl
+    //    dts`).
     {
         let mut vm = Vm::new();
         vm.register_extension(tsl_std_path::entry).unwrap();

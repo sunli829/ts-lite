@@ -1,7 +1,8 @@
 //! Integration tests for embedding & ecosystem features:
 //! - `ExecMode` (`Auto` / `Interpreter` / `Jit`) & `jit_available()`
 //! - `SendVm` & `Arc<CompiledModule>` multi-threaded sharing
-//! - `#[derive(TsValue)]` struct round-tripping (including nested structs & `#[ts(rename)]`)
+//! - `#[derive(TsValue)]` struct round-tripping (including nested structs &
+//!   `#[ts(rename)]`)
 //! - `generate_rust_bindings` (`tsl bindgen`)
 
 use std::sync::Arc;
@@ -30,16 +31,26 @@ struct Payload {
 #[test]
 fn derive_ts_value_round_trips_structs() {
     let src = r#"
-export function transform(p: Record<string, any>): Record<string, any> {
-  const nested: Record<string, any> = {
-    tagName: (p.nested.tagName as string) + "_ok",
-    score: (p.nested.score as i32) + 5,
+import { getField } from "reflect";
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+function num(v: unknown): number {
+  return typeof v === "number" ? v : 0;
+}
+export function transform(p: Record<string, unknown>): Record<string, unknown> {
+  const inner = p["nested"];
+  const score: number = (num(getField(inner, "score"))) + 5;
+  const nested: Record<string, unknown> = {
+    tagName: str(getField(inner, "tagName")) + "_ok",
+    score,
   };
+  const nums: number[] = [10, 20, 30];
   return {
-    xPos: (p.xPos as number) * 2.0,
-    label_text: (p.label_text as string) + "!",
-    active: !(p.active as boolean),
-    nums: [10, 20, 30] as i32[],
+    xPos: num(p["xPos"]) * 2.0,
+    label_text: str(p["label_text"]) + "!",
+    active: p["active"] !== true,
+    nums,
     opt: null,
     nested,
   };
@@ -83,7 +94,7 @@ export function transform(p: Record<string, any>): Record<string, any> {
 
 #[test]
 fn exec_mode_controls_jit_and_errors_without_mir() {
-    let src = "export function sum(n: i32): i32 { let s: i32 = 0; for (let i: i32 = 0; i < n; i++) s += i; return s; }";
+    let src = "export function sum(n: number): number { let s: number = 0; for (let i: number = 0; i < n; i++) s += i; return s; }";
 
     // Interpreter mode compiles zero native functions.
     let mut interp_vm = Vm::with_config(VmConfig {
@@ -120,9 +131,9 @@ fn exec_mode_controls_jit_and_errors_without_mir() {
 #[test]
 fn send_vm_and_shared_compiled_module_across_threads() {
     let src = r#"
-export function compute(x: i32): i32 {
-  let acc: i32 = 0;
-  for (let i: i32 = 0; i < x; i++) {
+export function compute(x: number): number {
+  let acc: number = 0;
+  for (let i: number = 0; i < x; i++) {
     acc += hostAdd(i, 1);
   }
   return acc;
@@ -138,8 +149,9 @@ export function compute(x: i32): i32 {
         .unwrap();
     let shared = Arc::new(compiler.compile("pool.ts", src).unwrap());
 
-    // Spawn 4 worker threads, each loading the shared `Arc<CompiledModule>` into
-    // its own `SendVm`, then moving the live `SendVm` back to the main thread.
+    // Spawn 4 worker threads, each loading the shared `Arc<CompiledModule>`
+    // into its own `SendVm`, then moving the live `SendVm` back to the main
+    // thread.
     let handles: Vec<_> = (1..=4i32)
         .map(|tid| {
             let module = Arc::clone(&shared);
@@ -173,8 +185,8 @@ export function compute(x: i32): i32 {
 #[test]
 fn bindgen_generates_typed_rust_wrapper() {
     let src = r#"
-export function addNums(a: i32, b: i32): i32 { return a + b; }
-export function greetUser(name: string, items: i32[]): string { return name + ":" + items.length; }
+export function addNums(a: number, b: number): number { return a + b; }
+export function greetUser(name: string, items: number[]): string { return name + ":" + items.length; }
 export function maybeTag(ok: boolean): string | null { return ok ? "yes" : null; }
 export function noop(): void {}
 "#;
@@ -182,10 +194,10 @@ export function noop(): void {}
     let compiled = vm.compile("calc.ts", src).unwrap();
     let rs = generate_rust_bindings("CalcModule", &compiled);
     assert!(rs.contains("pub struct CalcModule"));
-    assert!(rs.contains("add_nums: ts_lite::TypedFunc<(i32, i32), i32>"));
-    assert!(rs.contains("greet_user: ts_lite::TypedFunc<(String, Vec<i32>), String>"));
+    assert!(rs.contains("add_nums: ts_lite::TypedFunc<(f64, f64), f64>"));
+    assert!(rs.contains("greet_user: ts_lite::TypedFunc<(String, Vec<f64>), String>"));
     assert!(rs.contains("maybe_tag: ts_lite::TypedFunc<(bool,), Option<String>>"));
     assert!(rs.contains("noop: ts_lite::TypedFunc<(), ()>"));
     assert!(rs.contains("pub fn bind(vm: &ts_lite::Vm) -> ts_lite::Result<Self>"));
-    assert!(rs.contains("pub fn add_nums(&self, vm: &mut ts_lite::Vm, arg0: i32, arg1: i32) -> ts_lite::Result<i32>"));
+    assert!(rs.contains("pub fn add_nums(&self, vm: &mut ts_lite::Vm, arg0: f64, arg1: f64) -> ts_lite::Result<f64>"));
 }

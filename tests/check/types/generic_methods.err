@@ -1,26 +1,26 @@
 error[TSL2001]: generic method `plain` cannot override a method that is not generic
   --> generic_methods.ts:13:3
    |
-13 |   plain<T>(x: T): i32 {
+13 |   plain<T>(x: T): number {
    |   ^^^^^
 
 error[TSL2006]: `id` takes 1 type argument but 2 were given
   --> generic_methods.ts:18:1
    |
-18 | a.id<i32, string>(1);
-   | ^^^^^^^^^^^^^^^^^^^^
+18 | a.id<number, string>(1);
+   | ^^^^^^^^^^^^^^^^^^^^^^^
 
 error[TSL2001]: this method is not generic
   --> generic_methods.ts:19:9
    |
-19 | a.plain<i32>(1);
-   |         ^^^
+19 | a.plain<number>(1);
+   |         ^^^^^^
 
-error[TSL2001]: type `i32` does not satisfy the constraint `string` of `T`
+error[TSL2001]: type `number` does not satisfy the constraint `string` of `T`
   --> generic_methods.ts:20:1
    |
-20 | a.bounded<i32>(1);
-   | ^^^^^^^^^^^^^^^^^
+20 | a.bounded<number>(1);
+   | ^^^^^^^^^^^^^^^^^^^^
 
 error[TSL2001]: expected `string`, found `number`
   --> generic_methods.ts:21:19

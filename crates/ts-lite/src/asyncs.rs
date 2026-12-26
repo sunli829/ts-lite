@@ -324,6 +324,61 @@ impl Vm {
         std::future::poll_fn(move |cx| self.poll_pending(cx))
     }
 
+    /// When the first timer is due, for an embedder running its own event
+    /// loop instead of a `tokio` runtime (with [`Vm::run_timers`]); `None`
+    /// without timers.
+    pub fn next_timer(&mut self) -> Option<std::time::Instant> {
+        let machine = self.machine_mut().ok()?;
+        let queue = machine
+            .data_mut()
+            .get_mut(&std::any::TypeId::of::<AsyncQueue>())
+            .and_then(|b| b.downcast_mut::<AsyncQueue>())?;
+        queue
+            .pending
+            .iter()
+            .filter_map(|p| p.timer.map(|t| t.deadline.into_std()))
+            .min()
+    }
+
+    /// Calls the timers due at `now` (by deadline), each followed by its
+    /// microtasks, without polling their futures: an embedder's event loop
+    /// in place of [`Vm::poll_pending`] (a timer's future sleeps only once
+    /// polled, so it needs no `tokio` runtime then). Timers they start are
+    /// left for a later call.
+    pub fn run_timers(&mut self, now: std::time::Instant) -> Result<()> {
+        let machine = self.machine_mut()?;
+        let Some(queue) = machine
+            .data_mut()
+            .get_mut(&std::any::TypeId::of::<AsyncQueue>())
+            .and_then(|b| b.downcast_mut::<AsyncQueue>())
+        else {
+            return Ok(());
+        };
+        let now = tokio::time::Instant::from_std(now);
+        let mut due = Vec::new();
+        queue.pending.retain(|p| match p.timer {
+            Some(t) if t.deadline <= now => {
+                due.push(Finished {
+                    out: Box::new(|_: &mut Heap| Ok(0 as Raw)),
+                    pins: p.pins.clone(),
+                    fulfill: p.fulfill,
+                    reject: None,
+                    timer: Some(t),
+                });
+                false
+            }
+            _ => true,
+        });
+        if due.is_empty() {
+            return Ok(());
+        }
+        due.sort_by(|a, b| match (a.timer, b.timer) {
+            (Some(a), Some(b)) => (a.deadline, a.seq).cmp(&(b.deadline, b.seq)),
+            _ => std::cmp::Ordering::Equal,
+        });
+        self.settle(due)
+    }
+
     fn has_pending_host(&mut self) -> bool {
         let Ok(machine) = self.machine_mut() else {
             return false;

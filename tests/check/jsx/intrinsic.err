@@ -1,0 +1,5 @@
+error[TSL0900]: intrinsic JSX elements (lower-case tags) is not implemented yet
+ --> intrinsic.tsx:2:12
+  |
+2 | const e = <view />;
+  |            ^^^^

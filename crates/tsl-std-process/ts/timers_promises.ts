@@ -32,11 +32,13 @@
  * console.log(msg); // "hello"
  * ```
  */
-function _setTimeout<T = undefined>(delay?: number, value?: T): Promise<T> {
+function _setTimeout<T = void>(delay?: number, value?: T): Promise<T> {
+  const ms = delay !== undefined ? delay : 0;
   return new Promise<T>((resolve) => {
     setTimeout(() => {
-      resolve(value as T);
-    }, delay !== undefined ? delay : 0);
+      // (Without `value`: `undefined`, whatever `T` is, as in Node.js.)
+      resolve(value!);
+    }, ms);
   });
 }
 
@@ -48,7 +50,7 @@ function _setTimeout<T = undefined>(delay?: number, value?: T): Promise<T> {
  *
  * @template T - Type of the resolved value.
  * @param value - Optional value with which the returned promise resolves.
- * @returns A promise resolving to `value` after pending I/O callbacks.
+ * @returns A promise that resolves with `value` on the next turn of the event loop.
  * @example
  * ```ts
  * import { setImmediate } from "timers/promises";
@@ -57,17 +59,17 @@ function _setTimeout<T = undefined>(delay?: number, value?: T): Promise<T> {
  * console.log(token); // "next-turn"
  * ```
  */
-function _setImmediate<T = undefined>(value?: T): Promise<T> {
+function _setImmediate<T = void>(value?: T): Promise<T> {
   return _setTimeout<T>(0, value);
 }
 
 export { _setTimeout as setTimeout, _setImmediate as setImmediate };
 
 class TimersPromises {
-  setTimeout<T = undefined>(delay?: number, value?: T): Promise<T> {
+  setTimeout<T = void>(delay?: number, value?: T): Promise<T> {
     return _setTimeout<T>(delay, value);
   }
-  setImmediate<T = undefined>(value?: T): Promise<T> {
+  setImmediate<T = void>(value?: T): Promise<T> {
     return _setImmediate<T>(value);
   }
 }

@@ -1,14 +1,8 @@
-error[TSL2004]: operator `+` cannot be applied to `i32 | undefined` and `i32 | undefined`
- --> dicts.ts:3:16
-  |
-3 | const n: i32 = d.a + 1;
-  |                ^^^^^^^
-
 error[TSL0900]: dictionary keys other than `string` or `number` are not implemented yet
  --> dicts.ts:4:10
   |
-4 | const e: Record<boolean, i32> = {};
-  |          ^^^^^^^^^^^^^^^^^^^^
+4 | const e: Record<boolean, number> = {};
+  |          ^^^^^^^^^^^^^^^^^^^^^^^
 
 error[TSL0900]: `in` on `number[]` is not implemented yet (only dictionaries)
  --> dicts.ts:5:18
@@ -16,8 +10,8 @@ error[TSL0900]: `in` on `number[]` is not implemented yet (only dictionaries)
 5 | const f = "a" in [1, 2];
   |                  ^^^^^^
 
-error[TSL2001]: expected `i32`, found `string`
- --> dicts.ts:6:37
+error[TSL2001]: expected `number`, found `string`
+ --> dicts.ts:6:40
   |
-6 | const g: Record<string, i32> = { a: "x" };
-  |                                     ^^^
+6 | const g: Record<string, number> = { a: "x" };
+  |                                        ^^^

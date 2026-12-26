@@ -1,0 +1,7 @@
+console.log: s:3 n:42 b:1 other b:0
+console.log: true false false false
+console.log: false false true number
+console.log: big -3n
+console.log: bigint symbol bigint
+console.log: 11 20 30 undefined 3
+console.log: HI -

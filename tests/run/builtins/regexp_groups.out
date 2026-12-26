@@ -1,0 +1,3 @@
+console.log: width width none true unset
+console.log: a 5
+console.log: read undefined

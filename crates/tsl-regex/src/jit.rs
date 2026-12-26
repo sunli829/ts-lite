@@ -5,8 +5,10 @@
 //! general backtracking, lookarounds, backreferences, or non-disjoint
 //! alternations cleanly returns `None` and executes on the pure-Rust VM.
 
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 use cranelift_codegen::{
     ir::{condcodes::IntCC, types, AbiParam, Block, InstBuilder, MemFlagsData, Signature, Value},
@@ -18,9 +20,11 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, Linkage, Module};
 
-use crate::ast::{Anchor, AsciiSet};
-use crate::compiler::{Op, Program};
-use crate::MAX_FAST_SLOTS;
+use crate::{
+    ast::{Anchor, AsciiSet},
+    compiler::{Op, Program},
+    MAX_FAST_SLOTS,
+};
 
 /// Signature of a JIT-compiled ASCII matcher:
 /// `(ptr, len, start, sticky, slots) -> 1 if matched else 0`.
@@ -56,8 +60,8 @@ impl JitCode {
         sticky: bool,
         slots: &mut [usize],
     ) -> bool {
-        // SAFETY: `slots` has at least `prog.num_slots` entries (verified by caller)
-        // and `text` is a valid readable slice of `text.len()` bytes.
+        // SAFETY: `slots` has at least `prog.num_slots` entries (verified by
+        // caller) and `text` is a valid readable slice of `text.len()` bytes.
         unsafe {
             (self.func)(
                 text.as_ptr(),
@@ -102,7 +106,8 @@ impl JitCode {
         module.clear_context(&mut ctx);
         module.finalize_definitions().ok()?;
         let code_ptr = module.get_finalized_function(func_id);
-        // SAFETY: `code_ptr` was compiled with the exact `JitMatchFn` signature.
+        // SAFETY: `code_ptr` was compiled with the exact `JitMatchFn`
+        // signature.
         let func: JitMatchFn = unsafe { std::mem::transmute(code_ptr) };
 
         Some(Self {
@@ -172,7 +177,8 @@ fn analyze_jit_eligibility(prog: &Program) -> Option<JitPlan> {
                 }
                 split_first_a[pc] = Some(fa);
             }
-            // Non-possessive repeats, backrefs, lookarounds, counters, loop guards -> VM.
+            // Non-possessive repeats, backrefs, lookarounds, counters, loop
+            // guards -> VM.
             _ => return None,
         }
     }
@@ -351,7 +357,8 @@ fn emit_function(
         fb.switch_to_block(fail_bb);
         fb.ins().jump(ret_zero_bb, &[]);
     } else {
-        // Non-anchored: handle `sticky != 0` (single attempt) vs unanchored scan loop.
+        // Non-anchored: handle `sticky != 0` (single attempt) vs unanchored
+        // scan loop.
         let dispatch_bb = fb.create_block();
         let search_bb = fb.create_block();
         let sticky_try_bb = fb.create_block();
@@ -365,7 +372,8 @@ fn emit_function(
         fb.switch_to_block(sticky_try_bb);
         fb.ins().jump(attempt_bb, &[start.into()]);
 
-        // Unanchored scan loop (uses `first_byte` or `first_ascii` when available).
+        // Unanchored scan loop (uses `first_byte` or `first_ascii` when
+        // available).
         fb.switch_to_block(search_bb);
         let cur_cand = fb.use_var(cand_var);
         if let Some(first_b) = prog.first_byte {

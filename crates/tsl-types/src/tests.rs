@@ -13,6 +13,7 @@ fn check_src(src: &str) -> (hir::Program, Diagnostics) {
         params: vec![Ty::Str],
         ret: Ty::Void,
         allowed_importers: None,
+        prim: None,
     }];
     check(&module, &hosts)
 }
@@ -35,37 +36,24 @@ fn infers_return_types() {
 }
 
 #[test]
-fn literals_take_type_from_context() {
-    let p = ok("function f(a: i32): i32 { return a + 1; }\nlet x: i64 = -5;\nlet y: u8 = 255;");
-    assert_eq!(p.funcs[0].ret, Ty::I32);
-    assert_eq!(p.globals[0].ty, Ty::I64);
-    assert_eq!(p.globals[1].ty, Ty::U8);
-}
-
-#[test]
-fn only_lossless_widening_is_implicit() {
-    ok("function f(a: i32): number { return a; }");
-    ok("function f(a: i32, b: number): number { return a + b; }");
-    assert_eq!(
-        codes_of("function f(a: number): i32 { return a; }"),
-        vec![codes::TYPE_MISMATCH]
-    );
-    assert_eq!(
-        codes_of("function f(a: i64, b: number) { return a + b; }"),
-        vec![codes::BAD_OPERANDS]
-    );
-    ok("function f(a: number): i32 { return i32(a); }");
-}
-
-#[test]
-fn literal_range_is_checked() {
-    assert_eq!(codes_of("let x: u8 = 256;"), vec![codes::LITERAL_RANGE]);
-    assert_eq!(
-        codes_of("let x: i32 = 2147483648;"),
-        vec![codes::LITERAL_RANGE]
-    );
-    ok("let x: i32 = -2147483648;");
-    assert_eq!(codes_of("let x: i32 = 1.5;"), vec![codes::TYPE_MISMATCH]);
+fn user_code_has_only_number() {
+    let p = ok("function f(a: number): number { return a / 2; }\nlet x = -5;\nlet y = 255;");
+    assert_eq!(p.funcs[0].ret, Ty::F64);
+    assert_eq!(p.globals[0].ty, Ty::F64);
+    assert_eq!(p.globals[1].ty, Ty::F64);
+    ok("let x: number = 1.5;");
+    for t in ["i32", "i64", "u8", "f32", "f64"] {
+        assert_eq!(
+            codes_of(&format!("let x: {t} = 1;")),
+            vec![codes::UNKNOWN_TYPE],
+            "{t}"
+        );
+        assert_eq!(
+            codes_of(&format!("let x = {t}(1);")),
+            vec![codes::UNRESOLVED_NAME],
+            "{t}()"
+        );
+    }
 }
 
 #[test]
@@ -124,46 +112,103 @@ fn rejects_use_before_declaration_at_top_level() {
 
 #[test]
 fn reports_infinite_generic_instantiation_recursion() {
-    // Polymorphic recursive generic function constructing infinitely growing type arguments.
+    // Polymorphic recursive generic function constructing infinitely growing
+    // type arguments.
     assert!(codes_of(
-        "function f<T>(x: T, n: i32): i32 { if (n <= 0) { return 0; } return f([x], n - 1); }\n\
-         f<i32>(1, 3);"
+        "function f<T>(x: T, n: number): number { if (n <= 0) { return 0; } return f([x], n - 1); }\n\
+         f<number>(1, 3);"
     )
     .contains(&codes::GENERIC_RECURSION));
 
     // Divergent generic class method signature.
     assert!(codes_of(
         "class Box<T> { wrap(): Box<Box<T>> { return new Box<Box<T>>(); } }\n\
-         let b = new Box<i32>();"
+         let b = new Box<number>();"
     )
     .contains(&codes::GENERIC_RECURSION));
 
     // Divergent generic interface.
     assert!(codes_of(
         "interface Rec<T> { next(): Rec<T[]>; }\n\
-         function g(r: Rec<i32>): void {}"
+         function g(r: Rec<number>): void {}"
     )
     .contains(&codes::GENERIC_RECURSION));
 
     // Direct circular & divergent generic type aliases.
-    assert!(
-        codes_of("type Loop<T> = Loop<T>;\nlet x: Loop<i32>;").contains(&codes::GENERIC_RECURSION)
-    );
-    assert!(codes_of("type Grow<T> = Grow<T[]>;\nlet x: Grow<i32>;")
+    assert!(codes_of("type Loop<T> = Loop<T>;\nlet x: Loop<number>;")
+        .contains(&codes::GENERIC_RECURSION));
+    assert!(codes_of("type Grow<T> = Grow<T[]>;\nlet x: Grow<number>;")
         .contains(&codes::GENERIC_RECURSION));
 
     // Divergent generic method on a class.
     assert!(codes_of(
-        "class C { m<T>(x: T, n: i32): i32 { if (n <= 0) { return 0; } return this.m([x], n - 1); } }\n\
-         new C().m<i32>(1, 3);"
+        "class C { m<T>(x: T, n: number): number { if (n <= 0) { return 0; } return this.m([x], n - 1); } }\n\
+         new C().m<number>(1, 3);"
     )
     .contains(&codes::GENERIC_RECURSION));
 
-    // Finite self-referential generic classes and non-diverging recursive functions still work.
+    // Finite self-referential generic classes and non-diverging recursive
+    // functions still work.
     ok(
         "class Node<T> { value: T; next: Node<T> | null; constructor(v: T) { this.value = v; this.next = null; } }\n\
-         let head = new Node<i32>(1);\n\
-         function count<T>(x: T, n: i32): i32 { if (n <= 0) { return 0; } return count(x, n - 1); }\n\
-         count<i32>(1, 5);",
+         let head = new Node<number>(1);\n\
+         function count<T>(x: T, n: number): number { if (n <= 0) { return 0; } return count(x, n - 1); }\n\
+         count<number>(1, 5);",
     );
+}
+
+/// The number of null checks (`NonNull`) in function `name`.
+fn null_checks(p: &hir::Program, name: &str) -> usize {
+    let f = p
+        .funcs
+        .iter()
+        .find(|f| f.name == name || f.name.ends_with(&format!(".{name}")))
+        .unwrap_or_else(|| panic!("no function {name}"));
+    let mut body = f.body.clone();
+    let mut n = 0;
+    for s in &mut body {
+        crate::hirwalk::visit_stmt_mut(s, &mut |e| {
+            if matches!(e.kind, hir::ExprKind::NonNull(_)) {
+                n += 1;
+            }
+        });
+    }
+    n
+}
+
+#[test]
+fn narrowed_field_reads_are_checked_only_after_effects() {
+    let p = ok("class P {
+  name: string | null = null;
+  clear(): void { this.name = null; }
+  fast(): number {
+    if (this.name !== null) { return this.name.length + this.name.length; }
+    return 0;
+  }
+  slow(): number {
+    if (this.name !== null) { this.clear(); return this.name.length; }
+    return 0;
+  }
+  looped(): number {
+    let n: number = 0;
+    if (this.name !== null) {
+      for (let i: number = 0; i < 2; i++) { n += this.name.length; }
+    }
+    return n;
+  }
+}
+let g: string | null = null;
+function useG(): number {
+  if (g !== null) { return g.length; }
+  return 0;
+}
+function useGAfterCall(): number {
+  if (g !== null) { useG(); return g.length; }
+  return 0;
+}");
+    assert_eq!(null_checks(&p, "fast"), 0);
+    assert_eq!(null_checks(&p, "slow"), 1);
+    assert_eq!(null_checks(&p, "looped"), 1);
+    assert_eq!(null_checks(&p, "useG"), 0);
+    assert_eq!(null_checks(&p, "useGAfterCall"), 1);
 }

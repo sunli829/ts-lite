@@ -1,0 +1,5 @@
+error[TSL2001]: expected `string`, found `number`
+ --> no_infer.ts:2:9
+  |
+2 | eq("a", 1);
+  |         ^

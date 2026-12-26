@@ -69,7 +69,7 @@ export interface Http2StreamOptions {
 }
 
 /** Listener invoked by {@link Http2Server} when a new client stream arrives. */
-export type Http2StreamListener = (stream: ServerHttp2Stream, headers: any) => void;
+export type Http2StreamListener = (stream: ServerHttp2Stream, headers: unknown) => void;
 /** Listener invoked by {@link ClientHttp2Session} once the HTTP/2 connection is established. */
 export type Http2ConnectListener = (session: ClientHttp2Session) => void;
 
@@ -149,7 +149,7 @@ export const constants: Http2Constants = {
  * - `"close"`: emitted immediately after `"finish"` when the stream closes.
  */
 export class ServerHttp2Stream extends EventEmitter {
-  _reqId: i32;
+  _reqId: number;
   /** Whether response headers have already been sent via {@link respond}. */
   headersSent: boolean = false;
   /** Whether the stream has been closed. */
@@ -165,7 +165,7 @@ export class ServerHttp2Stream extends EventEmitter {
    *
    * @param reqId - Internal request handle assigned by the host HTTP/2 engine.
    */
-  constructor(reqId: i32) {
+  constructor(reqId: number) {
     super();
     this._reqId = reqId;
   }
@@ -262,7 +262,7 @@ export class ServerHttp2Stream extends EventEmitter {
         }
       }
     }
-    _net.httpRespondHead(this._reqId, i32(status), _recordToHeadersJson(rec));
+    _net.httpRespondHead(this._reqId, f64(status), _recordToHeadersJson(rec));
     if (options !== undefined && options.endStream === true) {
       this.end();
     }
@@ -295,8 +295,8 @@ export class ServerHttp2Stream extends EventEmitter {
     }
     const bytes =
       chunk instanceof Buffer
-        ? chunk._bytes
-        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8")._bytes;
+        ? chunk._raw()
+        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8")._raw();
     _net.httpRespondChunk(this._reqId, bytes);
     return true;
   }
@@ -352,8 +352,8 @@ export class ServerHttp2Stream extends EventEmitter {
     if (payload !== undefined) {
       finalBytes =
         payload instanceof Buffer
-          ? payload._bytes
-          : Buffer.from(payload, enc)._bytes;
+          ? payload._raw()
+          : Buffer.from(payload, enc)._raw();
     }
     _net.httpRespondEnd(this._reqId, finalBytes);
     this.emit("finish");
@@ -386,7 +386,7 @@ export class ServerHttp2Stream extends EventEmitter {
  * - `"close"`: emitted once {@link close} stops accepting connections.
  */
 export class Http2Server extends EventEmitter {
-  _id: i32 = -1;
+  _id: number = -1;
   _closed: boolean = false;
   _mode: string;
   _cert: string;
@@ -468,7 +468,7 @@ export class Http2Server extends EventEmitter {
     if (cb !== undefined) {
       this.once("listening", cb);
     }
-    this._id = _net.httpServerListen(host, i32(p), this._mode, this._cert, this._key);
+    this._id = _net.httpServerListen(host, f64(p), this._mode, this._cert, this._key);
     this.listening = true;
     this._closed = false;
     Promise.resolve(undefined).then(() => {
@@ -484,18 +484,17 @@ export class Http2Server extends EventEmitter {
         const packed = await _net.httpServerNextRequest(this._id);
         if (packed.length === 0) return;
         const unpacked = _unpackMetaAndBody(packed);
-        const meta: any = unpacked.meta;
+        const meta = unpacked.meta;
         const rec = _headersArrayToRecord(meta.headers);
-        const headers: any = {};
-        const rks = Object.keys(rec);
-        for (let i = 0; i < rks.length; i++) {
-          headers[rks[i]] = rec[rks[i]];
+        const headers: Record<string, string | number> = {};
+        for (const k in rec) {
+          headers[k] = rec[k]!;
         }
-        headers[":method"] = String(meta.method);
-        headers[":path"] = String(meta.url);
-        headers[":scheme"] = String(meta.scheme);
-        headers[":authority"] = String(meta.authority);
-        const stream = new ServerHttp2Stream(i32(Math.trunc(Number(meta.req_id))));
+        headers[":method"] = meta.method ?? "";
+        headers[":path"] = meta.url ?? "";
+        headers[":scheme"] = meta.scheme ?? "";
+        headers[":authority"] = meta.authority ?? "";
+        const stream = new ServerHttp2Stream(f64(Math.trunc(meta.req_id ?? 0)));
         this.emit("stream", stream, headers);
         stream._deliver(unpacked.body);
       } catch (e) {
@@ -759,17 +758,16 @@ export class ClientHttp2Stream extends EventEmitter {
         this._method,
         this._path,
         _recordToHeadersJson(this._headers),
-        body._bytes
+        body._raw()
       );
       const unpacked = _unpackMetaAndBody(packed);
-      const meta: any = unpacked.meta;
+      const meta = unpacked.meta;
       const rec = _headersArrayToRecord(meta.headers);
-      const respHeaders: any = {};
-      const rks = Object.keys(rec);
-      for (let i = 0; i < rks.length; i++) {
-        respHeaders[rks[i]] = rec[rks[i]];
+      const respHeaders: Record<string, string | number> = {};
+      for (const k in rec) {
+        respHeaders[k] = rec[k]!;
       }
-      respHeaders[":status"] = Number(meta.status);
+      respHeaders[":status"] = meta.status ?? 0;
       this.emit("response", respHeaders);
       if (unpacked.body.length > 0) {
         const enc = this._encoding;
@@ -800,8 +798,8 @@ export class ClientHttp2Session extends EventEmitter {
   _url: string;
   _ca: string;
   _rejectUnauthorized: boolean;
-  _connectPromise: Promise<i32>;
-  _id: i32 = -1;
+  _connectPromise: Promise<number>;
+  _id: number = -1;
   /** Negotiated TLS ALPN protocol (e.g. `"h2"`), or `""` for cleartext connections. */
   alpnProtocol: string = "";
   /** Whether the session has been closed. */
@@ -838,7 +836,7 @@ export class ClientHttp2Session extends EventEmitter {
     }
     this._connectPromise = _net.h2Connect(this._url, this._ca, this._rejectUnauthorized);
     this._connectPromise
-      .then((sid: i32) => {
+      .then((sid: number) => {
         this._id = sid;
         this.alpnProtocol = _net.h2SessionAlpn(sid);
         this.emit("connect", this);
@@ -849,7 +847,7 @@ export class ClientHttp2Session extends EventEmitter {
   }
 
   /** @internal */
-  async _ensureConnected(): Promise<i32> {
+  async _ensureConnected(): Promise<number> {
     if (this._id > 0) return this._id;
     const sid = await this._connectPromise;
     this._id = sid;

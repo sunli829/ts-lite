@@ -1,0 +1,5 @@
+console.log: end
+console.log: handled late
+uncaught Error: boom
+    at main (unhandled_rejection.ts:7)
+    at <module> (unhandled_rejection.ts:9)

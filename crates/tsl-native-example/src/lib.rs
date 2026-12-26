@@ -60,7 +60,8 @@ mod example {
         }
     }
 
-    /// Returns how many `Accumulator` instances have been dropped in this process.
+    /// Returns how many `Accumulator` instances have been dropped in this
+    /// process.
     #[ts_fn]
     pub fn dropped_accumulators() -> i32 {
         DROPPED.load(Ordering::Relaxed)
@@ -90,9 +91,9 @@ mod example {
 
     /// Brightens pixels in place.
     #[ts_fn]
-    pub fn brighten(pixels: &mut [u8], by: i32) {
+    pub fn brighten(pixels: &mut [f64], by: f64) {
         for p in pixels.iter_mut() {
-            *p = (*p as i32 + by).clamp(0, 255) as u8;
+            *p = (*p + by).clamp(0.0, 255.0);
         }
     }
 

@@ -18,14 +18,14 @@ export class Greeter {
     return this.prefix + ": " + shout(name);
   }
 
-  async greetAsync(name: string, delayMs: i32): Promise<string> {
+  async greetAsync(name: string, delayMs: number): Promise<string> {
     const out = await asyncShout(name, delayMs);
     return this.prefix + ": " + out;
   }
 }
 
-export function brightenCopy(pixels: u8[], by: i32): u8[] {
-  const out: u8[] = [];
+export function brightenCopy(pixels: number[], by: number): number[] {
+  const out: number[] = [];
   for (let i = 0; i < pixels.length; i++) {
     out.push(pixels[i]);
   }

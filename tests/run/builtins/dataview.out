@@ -1,0 +1,20 @@
+console.log: 16 false
+console.log: 2 12 true true
+console.log: 64 9 3.141592653589793 3.207375630676366e-192
+console.log: -1.5 3220701184 -1074266112
+console.log: 1234 3412 4660
+console.log: -2 65534 -2 254
+console.log: 4294967295 -1 NaN
+console.log: -1294967296 3000000000
+console.log: 44 255 -1
+console.log: 1.100000023841858 -428967904
+console.log: 0
+console.log: 0 16
+console.log: 4 0 3 0
+console.log: RangeError: Offset is outside the bounds of the DataView
+console.log: RangeError: Offset is outside the bounds of the DataView
+console.log: RangeError: Start offset 17 is outside the bounds of the buffer
+console.log: RangeError: Invalid DataView length 13
+console.log: RangeError: Invalid array buffer length
+console.log: RangeError: Offset is outside the bounds of the DataView
+console.log: 249750

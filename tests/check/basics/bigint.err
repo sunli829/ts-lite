@@ -1,10 +1,10 @@
-error[TSL2004]: cannot mix `bigint` and `number`; convert with `BigInt(...)` or `Number(...)`
+error[TSL2004]: operator `+` cannot be applied to `bigint` and `number`
  --> bigint.ts:1:11
   |
 1 | const a = 1n + 1;
   |           ^^^^^^
 
-error[TSL0900]: operator `>>>` on `bigint` is not supported yet
+error[TSL2004]: operator `>>>` cannot be applied to `bigint` and `bigint`
  --> bigint.ts:2:11
   |
 2 | const b = 5n >>> 1n;

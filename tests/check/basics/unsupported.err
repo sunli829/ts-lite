@@ -4,7 +4,7 @@ error[TSL1002]: `eval` is not supported
 1 | eval("1 + 1");
   | ^^^^^^^^^^^^^
   |
-  = help: write the code as a normal function; to load scripts at run time, let the Rust host call `vm.load_file`
+  = help: write the code as a normal function; to load scripts at run time, let the Rust host call `vm.load`
 
 error[TSL1004]: `arguments` is not supported
  --> unsupported.ts:4:10

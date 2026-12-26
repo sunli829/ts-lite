@@ -36,13 +36,13 @@ assert.strictEqual(sd.end(), "");
 const chunks: string[] = [];
 const src = Readable.from(["hello", " ", "world"]);
 const upper = new Transform({
-  transform(chunk: any, _enc: string, cb: (err?: Error | null, data?: any) => void) {
+  transform(chunk: unknown, _enc: string, cb: (err?: Error | null, data?: unknown) => void) {
     cb(null, String(chunk).toUpperCase());
   },
 });
 const pass = new PassThrough();
 const sink = new Writable({
-  write(chunk: any, _enc: string, cb: (err?: Error | null) => void) {
+  write(chunk: unknown, _enc: string, cb: (err?: Error | null) => void) {
     chunks.push(String(chunk));
     cb(null);
   },
@@ -77,7 +77,7 @@ fn stream_consumers_web_streams_backpressure_and_readline_promises() {
     run_both_modes(
         r#"
 import { Readable, Writable } from "stream";
-import consumers from "stream/consumers";
+import * as consumers from "stream/consumers";
 import { ReadableStream, WritableStream, TransformStream } from "stream/web";
 import rlPromises from "readline/promises";
 import assert from "assert";
@@ -87,7 +87,7 @@ async function runAll(): Promise<void> {
   assert.strictEqual(await consumers.text(Readable.from(["foo", "-", "bar"])), "foo-bar");
   const buf = await consumers.buffer(Readable.from(["abc", "def"]));
   assert.strictEqual(buf.toString("utf8"), "abcdef");
-  const obj: any = await consumers.json(Readable.from(['{"ok":', "true}"]));
+  const obj = await consumers.json<{ ok: boolean }>(Readable.from(['{"ok":', "true}"]));
   assert.strictEqual(obj.ok, true);
 
   // 2. Writable highWaterMark + "drain" backpressure + _final hook
@@ -96,7 +96,7 @@ async function runAll(): Promise<void> {
   const written: string[] = [];
   const slowSink = new Writable({
     highWaterMark: 4,
-    write(chunk: any, _enc: string, cb: (err?: Error | null) => void) {
+    write(chunk: unknown, _enc: string, cb: (err?: Error | null) => void) {
       written.push(String(chunk));
       Promise.resolve(undefined).then(() => cb(null));
     },
@@ -115,7 +115,8 @@ async function runAll(): Promise<void> {
     slowSink.on("finish", () => resolve(undefined));
     slowSink.end();
   });
-  assert.strictEqual(drained, true);
+  // (As in Node: no "drain" once the stream is ending.)
+  assert.strictEqual(drained, false);
   assert.strictEqual(finalized, true);
   assert.deepStrictEqual(written, ["123456"]);
 
@@ -147,7 +148,7 @@ async function runAll(): Promise<void> {
   // 4. readline/promises question()
   const prompts: string[] = [];
   const outStream = new Writable({
-    write(chunk: any, _enc: string, cb: (err?: Error | null) => void) {
+    write(chunk: unknown, _enc: string, cb: (err?: Error | null) => void) {
       prompts.push(String(chunk));
       cb(null);
     },

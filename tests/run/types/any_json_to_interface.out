@@ -1,0 +1,14 @@
+console.log: p1 2 a x undefined
+console.log: p2 0 2
+console.log: 10 A
+console.log: 20 B
+console.log: 4 c
+console.log: text 2
+console.log: 3 3 6
+console.log: 4 1,2,3,4
+console.log: 1 5 a,b
+console.log: z 14
+console.log: 2 1 true true
+console.log: 11
+console.log: 3 2
+console.log: a 1

@@ -1,0 +1,43 @@
+error[TSL2001]: type `number` does not satisfy the constraint `object` of `T`
+ --> object_type.ts:2:1
+  |
+2 | keep(1);
+  | ^^^^^^^
+
+error[TSL2001]: type `string` does not satisfy the constraint `object` of `T`
+ --> object_type.ts:3:1
+  |
+3 | keep("s");
+  | ^^^^^^^^^
+
+error[TSL2001]: expected `object`, found `number`
+ --> object_type.ts:4:17
+  |
+4 | let o: object = 5;
+  |                 ^
+  |
+  = help: primitives, `null` and `undefined` are not objects
+
+error[TSL2001]: expected `object`, found `null`
+ --> object_type.ts:5:17
+  |
+5 | let p: object = null;
+  |                 ^^^^
+  |
+  = help: primitives, `null` and `undefined` are not objects
+
+error[TSL2001]: expected `object`, found `unknown`
+ --> object_type.ts:7:17
+  |
+7 | let q: object = u;
+  |                 ^
+  |
+  = help: narrow the value first, e.g. with `instanceof` or `Array.isArray`
+
+error[TSL2010]: `a` cannot be read from `object`
+ --> object_type.ts:9:3
+  |
+9 | r.a;
+  |   ^
+  |
+  = help: narrow the value first, e.g. with `typeof` or `instanceof`

@@ -1,3 +1,9 @@
+error[TSL2001]: only `Error` values can be thrown, not `string`
+ --> exceptions.ts:1:7
+  |
+1 | throw "not an error";
+  |       ^^^^^^^^^^^^^^
+
 error[TSL2001]: a catch variable has type `Error`
  --> exceptions.ts:3:13
   |

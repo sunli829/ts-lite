@@ -42,14 +42,38 @@ export interface SpawnSyncOptions {
   env?: Record<string, string>;
 }
 
+/** {@link SpawnSyncOptions} with an `encoding`: the output is a decoded `string`. */
+export interface ExecSyncOptionsWithStringEncoding {
+  /** Working directory for the child process. */
+  cwd?: string;
+  /** Data to pass to the child process on standard input. */
+  input?: string | Buffer;
+  /** Encoding of `stdout` / `stderr`. */
+  encoding: string;
+  /** Additional or overriding environment variables for the child process. */
+  env?: Record<string, string>;
+}
+
+/** {@link SpawnSyncOptions} without an `encoding`: the output is a `Buffer`. */
+export interface ExecSyncOptionsWithBufferEncoding {
+  /** Working directory for the child process. */
+  cwd?: string;
+  /** Data to pass to the child process on standard input. */
+  input?: string | Buffer;
+  /** Must be absent. */
+  encoding?: undefined;
+  /** Additional or overriding environment variables for the child process. */
+  env?: Record<string, string>;
+}
+
 /** Result object returned by {@link spawnSync}. */
 export interface SpawnSyncReturns {
   /** Numeric exit status code of the child process. */
   status: number;
   /** Captured standard output (`string` if `encoding` was set, otherwise `Buffer`). */
-  stdout: any;
+  stdout: string | Buffer;
   /** Captured standard error (`string` if `encoding` was set, otherwise `Buffer`). */
-  stderr: any;
+  stderr: string | Buffer;
   /** Signal that terminated the process, or `null` if exited normally. */
   signal: string | null;
 }
@@ -64,8 +88,8 @@ export interface ExecResult {
 
 function inputBytes(input?: string | Buffer): u8[] {
   if (input === undefined) return [];
-  if (input instanceof Buffer) return input._bytes;
-  return Buffer.from(input, "utf8")._bytes;
+  if (input instanceof Buffer) return input._raw();
+  return Buffer.from(input, "utf8")._raw();
 }
 
 function encodeEnv(env?: Record<string, string>): string[] {
@@ -83,18 +107,18 @@ function encodeEnv(env?: Record<string, string>): string[] {
 }
 
 class ChildStdinStream extends Writable {
-  _childId: i32;
+  _childId: number;
 
-  constructor(childId: i32) {
+  constructor(childId: number) {
     super();
     this._childId = childId;
   }
 
-  _write(chunk: any, encoding: string, callback: (err?: Error | null) => void): void {
+  _write(chunk: unknown, encoding: string, callback: (err?: Error | null) => void): void {
     const bytes =
       chunk instanceof Buffer
-        ? chunk._bytes
-        : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._bytes;
+        ? chunk._raw()
+        : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._raw();
     _proc
       .childWriteStdin(this._childId, bytes)
       .then(() => {
@@ -150,7 +174,7 @@ export class ChildProcess extends EventEmitter {
   stdout: Readable;
   /** Readable stream receiving chunks from the child process's standard error. */
   stderr: Readable;
-  _id: i32;
+  _id: number;
   _stdoutDone: boolean = false;
   _stderrDone: boolean = false;
   _exited: boolean = false;
@@ -162,7 +186,7 @@ export class ChildProcess extends EventEmitter {
    * @param id - Internal host handle ID.
    * @param pid - Operating system PID of the spawned process.
    */
-  constructor(id: i32, pid: number) {
+  constructor(id: number, pid: number) {
     super();
     this._id = id;
     this.pid = pid;
@@ -312,8 +336,8 @@ export function spawnSync(
   const res = _proc.spawnSync(command, argList, cwd, stdin, envPairs);
   const status = Number(res[0]);
   const enc = options !== undefined && options.encoding !== undefined ? options.encoding : null;
-  const stdout: any = enc !== null ? res[1] : Buffer.from(res[1], "utf8");
-  const stderr: any = enc !== null ? res[2] : Buffer.from(res[2], "utf8");
+  const stdout: string | Buffer = enc !== null ? res[1] : Buffer.from(res[1], "utf8");
+  const stderr: string | Buffer = enc !== null ? res[2] : Buffer.from(res[2], "utf8");
   return { status, stdout, stderr, signal: null };
 }
 
@@ -342,8 +366,19 @@ export function spawnSync(
 export function execFileSync(
   file: string,
   args?: string[],
+  options?: ExecSyncOptionsWithBufferEncoding
+): Buffer;
+export function execFileSync(
+  file: string,
+  args: string[] | undefined,
+  options: ExecSyncOptionsWithStringEncoding
+): string;
+export function execFileSync(file: string, args?: string[], options?: SpawnSyncOptions): string | Buffer;
+export function execFileSync(
+  file: string,
+  args?: string[],
   options?: SpawnSyncOptions
-): any {
+): string | Buffer {
   const r = spawnSync(file, args, options);
   if (r.status !== 0) {
     throw new Error(`Command failed: ${file} (exit code ${r.status}): ${String(r.stderr)}`);
@@ -371,7 +406,10 @@ export function execFileSync(
  * console.log(text.trim());
  * ```
  */
-export function execSync(command: string, options?: SpawnSyncOptions): any {
+export function execSync(command: string, options?: ExecSyncOptionsWithBufferEncoding): Buffer;
+export function execSync(command: string, options: ExecSyncOptionsWithStringEncoding): string;
+export function execSync(command: string, options?: SpawnSyncOptions): string | Buffer;
+export function execSync(command: string, options?: SpawnSyncOptions): string | Buffer {
   const cwd = options !== undefined && options.cwd !== undefined ? options.cwd : "";
   const stdin: u8[] = options !== undefined ? inputBytes(options.input) : [];
   const envPairs: string[] = options !== undefined ? encodeEnv(options.env) : [];
@@ -464,10 +502,20 @@ class ChildProcessModule {
   spawnSync(command: string, args?: string[], options?: SpawnSyncOptions): SpawnSyncReturns {
     return spawnSync(command, args, options);
   }
-  execFileSync(file: string, args?: string[], options?: SpawnSyncOptions): any {
+  execFileSync(file: string, args?: string[], options?: ExecSyncOptionsWithBufferEncoding): Buffer;
+  execFileSync(
+    file: string,
+    args: string[] | undefined,
+    options: ExecSyncOptionsWithStringEncoding
+  ): string;
+  execFileSync(file: string, args?: string[], options?: SpawnSyncOptions): string | Buffer;
+  execFileSync(file: string, args?: string[], options?: SpawnSyncOptions): string | Buffer {
     return execFileSync(file, args, options);
   }
-  execSync(command: string, options?: SpawnSyncOptions): any {
+  execSync(command: string, options?: ExecSyncOptionsWithBufferEncoding): Buffer;
+  execSync(command: string, options: ExecSyncOptionsWithStringEncoding): string;
+  execSync(command: string, options?: SpawnSyncOptions): string | Buffer;
+  execSync(command: string, options?: SpawnSyncOptions): string | Buffer {
     return execSync(command, options);
   }
   execFile(file: string, args?: string[], options?: SpawnSyncOptions): Promise<ExecResult> {

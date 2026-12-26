@@ -1,0 +1,20 @@
+[package]
+name = "tsl-js"
+description = "JavaScript output of ts-lite programs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_ast_visit.workspace = true
+oxc_codegen = { workspace = true, features = ["sourcemap"] }
+oxc_diagnostics.workspace = true
+oxc_parser.workspace = true
+oxc_semantic.workspace = true
+oxc_sourcemap.workspace = true
+oxc_span.workspace = true
+oxc_syntax.workspace = true
+oxc_transformer.workspace = true
+tsl-syntax.workspace = true

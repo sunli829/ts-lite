@@ -4,17 +4,17 @@ error[TSL2006]: `Math.sqrt` takes 1 argument but 0 were given
 1 | const a = Math.sqrt();
   |           ^^^^^^^^^^^
 
-error[TSL2010]: `Math` has no function `nope`
- --> math.ts:2:16
+error[TSL2003]: cannot find function `Math.nope` in this scope
+ --> math.ts:2:11
   |
 2 | const b = Math.nope(1);
-  |                ^^^^
+  |           ^^^^^^^^^
 
-error[TSL2010]: `Math` has no property `TAU`
- --> math.ts:3:16
+error[TSL2003]: cannot find `Math.TAU` in this scope
+ --> math.ts:3:11
   |
 3 | const c = Math.TAU;
-  |                ^^^
+  |           ^^^^^^^^
 
 error[TSL2001]: expected `string`, found `number`
  --> math.ts:4:19
@@ -22,8 +22,8 @@ error[TSL2001]: expected `string`, found `number`
 4 | const d: string = Math.floor(1.5);
   |                   ^^^^^^^^^^^^^^^
 
-error[TSL2010]: `Number` has no function `parse`
- --> math.ts:5:18
+error[TSL2003]: cannot find function `Number.parse` in this scope
+ --> math.ts:5:11
   |
 5 | const e = Number.parse(1);
-  |                  ^^^^^
+  |           ^^^^^^^^^^^^

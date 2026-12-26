@@ -29,7 +29,7 @@
  * @param message - The payload passed to {@link Channel.publish}.
  * @param name - The name of the channel on which the message was published.
  */
-export type ChannelSubscriber = (message: any, name: string) => void;
+export type ChannelSubscriber = (message: unknown, name: string) => void;
 
 /**
  * A named diagnostic channel that delivers published messages synchronously
@@ -107,7 +107,7 @@ export class Channel {
    * import { channel } from "diagnostics_channel";
    *
    * const ch = channel("jobs:done");
-   * const handler = (msg: any) => console.log(msg);
+   * const handler = (msg: unknown) => console.log(msg);
    * ch.subscribe(handler);
    * ch.unsubscribe(handler); // true
    * ch.unsubscribe(handler); // false
@@ -141,7 +141,7 @@ export class Channel {
    * }
    * ```
    */
-  publish(message: any): void {
+  publish(message: unknown): void {
     const subs: ChannelSubscriber[] = [];
     for (let i = 0; i < this._subscribers.length; i++) {
       subs.push(this._subscribers[i]);
@@ -243,7 +243,7 @@ export function subscribe(name: string, onMessage: ChannelSubscriber): void {
  * ```ts
  * import { subscribe, unsubscribe } from "diagnostics_channel";
  *
- * const onMsg = (msg: any) => console.log(msg);
+ * const onMsg = (msg: unknown) => console.log(msg);
  * subscribe("net:connect", onMsg);
  * const removed = unsubscribe("net:connect", onMsg); // true
  * ```

@@ -325,8 +325,8 @@ fn to_fixed(x: f64, digits: usize) -> String {
 /// `raw` must be a live string.
 #[inline]
 pub unsafe fn parse_int_raw(raw: Raw, radix: f64) -> f64 {
-    // Fast path: one-byte sequential string with radix 10 (or 0) starting with ASCII digit.
-    // SAFETY: guaranteed by the caller.
+    // Fast path: one-byte sequential string with radix 10 (or 0) starting with
+    // ASCII digit. SAFETY: guaranteed by the caller.
     unsafe {
         if let Some(Units::One(b)) = crate::string::flat_units(raw) {
             if (radix == 10.0 || radix == 0.0)
@@ -488,8 +488,9 @@ impl Heap {
     }
 
     /// Runs a standard library function. Numbers are passed and returned
-    /// as `f64` bits, booleans as 0 / 1, absent optional
-    /// arguments as NaN (numbers) or 0 (strings).
+    /// as `f64` bits, booleans as 0 / 1, an absent optional string as 0
+    /// (`undefined`). Numbers are always given (the prelude's methods pass
+    /// the defaults) except `split`'s limit (NaN when absent).
     ///
     /// # Safety
     ///
@@ -520,7 +521,6 @@ impl Heap {
                         None => 0,
                     }
                 }
-                I::StrCharCodeAt => ret_f(self.char_code_at(a[0], f(a[1]))),
                 I::StrCodePointAt => {
                     let t = self.units(a[0]);
                     let r = match unit_index(f(a[1]), t.len(), false) {
@@ -551,19 +551,19 @@ impl Heap {
                 }
                 I::StrEndsWith => {
                     let (t, pat) = (self.units(a[0]), self.units(a[1]));
-                    let end = opt(f(a[2]), t.len(), t.len(), false);
+                    let end = clamp_index(f(a[2]), t.len(), false);
                     (pat.len() <= end && t.starts_with_at(&pat, end - pat.len())) as Raw
                 }
                 I::StrSlice => {
                     let len = crate::str_len(a[0]);
                     let start = clamp_index(f(a[1]), len, true);
-                    let end = opt(f(a[2]), len, len, true);
+                    let end = clamp_index(f(a[2]), len, true);
                     self.substring(a[0], start, end.max(start))
                 }
                 I::StrSubstring => {
                     let len = crate::str_len(a[0]);
                     let x = clamp_index(f(a[1]), len, false);
-                    let y = opt(f(a[2]), len, len, false);
+                    let y = clamp_index(f(a[2]), len, false);
                     self.substring(a[0], x.min(y), x.max(y))
                 }
                 I::StrUpper | I::StrLower => {
@@ -666,7 +666,7 @@ impl Heap {
                 }
                 I::NumToString => {
                     let r = f(a[1]);
-                    let radix = if r.is_nan() { 10 } else { num::f64_to_i32(r) };
+                    let radix = num::f64_to_i32(r);
                     if !(2..=36).contains(&radix) {
                         return Err(RuntimeError::range(
                             "toString() radix argument must be between 2 and 36",
@@ -709,7 +709,15 @@ impl Heap {
                     }
                     _ => mix(a[0]),
                 },
-                I::JsonStringify | I::JsonParse | I::AnyKeys | I::AnyHas | I::Inspect => {
+                I::JsonStringify
+                | I::JsonParse
+                | I::AnyKeys
+                | I::OwnKeys
+                | I::AnyHas
+                | I::AnyDefine
+                | I::AnyDelete
+                | I::Inspect
+                | I::ReflectDeepEqual => {
                     return Err(RuntimeError::new(
                         crate::ErrorKind::InternalError,
                         "a program intrinsic reached the heap",
@@ -729,10 +737,14 @@ impl Heap {
                     }
                     0
                 }
+                I::SetLength => {
+                    self.set_length(a[0], f(a[1]))?;
+                    0
+                }
                 I::ArrayExtra => self.array_extra(a[0]),
                 I::ArraySetExtra => {
                     self.set_array_extra(a[0], a[1]);
-                    0
+                    a[0]
                 }
                 I::WeakRefNew => self.alloc_weak_ref(a[0])?,
                 I::WeakRefDeref => Heap::weak_ref_deref(a[0]),
@@ -742,6 +754,26 @@ impl Heap {
                 I::EphemeronSetVal => {
                     self.ephemeron_set_val(a[0], a[1]);
                     0
+                }
+                I::BytesGetI8
+                | I::BytesGetU8
+                | I::BytesGetI16
+                | I::BytesGetU16
+                | I::BytesGetI32
+                | I::BytesGetU32
+                | I::BytesGetF32
+                | I::BytesGetF64
+                | I::BytesGetI64
+                | I::BytesSet8
+                | I::BytesSet16
+                | I::BytesSet32
+                | I::BytesSetF32
+                | I::BytesSetF64
+                | I::BytesSetI64 => crate::bytes::bytes_op(op, a)?,
+                I::BytesElemSlot => crate::bytes::elem_index(f(a[0]), a[1] as u32 as i32)
+                    .unwrap_or(-1) as u32 as Raw,
+                I::BytesElemIndex => {
+                    crate::bytes::elem_index(f(a[0]), a[1] as u32 as i32)? as u32 as Raw
                 }
                 I::DateNow => {
                     let ms = std::time::SystemTime::now()
@@ -759,10 +791,17 @@ impl Heap {
                 I::ConsoleLog | I::ConsoleError => {
                     let text = str_ref(a[0]);
                     let err = op == I::ConsoleError;
+                    // Write errors (a closed pipe) are ignored, as by
+                    // Node.js's console; `println!` would panic.
+                    use std::io::Write;
                     match console {
                         Some(c) => (c.0)(err, &text),
-                        None if err => eprintln!("{text}"),
-                        None => println!("{text}"),
+                        None if err => {
+                            let _ = writeln!(std::io::stderr().lock(), "{text}");
+                        }
+                        None => {
+                            let _ = writeln!(std::io::stdout().lock(), "{text}");
+                        }
                     }
                     0
                 }

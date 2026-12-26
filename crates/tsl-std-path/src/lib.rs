@@ -1,4 +1,5 @@
-//! Standard library `path`, `path/posix`, and `path/win32` modules for `ts-lite`.
+//! Standard library `path`, `path/posix`, and `path/win32` modules for
+//! `ts-lite`.
 
 use tsl_native::{ts_module, Extension, HostModule};
 

@@ -27,6 +27,24 @@
  */
 
 /**
+ * Options of the `Error` constructors (ES2022).
+ *
+ * @example
+ * ```ts
+ * try {
+ *   JSON.parse<number>("x");
+ * } catch (e) {
+ *   const err = new Error("bad config", { cause: e });
+ *   console.log(err.cause instanceof SyntaxError); // true
+ * }
+ * ```
+ */
+interface ErrorOptions {
+  /** The error (or other value) that caused the new error. */
+  cause?: unknown;
+}
+
+/**
  * Base class for runtime and user-defined exceptions.
  *
  * @remarks
@@ -59,13 +77,30 @@ class Error {
   message: string;
   /** Stack trace populated by the VM when the error is thrown, or `""` before being thrown. */
   stack: string = "";
+  /** The error that caused this one, from `options.cause` (ES2022). */
+  cause?: unknown;
   /**
    * Creates a new `Error` instance.
    *
    * @param message - Optional human-readable error description (defaults to `""`).
+   * @param options - Optional {@link ErrorOptions}: the `cause`.
    */
-  constructor(message?: string) {
+  constructor(message?: string, options?: ErrorOptions) {
     this.message = message ?? "";
+    if (options !== undefined) {
+      this.cause = options.cause;
+    }
+  }
+
+  /** `name: message` (just one of them when the other is empty). */
+  toString(): string {
+    if (this.name === "") {
+      return this.message;
+    }
+    if (this.message === "") {
+      return this.name;
+    }
+    return this.name + ": " + this.message;
   }
 }
 
@@ -96,8 +131,8 @@ class TypeError extends Error {
    *
    * @param message - Optional human-readable error description (defaults to `""`).
    */
-  constructor(message?: string) {
-    super(message);
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "TypeError";
   }
 }
@@ -131,8 +166,8 @@ class AggregateError extends Error {
    * @param errors - Array of errors to aggregate.
    * @param message - Optional human-readable error description (defaults to `""`).
    */
-  constructor(errors: Error[], message?: string) {
-    super(message);
+  constructor(errors: Error[], message?: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "AggregateError";
     this.errors = errors;
   }
@@ -162,8 +197,8 @@ class RangeError extends Error {
    *
    * @param message - Optional human-readable error description (defaults to `""`).
    */
-  constructor(message?: string) {
-    super(message);
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "RangeError";
   }
 }
@@ -192,8 +227,8 @@ class SyntaxError extends Error {
    *
    * @param message - Optional human-readable error description (defaults to `""`).
    */
-  constructor(message?: string) {
-    super(message);
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "SyntaxError";
   }
 }
@@ -221,8 +256,8 @@ class ReferenceError extends Error {
    *
    * @param message - Optional human-readable error description (defaults to `""`).
    */
-  constructor(message?: string) {
-    super(message);
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "ReferenceError";
   }
 }
@@ -245,8 +280,8 @@ class EvalError extends Error {
    *
    * @param message - Optional human-readable error description (defaults to `""`).
    */
-  constructor(message?: string) {
-    super(message);
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "EvalError";
   }
 }
@@ -275,8 +310,8 @@ class URIError extends Error {
    *
    * @param message - Optional human-readable error description (defaults to `""`).
    */
-  constructor(message?: string) {
-    super(message);
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "URIError";
   }
 }

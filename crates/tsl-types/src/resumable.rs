@@ -35,7 +35,7 @@
 //! expression's (known) type. Variables used in a single state stay local
 //! to the step function; the others are captured in boxes.
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use tsl_diagnostics::Span;
 use tsl_hir::{self as hir, CmpOp, Const, ExprKind, FuncId, LabelId, LocalId, Place, Stmt, Ty};
@@ -50,7 +50,8 @@ pub(crate) enum Mode {
     AsyncGen,
 }
 
-/// Generator resume checks for `gen.return(v)`, `gen.__close()`, and `gen.throw(e)`.
+/// Generator resume checks for `gen.return(v)`, `gen.__close()`, and
+/// `gen.throw(e)`.
 #[derive(Clone)]
 pub(crate) struct GenResume {
     pub is_return: hir::Expr,
@@ -79,7 +80,8 @@ pub(crate) struct Glue {
     pub fail: Option<(LocalId, hir::Expr)>,
     /// Generator: `#g`, the parameter of the step function.
     pub gen: Option<LocalId>,
-    /// Async / AsyncGen: `#self`, the step closure itself (mapped to `LocalId(0)`).
+    /// Async / AsyncGen: `#self`, the step closure itself (mapped to
+    /// `LocalId(0)`).
     pub self_local: Option<LocalId>,
     /// Async: `#p`, the returned promise (for zero-await fast path).
     pub promise: Option<LocalId>,
@@ -469,7 +471,7 @@ impl Lower<'_> {
                 catch: None,
                 finally: None,
             } => self.seq(body),
-            Stmt::Break(_) | Stmt::Continue(_) => unreachable!("no suspension"),
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Exhausted => unreachable!("no suspension"),
         }
     }
 
@@ -626,6 +628,7 @@ impl Lower<'_> {
                 None => Stmt::Continue(l),
             },
             Stmt::Return(v) => self.ret(v),
+            Stmt::Exhausted => Stmt::Exhausted,
             Stmt::If { cond, then, else_ } => Stmt::If {
                 cond,
                 then: self.jumps_all(then),
@@ -959,7 +962,8 @@ enum Home {
     Local(LocalId),
     /// Captured by value (read-only in step; no heap box).
     Val(u32),
-    /// Mutable inline slot in the step closure (only accessed by step; no heap box).
+    /// Mutable inline slot in the step closure (only accessed by step; no heap
+    /// box).
     Slot(u32),
     /// Captured box `index`.
     Box(u32),
@@ -1351,7 +1355,7 @@ pub(crate) fn try_lower_sync_async(f: &mut hir::Function, glue: &Glue) -> bool {
 /// Conservatively reports whether `s` could possibly throw a runtime exception.
 fn stmt_may_throw(s: &Stmt) -> bool {
     match s {
-        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Exhausted => false,
         Stmt::Let { init, .. } => expr_may_throw(init),
         Stmt::Expr(e) => expr_may_throw(e),
         Stmt::Return(e) => e.as_ref().is_some_and(expr_may_throw),
@@ -1419,20 +1423,20 @@ pub(crate) fn lower(
         .then(|| locals_push(&mut locals, "#x", glue.error_ty));
 
     // Which locals are used in several states (or by the outer function).
-    let mut seen: HashMap<LocalId, usize> = HashMap::new();
+    let mut seen: HashMap<LocalId, usize> = HashMap::default();
     let mut captured: HashSet<LocalId> = f.params.iter().copied().collect();
     captured.insert(glue.state);
     if uses_try {
         captured.insert(glue.handler);
         captured.insert(glue.error);
     }
-    let mut outer_uses = HashSet::new();
+    let mut outer_uses = HashSet::default();
     for s in glue.prologue.iter().chain(&glue.epilogue) {
         uses(s, &mut outer_uses);
     }
     captured.extend(outer_uses.iter().copied().filter(|l| *l != glue.step_var));
     for (k, body) in states.iter_mut().enumerate() {
-        let mut u = HashSet::new();
+        let mut u = HashSet::default();
         for s in body.iter_mut() {
             uses(s, &mut u);
         }
@@ -1455,7 +1459,7 @@ pub(crate) fn lower(
     }
     // Parameters that are never used inside the step function do not need to be
     // captured at all.
-    let mut step_used = HashSet::new();
+    let mut step_used = HashSet::default();
     for body in &states {
         for s in body {
             uses(s, &mut step_used);
@@ -1483,7 +1487,7 @@ pub(crate) fn lower(
         boxed: false,
     }];
     let mut step_params = vec![LocalId(0)];
-    let mut homes: HashMap<LocalId, Home> = HashMap::new();
+    let mut homes: HashMap<LocalId, Home> = HashMap::default();
     if let Some(self_local) = glue.self_local {
         homes.insert(self_local, Home::Local(LocalId(0)));
     }
@@ -1496,7 +1500,7 @@ pub(crate) fn lower(
     boxes.sort_by_key(|l| l.0);
     // Variables captured by closures and declared in a state (perhaps
     // again on each loop iteration, each time in a new box): cells.
-    let mut declared = HashSet::new();
+    let mut declared = HashSet::default();
     for body in &states {
         for s in body {
             decls(s, &mut declared);
@@ -1580,7 +1584,7 @@ pub(crate) fn lower(
         ];
     }
 
-    let mut written = HashSet::new();
+    let mut written = HashSet::default();
     for s in &body {
         writes(s, &mut written);
     }

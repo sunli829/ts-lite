@@ -15,6 +15,7 @@
  * @module
  */
 import * as _core from "native:core";
+import { getField, lengthOf } from "reflect";
 
 function hexDigit(ch: number): number {
   if (ch >= 48 && ch <= 57) return ch - 48;
@@ -195,7 +196,7 @@ export function parse(
  * ```
  */
 export function stringify(
-  obj: Record<string, any>,
+  obj: Record<string, unknown>,
   sep?: string,
   eq?: string
 ): string {
@@ -206,12 +207,13 @@ export function stringify(
   for (let i = 0; i < ks.length; i++) {
     const k = ks[i];
     const ek = escape(k);
-    const val: any = obj[k];
+    const val: unknown = obj[k];
     const isArr = Array.isArray(val);
     if (isArr) {
-      const n: number = val.length;
+      const len = lengthOf(val);
+      const n = typeof len === "number" ? len : 0;
       for (let j = 0; j < n; j++) {
-        const item: any = val[j];
+        const item = getField(val, j);
         const s =
           typeof item === "string" ||
           typeof item === "number" ||

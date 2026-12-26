@@ -1,0 +1,3 @@
+console.log: {"backgroundColor":"green"} {"color":"up"} undefined
+console.log: r,false,2 b
+console.log: true

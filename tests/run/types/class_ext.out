@@ -1,0 +1,8 @@
+console.log: ENOENT
+console.log: nope ENOENT true
+console.log: nope
+console.log: rethrown nope
+console.log: undefined
+console.log: failed ENOENT
+console.log: handled a rethrow rethrow
+console.log: true true false

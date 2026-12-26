@@ -6,6 +6,7 @@
 //! section 4) replaces it in a later stage.
 
 mod array;
+pub mod bytes;
 pub mod native;
 pub mod num;
 
@@ -16,10 +17,11 @@ mod dynobj;
 pub use array::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
     array_get_unchecked, array_len, array_pop, array_prim, array_set, array_set_u32_unchecked,
-    array_set_u64_unchecked, array_set_u8_unchecked, ElemLayout, PRIM_REF,
+    array_set_u64_unchecked, array_set_u8_unchecked, layout_of, set_array_type, ElemLayout,
+    ARRAY_TY, MAX_ARRAY_LENGTH, PRIM_REF,
 };
-pub use dict::{dict_delete, dict_get, dict_value_prim};
-pub use dynobj::{dyn_shape, dyn_slots, set_dyn, Shapes};
+pub use dict::{dict_delete, dict_entries, dict_get, dict_value_prim};
+pub use dynobj::{dyn_shape, dyn_slots, DynProp, Shapes, GETTER_KEY, HIDDEN_KEY, SETTER_KEY};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.
 pub type Raw = u64;
@@ -31,6 +33,109 @@ pub const UNDEFINED: Raw = 0;
 /// `null` as a reference: a small constant that is never an object
 /// address (below [`tsl_gc::MIN_ADDRESS`]).
 pub const NULL: Raw = 8;
+
+/// `undefined` in a `number` slot (an element read out of bounds, a missing
+/// dictionary entry, ...): a signaling NaN. Arithmetic never makes it (a
+/// signaling NaN operand gives a quiet NaN), so it stays distinct from the
+/// NaN that `undefined + 1` gives; formatting, boxing, `typeof` and the
+/// nullish tests recognize it.
+pub const UNDEFINED_F64: u64 = 0x7FF0_0000_0000_0001;
+
+/// `null` in a `number` slot (see [`UNDEFINED_F64`]).
+pub const NULL_F64: u64 = 0x7FF0_0000_0000_0002;
+
+/// The zeroed stand-in object of `tsl_mir::ConvOp::NullSafeAddr` (1024
+/// bytes, `tsl_mir::NULL_SAFE_BYTES`).
+pub static NULL_SAFE_OBJECT: [u64; 128] = [0; 128];
+
+/// `tsl_mir::ConvOp::NullSafeAddr`: `v`, or the address of
+/// [`NULL_SAFE_OBJECT`] for `undefined` / `null`.
+#[inline]
+pub fn null_safe_addr(v: Raw) -> Raw {
+    if is_nullish(v) {
+        NULL_SAFE_OBJECT.as_ptr() as Raw
+    } else {
+        v
+    }
+}
+
+/// `undefined` and `null` in a `boolean` slot (0 and 1 are `false` and
+/// `true`): even, so that a boolean is truthy exactly when its low bit is
+/// set.
+pub const UNDEFINED_BOOL: u64 = 2;
+pub const NULL_BOOL: u64 = 4;
+
+/// The primitive tags (`tsl_mir::PrimKind::tag`) whose slots hold
+/// `undefined` and `null` too.
+pub const PRIM_F64: u8 = 0;
+pub const PRIM_BOOL: u8 = 5;
+
+/// `undefined` (or `null`) in the representation of a slot of primitive
+/// tag `prim` ([`ElemLayout::prim`]; [`PRIM_REF`] for references); `None`
+/// for the integer types (ts-lite extensions), which cannot hold it.
+pub fn missing_value(prim: u8, null: bool) -> Option<Raw> {
+    match (prim, null) {
+        (PRIM_REF, false) => Some(UNDEFINED),
+        (PRIM_REF, true) => Some(NULL),
+        (PRIM_F64, false) => Some(UNDEFINED_F64),
+        (PRIM_F64, true) => Some(NULL_F64),
+        (PRIM_BOOL, false) => Some(UNDEFINED_BOOL),
+        (PRIM_BOOL, true) => Some(NULL_BOOL),
+        _ => None,
+    }
+}
+
+/// The value an element read out of bounds gives for an element of
+/// primitive tag `prim`: `undefined` in the slot's representation; `None`
+/// for the integer types, whose reads fail.
+pub fn missing_elem(prim: u8) -> Option<Raw> {
+    missing_value(prim, false)
+}
+
+/// [`UNDEFINED`] or [`NULL`] when `raw`, a primitive of tag `prim`, is
+/// that value in the primitive's representation.
+#[inline]
+pub fn prim_missing(prim: u8, raw: Raw) -> Option<Raw> {
+    match (prim, raw) {
+        (PRIM_F64, UNDEFINED_F64) | (PRIM_BOOL, UNDEFINED_BOOL) => Some(UNDEFINED),
+        (PRIM_F64, NULL_F64) | (PRIM_BOOL, NULL_BOOL) => Some(NULL),
+        _ => None,
+    }
+}
+
+/// The primitive of tag `prim` a union value holds: the boxed value, or
+/// `undefined` / `null` in the primitive's representation (0 for the
+/// integer types).
+///
+/// # Safety
+///
+/// `raw` must be nullish or a live box of a primitive of tag `prim`.
+#[inline]
+pub unsafe fn unbox_prim(prim: u8, raw: Raw) -> Raw {
+    if is_nullish(raw) {
+        return missing_of(prim, raw);
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe { *((raw as *const u8).add(8) as *const Raw) }
+}
+
+/// The missing value of tag `prim` for `undefined` / `null` value `raw`
+/// (0 for the integer types).
+#[cold]
+#[inline(never)]
+fn missing_of(prim: u8, raw: Raw) -> Raw {
+    missing_value(prim, raw == NULL).unwrap_or(0)
+}
+
+/// `String(b)` of a boolean slot.
+pub fn bool_text(raw: Raw) -> &'static str {
+    match raw as u8 {
+        0 => "false",
+        2 => "undefined",
+        4 => "null",
+        _ => "true",
+    }
+}
 
 /// Byte size of a reference stored in a class field or reference array slot.
 pub const REF_SIZE: u8 = 8;
@@ -65,11 +170,32 @@ pub fn is_nullish(v: Raw) -> bool {
     v <= NULL
 }
 
+/// What a `null` / `undefined` value was used for (`tsl_mir::NullOp`), in
+/// [`RuntimeError::null_use`].
+///
+/// Checks encode the use in the low 2 bits of a byte and the kind of key
+/// naming the property above them (`KEY_*`).
+pub mod null_use {
+    pub const USE: u8 = 0;
+    pub const READ: u8 = 1;
+    pub const WRITE: u8 = 2;
+    pub const CALL: u8 = 3;
+    pub const KEY_NONE: u8 = 0;
+    /// A string index of the program.
+    pub const KEY_NAME: u8 = 1;
+    /// An element index in an `i32` (the interpreter's register).
+    pub const KEY_INDEX_I32: u8 = 2;
+    /// An element index in an `f64`.
+    pub const KEY_INDEX_F64: u8 = 3;
+}
+
 /// Kinds of runtime errors, named after the TypeScript errors they become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     RangeError,
     TypeError,
+    /// Invalid JSON text or regular expression pattern.
+    SyntaxError,
     /// An error returned by a Rust host function.
     HostError,
     /// The VM reached a state the compiler guarantees impossible.
@@ -79,6 +205,9 @@ pub enum ErrorKind {
     /// Execution was stopped (interrupt, fuel or heap limit, design doc
     /// 6.7). TypeScript code cannot catch it.
     Interrupted,
+    /// The program asked to end with this exit code (`process.exit`).
+    /// TypeScript code cannot catch it.
+    Exit(i32),
 }
 
 impl fmt::Display for ErrorKind {
@@ -86,10 +215,12 @@ impl fmt::Display for ErrorKind {
         f.write_str(match self {
             ErrorKind::RangeError => "RangeError",
             ErrorKind::TypeError => "TypeError",
+            ErrorKind::SyntaxError => "SyntaxError",
             ErrorKind::HostError => "HostError",
             ErrorKind::InternalError => "InternalError",
             ErrorKind::Error => "Error",
             ErrorKind::Interrupted => "Interrupted",
+            ErrorKind::Exit(_) => "Exit",
         })
     }
 }
@@ -120,6 +251,10 @@ impl RuntimeError {
         Self::new(ErrorKind::RangeError, message)
     }
 
+    pub fn syntax(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::SyntaxError, message)
+    }
+
     /// `x!` (or `a.pop()!` on an empty array) where `x` is `null` or
     /// `undefined`.
     pub fn nullish() -> Self {
@@ -127,6 +262,25 @@ impl RuntimeError {
             ErrorKind::TypeError,
             "a null or undefined value was used where a non-null value is required",
         )
+    }
+
+    /// Using `value` (`null` or `undefined`) as an object, with
+    /// JavaScript's message: `op` is a [`null_use`] code, `key` the
+    /// property read or written, if known.
+    pub fn null_use(value: Raw, op: u8, key: Option<&str>) -> Self {
+        let what = if value == NULL { "null" } else { "undefined" };
+        let message = match (op, key) {
+            (null_use::READ, Some(k)) => {
+                format!("Cannot read properties of {what} (reading '{k}')")
+            }
+            (null_use::WRITE, Some(k)) => {
+                format!("Cannot set properties of {what} (setting '{k}')")
+            }
+            (null_use::WRITE, None) => format!("Cannot set properties of {what}"),
+            (null_use::CALL, k) => format!("{} is not a function", k.unwrap_or(what)),
+            _ => format!("Cannot read properties of {what}"),
+        };
+        Self::new(ErrorKind::TypeError, message)
     }
 
     pub fn host(message: impl Into<String>) -> Self {
@@ -140,6 +294,18 @@ impl RuntimeError {
 
     pub fn is_interrupt(&self) -> bool {
         self.kind == ErrorKind::Interrupted
+    }
+
+    /// Ends the program with exit code `code` (cannot be caught by
+    /// TypeScript code).
+    pub fn exit(code: i32) -> Self {
+        Self::new(ErrorKind::Exit(code), format!("process.exit({code})"))
+    }
+
+    /// Whether TypeScript `catch` / `finally` blocks let it pass: an
+    /// interrupt or an exit.
+    pub fn is_uncatchable(&self) -> bool {
+        matches!(self.kind, ErrorKind::Interrupted | ErrorKind::Exit(_))
     }
 }
 
@@ -159,7 +325,7 @@ mod regex;
 mod strfns;
 pub mod string;
 pub use strfns::{parse_int_raw, Console};
-pub use string::{str_cmp, str_eq, str_len, str_ref, StrBuilder, Units};
+pub use string::{str_cmp, str_eq, str_len, str_ref, with_units, StrBuilder, Units};
 pub use tsl_gc::{
     Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId, TypeUsage,
 };
@@ -204,13 +370,35 @@ pub struct Heap {
     weak_ty: tsl_gc::TypeId,
     /// WeakMap ephemeron entry (24B: header + weak key at +8 + value at +16).
     ephemeron_ty: tsl_gc::TypeId,
+    /// The type ids of the program's array types (see
+    /// [`Heap::register_array_types`]); other arrays have `array_ty`.
+    array_types: std::ops::Range<u32>,
+    /// The type ids of closures (see [`Heap::register_closure`]), registered
+    /// one after another.
+    closure_types: std::ops::Range<u32>,
     /// The shared strings of one unit up to 0xFF (indexed by the unit),
     /// then the empty string; always live. Boxed: generated code reads it
     /// at a fixed address ([`Heap::unit_strings_ptr`]).
     single_chars: Box<[Raw; 257]>,
     /// A reused buffer for building strings ([`Heap::concat`]).
     scratch: StrBuilder,
+    /// Dynamic areas (design doc 11.17): per object with properties beyond
+    /// its layout, an ephemeron keyed by it whose value is a dynamic object
+    /// holding them (see [`Heap::ext_area`]). An entry whose key was
+    /// collected reads as absent (its ephemeron's key is cleared before
+    /// the address can be reused) and is pruned later.
+    ext: std::collections::HashMap<Raw, Raw>,
+    /// The size of `ext` after it was last pruned.
+    ext_pruned: usize,
+    /// Per GC type id, whether it is a class type (see
+    /// [`Heap::register_class`]): their objects' `aux` is free and holds
+    /// [`EXT_BIT`].
+    class_types: Vec<bool>,
 }
+
+/// The bit of a class instance's `aux` set when it may have a dynamic area
+/// (a hint: [`Heap::ext_area`] is the truth).
+pub const EXT_BIT: u32 = 1 << 31;
 
 /// Drops the Rust value of a collected host object.
 ///
@@ -267,6 +455,7 @@ impl Heap {
         let mut gc = tsl_gc::Heap::new(config);
         let str_one_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let array_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 24].into_boxed_slice()));
+        assert_eq!(array_ty.0, array::ARRAY_TY);
         let leaf_buffer_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_buffer_ty = gc.register_type(tsl_gc::Trace::Slots {
             start: tsl_gc::HEADER_SIZE as u32,
@@ -275,7 +464,7 @@ impl Heap {
         let ref_box_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         let prim_tys: [tsl_gc::TypeId; 6] =
             std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
-        debug_assert!((0..6).all(|i| prim_tys[i].0 == prim_tys[0].0 + i as u32));
+        assert!((0..6).all(|i| prim_tys[i].0 == prim_tys[0].0 + i as u32));
         assert_eq!(leaf_box_ty.0 + 2, prim_tys[0].0);
         assert_eq!(ref_box_ty.0 + 1, prim_tys[0].0);
         let host_ty = gc.register_finalized_type(tsl_gc::Trace::Leaf, finalize_host);
@@ -315,8 +504,13 @@ impl Heap {
             str_slice_ty,
             weak_ty,
             ephemeron_ty,
+            array_types: 0..0,
+            closure_types: 0..0,
             single_chars: Box::new([0; 257]),
             scratch: StrBuilder::new(),
+            ext: std::collections::HashMap::new(),
+            ext_pruned: 0,
+            class_types: Vec::new(),
         };
         heap.alloc_single_chars();
         heap
@@ -353,7 +547,53 @@ impl Heap {
         } else {
             tsl_gc::Trace::Fields(ptr_offsets.into())
         };
-        self.gc.register_type(trace)
+        let id = self.gc.register_type(trace);
+        let i = id.0 as usize;
+        if self.class_types.len() <= i {
+            self.class_types.resize(i + 1, false);
+        }
+        self.class_types[i] = true;
+        id
+    }
+
+    /// Registers `n` array types, traced as arrays: an array of one has
+    /// that type id instead of the generic one (see [`set_array_type`]).
+    /// Returns the first.
+    pub fn register_array_types(&mut self, n: u32) -> u32 {
+        let ids: Vec<u32> = (0..n)
+            .map(|_| {
+                self.gc
+                    .register_type(tsl_gc::Trace::Fields(vec![8, 24].into_boxed_slice()))
+                    .0
+            })
+            .collect();
+        let first = ids.first().copied().unwrap_or(0);
+        debug_assert!(ids.iter().enumerate().all(|(i, &t)| t == first + i as u32));
+        self.array_types = first..first + n;
+        first
+    }
+
+    /// The type id of array type `i` (see [`Heap::register_array_types`]).
+    pub fn array_type_id(&self, i: u32) -> u32 {
+        debug_assert!(i < self.array_types.len() as u32);
+        self.array_types.start + i
+    }
+
+    /// The type id of array type 0 (the others follow).
+    pub fn array_types_base(&self) -> u32 {
+        self.array_types.start
+    }
+
+    /// The index among [`Heap::register_array_types`] of type id `t`.
+    pub fn array_type_index(&self, t: u32) -> Option<u32> {
+        self.array_types
+            .contains(&t)
+            .then(|| t - self.array_types.start)
+    }
+
+    /// Whether `t` is the type id of an array.
+    pub fn is_array_type(&self, t: u32) -> bool {
+        t == self.array_ty.0 || self.array_types.contains(&t)
     }
 
     /// Registers the object type of a closure capture environment whose 64-bit
@@ -364,7 +604,19 @@ impl Heap {
         } else {
             tsl_gc::Trace::Fields(ptr_offsets.into())
         };
-        self.gc.register_type(trace)
+        let id = self.gc.register_type(trace);
+        if self.closure_types.is_empty() {
+            self.closure_types = id.0..id.0 + 1;
+        } else {
+            debug_assert_eq!(id.0, self.closure_types.end);
+            self.closure_types.end = id.0 + 1;
+        }
+        id
+    }
+
+    /// Whether type id `t` is a closure's.
+    pub fn is_closure_type(&self, t: u32) -> bool {
+        self.closure_types.contains(&t)
     }
 
     /// The inline caches, for generated code (see [`Heap::ics`]).
@@ -411,7 +663,12 @@ impl Heap {
     }
 
     /// Boxes a primitive value (`kind` in `PrimKind` order) for a union.
+    /// `undefined` / `null` in a `number` or `boolean` slot become those
+    /// values.
     pub fn alloc_prim(&mut self, kind: u8, raw: Raw) -> Raw {
+        if let Some(missing) = prim_missing(kind, raw) {
+            return missing;
+        }
         let obj = self.gc.alloc(self.prim_tys[kind as usize], 16, 0).as_ptr() as Raw;
         // SAFETY: the box has an 8-byte slot after its header.
         unsafe { *((obj as *mut u8).add(8) as *mut Raw) = raw };
@@ -433,9 +690,10 @@ impl Heap {
         let t = unsafe { type_id_of(raw) };
         if string::is_str_type(t) {
             ValueKind::Str
-        } else if t == self.array_ty.0 {
+        } else if self.is_array_type(t) {
             ValueKind::Array
-        } else if let Some(i) = self.prim_tys.iter().position(|p| p.0 == t) {
+        } else if let Some(i) = t.checked_sub(self.prim_tys[0].0).filter(|&i| i < 6) {
+            // The boxed primitive types are consecutive (see `Heap::new`).
             ValueKind::Prim(i as u8)
         } else {
             ValueKind::Object(t)
@@ -449,20 +707,90 @@ impl Heap {
 
     /// Collects garbage fully; `roots` must mark every live reference.
     pub fn collect(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
-        let single = &self.single_chars;
+        let (single, ext) = (&self.single_chars, &self.ext);
         self.gc.collect(|m| {
-            single.iter().for_each(|&s| m.mark(s));
+            // SAFETY: the single-character strings live as long as the heap;
+            // the dynamic areas' ephemerons are live (their keys are weak).
+            single.iter().for_each(|&s| unsafe { m.mark(s) });
+            ext.values().for_each(|&e| unsafe { m.mark(e) });
             roots(m)
-        })
+        });
+        self.prune_ext();
     }
 
     /// Does some collection work at a safepoint (see [`tsl_gc::Heap::step`]).
     pub fn step(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
-        let single = &self.single_chars;
+        let (single, ext) = (&self.single_chars, &self.ext);
         self.gc.step(|m| {
-            single.iter().for_each(|&s| m.mark(s));
+            // SAFETY: as in `collect`.
+            single.iter().for_each(|&s| unsafe { m.mark(s) });
+            ext.values().for_each(|&e| unsafe { m.mark(e) });
             roots(m)
         })
+    }
+
+    /// Drops the dynamic areas of collected objects.
+    fn prune_ext(&mut self) {
+        // SAFETY: the table's ephemerons are live (marked as roots).
+        self.ext
+            .retain(|&k, &mut ep| unsafe { Heap::ephemeron_key(ep) } == k);
+        self.ext_pruned = self.ext.len();
+    }
+
+    /// The dynamic area of `obj` (a dynamic object holding its properties
+    /// beyond its layout), if it has one.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live object of this heap.
+    pub unsafe fn ext_area(&self, obj: Raw) -> Option<Raw> {
+        if self.ext.is_empty() {
+            return None;
+        }
+        // SAFETY: guaranteed by the caller.
+        let t = unsafe { type_id_of(obj) } as usize;
+        if self.class_types.get(t) == Some(&true) && unsafe { aux_of(obj) } & EXT_BIT == 0 {
+            return None;
+        }
+        let &ep = self.ext.get(&obj)?;
+        // SAFETY: the table holds live ephemerons; a collected key reads
+        // as cleared (the address may have been reused since).
+        unsafe { (Heap::ephemeron_key(ep) == obj).then(|| Heap::ephemeron_val(ep)) }
+    }
+
+    /// Whether some object may have a dynamic area (reflection on any
+    /// object needs to look only then).
+    pub fn has_ext_areas(&self) -> bool {
+        !self.ext.is_empty()
+    }
+
+    /// The dynamic area of `obj`, made when it has none; `None` for values
+    /// that cannot have properties (primitives, strings).
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a valid reference value of this heap.
+    pub unsafe fn ext_area_or_new(&mut self, obj: Raw) -> Option<Raw> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if !self.is_weak_target(obj) || self.is_dyn(obj) {
+                return None;
+            }
+            if let Some(d) = self.ext_area(obj) {
+                return Some(d);
+            }
+            if self.ext.len() >= 2 * self.ext_pruned + 16 {
+                self.prune_ext();
+            }
+            let d = self.alloc_dyn(&[], &[]);
+            let ep = self.alloc_ephemeron(obj, d).ok()?;
+            self.ext.insert(obj, ep);
+            let t = type_id_of(obj) as usize;
+            if self.class_types.get(t) == Some(&true) {
+                (*(obj as *mut tsl_gc::ObjHeader)).aux |= EXT_BIT;
+            }
+            Some(d)
+        }
     }
 
     /// Whether incremental marking is in progress (the write barrier is
@@ -473,27 +801,26 @@ impl Heap {
 
     /// The write barrier: call with each reference stored into a heap
     /// object (0 is ignored).
-    pub fn shade(&mut self, raw: Raw) {
-        self.gc.shade(raw)
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be `null`, `undefined` or a live object of this heap.
+    pub unsafe fn shade(&mut self, raw: Raw) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.gc.shade(raw) }
     }
 
     /// Full write barrier for storing reference `val` into heap object
     /// `container`.
-    #[inline(always)]
-    pub fn write_barrier(&mut self, container: Raw, val: Raw) {
-        self.gc.write_barrier(container, val);
-    }
-
-    /// Sets the shape and slots of a dynamic object, with the write
-    /// barrier.
     ///
     /// # Safety
     ///
-    /// As for [`set_dyn`].
-    pub unsafe fn set_dyn_shaded(&mut self, obj: Raw, shape: u32, slots: Raw) {
-        self.gc.write_barrier(obj, slots);
+    /// `container` and `val` must each be `null`, `undefined` or a live
+    /// object of this heap.
+    #[inline(always)]
+    pub unsafe fn write_barrier(&mut self, container: Raw, val: Raw) {
         // SAFETY: guaranteed by the caller.
-        unsafe { set_dyn(obj, shape, slots) }
+        unsafe { self.gc.write_barrier(container, val) }
     }
 
     pub fn stats(&self) -> GcStats {
@@ -515,7 +842,7 @@ impl Heap {
             Some("String(cons)")
         } else if tid == self.str_slice_ty {
             Some("String(slice)")
-        } else if tid == self.array_ty {
+        } else if self.is_array_type(tid.0) {
             Some("Array")
         } else if tid == self.leaf_buffer_ty {
             Some("ArrayBuffer(leaf)")
@@ -552,12 +879,13 @@ impl Heap {
         }
     }
 
-    /// Returns whether `raw` is a valid weak target/key (non-null, non-primitive,
-    /// non-string heap object).
+    /// Returns whether `raw` is a valid weak target/key (non-null,
+    /// non-primitive, non-string heap object).
     ///
     /// # Safety
     ///
-    /// `raw` must be a valid reference value (`UNDEFINED`, `NULL`, or a live object).
+    /// `raw` must be a valid reference value (`UNDEFINED`, `NULL`, or a live
+    /// object).
     pub unsafe fn is_weak_target(&self, raw: Raw) -> bool {
         if raw < tsl_gc::MIN_ADDRESS {
             return false;
@@ -588,7 +916,8 @@ impl Heap {
     ///
     /// # Safety
     ///
-    /// `cell` must be a live `WeakRef` cell allocated by [`Self::alloc_weak_ref`].
+    /// `cell` must be a live `WeakRef` cell allocated by
+    /// [`Self::alloc_weak_ref`].
     #[inline]
     pub unsafe fn weak_ref_deref(cell: Raw) -> Raw {
         // SAFETY: `cell` stores `target` at offset `HEADER_SIZE`.
@@ -690,10 +1019,119 @@ mod tests {
             assert_eq!(str_ref(b), "x");
             assert_eq!(str_ref(empty), "");
         }
-        heap.collect(|m| m.mark(a));
+        heap.collect(|m| unsafe { m.mark(a) });
         // "héllo" (one byte per unit) and the shared strings remain.
         assert_eq!(heap.stats().bytes_in_use, 16 + string::SHARED_BYTES);
         // SAFETY: `a` was kept alive.
         assert_eq!(unsafe { str_ref(a) }, "héllo");
+    }
+    fn ext_heap() -> Heap {
+        Heap::new(GcConfig {
+            gc_percent: 100,
+            min_heap: 0,
+            incremental: true,
+            memory_limit: 0,
+            verify: true,
+        })
+    }
+
+    /// The value of data property `key` of `obj`'s dynamic area, as a
+    /// string.
+    unsafe fn ext_str(heap: &Heap, obj: Raw, key: &str) -> Option<String> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let d = heap.ext_area(obj)?;
+            heap.dyn_slot_value(d, key).map(|v| str_ref(v).to_string())
+        }
+    }
+
+    #[test]
+    fn dynamic_areas_live_and_die_with_their_objects() {
+        let mut heap = ext_heap();
+        let class = heap.register_class(&[8]);
+        let kept = heap.alloc_object(class, 16);
+        let lost = heap.alloc_object(class, 16);
+        let plain = heap.alloc_object(class, 16);
+        // SAFETY: all values come from `heap` and are rooted while used.
+        unsafe {
+            assert!(heap.ext_area(kept).is_none());
+            assert!(!heap.has_ext_areas());
+            for (obj, text) in [(kept, "kept"), (lost, "lost")] {
+                let d = heap.ext_area_or_new(obj).unwrap();
+                let v = heap.alloc_str(text);
+                heap.dyn_put(d, "code", v).unwrap();
+            }
+            assert_eq!(aux_of(kept) & EXT_BIT, EXT_BIT);
+            assert_eq!(aux_of(plain), 0);
+            assert!(heap.ext_area(plain).is_none());
+            heap.collect(|m| {
+                m.mark(kept);
+                m.mark(plain);
+            });
+            assert_eq!(ext_str(&heap, kept, "code").as_deref(), Some("kept"));
+            // The collected object's entry is gone.
+            assert_eq!(heap.ext.len(), 1);
+            // A property added after a collection, in a young value.
+            let d = heap.ext_area(kept).unwrap();
+            let v = heap.alloc_str("again");
+            heap.dyn_put(d, "other", v).unwrap();
+            heap.dyn_put(d, "code", v).unwrap();
+            heap.collect(|m| m.mark(kept));
+            assert_eq!(ext_str(&heap, kept, "code").as_deref(), Some("again"));
+            assert_eq!(ext_str(&heap, kept, "other").as_deref(), Some("again"));
+            let props: Vec<String> = heap
+                .dyn_props(heap.ext_area(kept).unwrap(), false)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(props, ["code", "other"]);
+            assert!(heap.dyn_delete(heap.ext_area(kept).unwrap(), "code"));
+            assert_eq!(ext_str(&heap, kept, "code"), None);
+            assert_eq!(ext_str(&heap, kept, "other").as_deref(), Some("again"));
+        }
+    }
+
+    #[test]
+    fn dynamic_areas_survive_incremental_and_minor_collections() {
+        let mut heap = ext_heap();
+        let class = heap.register_class(&[8]);
+        let objs: Vec<Raw> = (0..200).map(|_| heap.alloc_object(class, 16)).collect();
+        // SAFETY: all values come from `heap`; `objs` are rooted.
+        unsafe {
+            for (i, &o) in objs.iter().enumerate() {
+                let d = heap.ext_area_or_new(o).unwrap();
+                let v = heap.alloc_str(format!("v{i}"));
+                heap.dyn_put(d, "k", v).unwrap();
+                // Garbage, so that steps collect.
+                for _ in 0..50 {
+                    heap.alloc_str(format!("garbage{i}"));
+                }
+                if heap.should_collect() {
+                    heap.step(|m| objs.iter().for_each(|&o| m.mark(o)));
+                }
+            }
+            for _ in 0..20 {
+                heap.step(|m| objs.iter().for_each(|&o| m.mark(o)));
+            }
+            heap.collect(|m| objs.iter().for_each(|&o| m.mark(o)));
+            for (i, &o) in objs.iter().enumerate() {
+                assert_eq!(ext_str(&heap, o, "k"), Some(format!("v{i}")));
+            }
+        }
+    }
+
+    #[test]
+    fn values_without_properties_get_no_dynamic_area() {
+        let mut heap = ext_heap();
+        let s = heap.alloc_str("text");
+        let n = heap.alloc_prim(0, 1.5f64.to_bits());
+        // SAFETY: the values come from `heap`.
+        unsafe {
+            assert!(heap.ext_area_or_new(s).is_none());
+            assert!(heap.ext_area_or_new(n).is_none());
+            assert!(heap.ext_area_or_new(NULL).is_none());
+            let d = heap.alloc_dyn(&[], &[]);
+            assert!(heap.ext_area_or_new(d).is_none());
+        }
     }
 }

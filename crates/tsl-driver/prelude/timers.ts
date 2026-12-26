@@ -39,7 +39,7 @@ function __timerDelay(ms: number | undefined): number {
  * (such as promise reactions) queued by `f` are drained immediately after `f`
  * returns.
  *
- * @param f - Callback function to execute when the timer expires.
+ * @param f - Callback function to execute when the timer expires, with `args`.
  * @param ms - Delay in milliseconds before invocation. Values less than `1`, `NaN`, or omitted default to `1` ms.
  * @returns Numeric timer identifier that can be passed to {@link clearTimeout}.
  *
@@ -54,9 +54,9 @@ function __timerDelay(ms: number | undefined): number {
  * await delay(50);
  * ```
  */
-function setTimeout(f: () => void, ms?: number): number {
+function setTimeout(f: (...args: any[]) => void, ms?: number, ...args: any[]): number {
   __timerId++;
-  __timerStart(__timerDelay(ms), __timerId, (_: undefined): void => f());
+  __timerStart(__timerDelay(ms), __timerId, (_: undefined): void => f(...args));
   return __timerId;
 }
 
@@ -85,13 +85,13 @@ function setTimeout(f: () => void, ms?: number): number {
  * }, 25);
  * ```
  */
-function setInterval(f: () => void, ms?: number): number {
+function setInterval(f: (...args: any[]) => void, ms?: number, ...args: any[]): number {
   __timerId++;
   const id = __timerId;
   const d = __timerDelay(ms);
   function tick(_: undefined): void {
     __timerStart(d, id, tick);
-    f();
+    f(...args);
   }
   __timerStart(d, id, tick);
   return id;

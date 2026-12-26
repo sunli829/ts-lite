@@ -61,7 +61,7 @@ fn class_ty<T: 'static>() -> Type {
 ///     "count.ts",
 ///     r#"
 /// import { Counter } from "host:count";
-/// export function run(): i32 { const c = new Counter(10); c.next(); return c.next(); }
+/// export function run(): number { const c = new Counter(10); c.next(); return c.next(); }
 /// "#,
 /// )
 /// .unwrap();

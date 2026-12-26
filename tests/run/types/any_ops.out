@@ -1,0 +1,31 @@
+console.log: 1 2 3 undefined
+console.log: ts 3
+console.log: 5
+console.log: 3 2
+console.log: 5
+console.log: 5 added 15
+console.log: 6 P
+console.log: 5
+console.log: 2
+console.log: cannot convert a string to `number`
+console.log: 5
+console.log: cannot convert a number to `string`
+console.log: 6 57 x5 10 6 true true true
+console.log: truthy
+console.log: 1
+console.log: a=5 b=7
+console.log: fallback true
+console.log: 1 one
+console.log: 50
+console.log: 4 5 5 4
+console.log: a1
+console.log: 11 z! 12 12 11
+console.log: 6
+console.log: 1
+console.log: two
+console.log: 3
+console.log: 6
+console.log: h
+console.log: e
+console.log: y
+console.log: the value is not iterable

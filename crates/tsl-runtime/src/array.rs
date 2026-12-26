@@ -22,7 +22,7 @@
 
 use tsl_gc::{ObjHeader, HEADER_SIZE};
 
-use crate::{Heap, Raw};
+use crate::{ErrorKind, Heap, Raw, RuntimeError};
 
 pub(crate) const ARRAY_SIZE: usize = 32;
 
@@ -46,7 +46,7 @@ pub const PRIM_REF: u8 = 0xff;
 /// # Safety
 ///
 /// `arr` must be a live array of a [`Heap`].
-pub(crate) unsafe fn layout_of(arr: Raw) -> ElemLayout {
+pub unsafe fn layout_of(arr: Raw) -> ElemLayout {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let a = &*obj(arr);
@@ -83,6 +83,45 @@ const _: () = assert!(std::mem::offset_of!(ArrayObj, extra) == 24);
 
 fn obj(arr: Raw) -> *mut ArrayObj {
     arr as *mut ArrayObj
+}
+
+/// The GC type id of arrays without a type of their own (made by the
+/// runtime or the host; see [`crate::Heap::register_array_types`]).
+pub const ARRAY_TY: u32 = 1;
+
+/// Gives array `arr` type id `tid` (one of
+/// [`crate::Heap::register_array_types`]) unless it has one. Nothing for
+/// `undefined` / `null` (a missing array, e.g. a dictionary entry).
+///
+/// # Safety
+///
+/// `arr` must be a live array, `undefined` or `null`.
+pub unsafe fn set_array_type(arr: Raw, tid: u32) {
+    if crate::is_nullish(arr) {
+        return;
+    }
+    // SAFETY: guaranteed by the caller; all array type ids are traced
+    // alike.
+    unsafe {
+        let a = &mut *obj(arr);
+        if a.header.type_id == ARRAY_TY {
+            a.header.type_id = tid;
+        }
+    }
+}
+
+/// The greatest length of an array (JavaScript allows `2^32 - 1`): with
+/// it, the sum of two lengths or indices is an `i32` (bounds-check
+/// elimination relies on this).
+pub const MAX_ARRAY_LENGTH: u32 = 1 << 30;
+
+/// Writes past the end of an array fill the gap with `undefined` up to
+/// this index (16M elements); further is a `RangeError`.
+pub const MAX_SPARSE_INDEX: u32 = 1 << 24;
+
+/// The error for a length beyond [`MAX_ARRAY_LENGTH`].
+fn invalid_length() -> RuntimeError {
+    RuntimeError::new(ErrorKind::RangeError, "Invalid array length")
 }
 
 /// Length of an array.
@@ -161,7 +200,8 @@ pub unsafe fn array_get_u64_unchecked(arr: Raw, i: u32) -> Raw {
     }
 }
 
-/// Writes a 1-byte primitive element (`u8` / `boolean`) without bounds checks or write barrier.
+/// Writes a 1-byte primitive element (`u8` / `boolean`) without bounds checks
+/// or write barrier.
 ///
 /// # Safety
 ///
@@ -174,7 +214,8 @@ pub unsafe fn array_set_u8_unchecked(arr: Raw, i: u32, v: Raw) {
     }
 }
 
-/// Writes a 4-byte primitive element (`i32` / `f32`) without bounds checks or write barrier.
+/// Writes a 4-byte primitive element (`i32` / `f32`) without bounds checks or
+/// write barrier.
 ///
 /// # Safety
 ///
@@ -187,7 +228,8 @@ pub unsafe fn array_set_u32_unchecked(arr: Raw, i: u32, v: Raw) {
     }
 }
 
-/// Writes an 8-byte primitive element (`f64` / `i64`) without bounds checks or write barrier.
+/// Writes an 8-byte primitive element (`f64` / `i64`) without bounds checks or
+/// write barrier.
 ///
 /// # Safety
 ///
@@ -245,6 +287,23 @@ pub unsafe fn array_set(arr: Raw, i: i64, v: Raw) -> bool {
     }
 }
 
+/// Sets element `i` (< length) of an array of references, with the write
+/// barrier.
+///
+/// # Safety
+///
+/// `arr` must be a live array of references of `heap` with more than `i`
+/// elements, and `v` a valid reference value.
+pub(crate) unsafe fn array_set_barriered(heap: &mut Heap, arr: Raw, i: u32, v: Raw) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        debug_assert!(i < array_len(arr));
+        let buf = (*obj(arr)).buffer;
+        heap.write_barrier(buf, v);
+        write(slot(arr, i), (*obj(arr)).elem_size, v);
+    }
+}
+
 /// Removes and returns the last element, or `None` when empty.
 ///
 /// # Safety
@@ -265,6 +324,24 @@ pub unsafe fn array_pop(arr: Raw) -> Option<Raw> {
         write(p, a.elem_size, 0);
         a.header.aux = len - 1;
         Some(v)
+    }
+}
+
+/// Shortens the array to `len` elements (`len` at most its length).
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`] and `len <= array_len(arr)`.
+pub unsafe fn array_truncate(arr: Raw, len: u32) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let old = array_len(arr);
+        let elem_size = (*obj(arr)).elem_size;
+        for i in len..old {
+            // Unused slots stay zero (see `array_pop`).
+            write(slot(arr, i), elem_size, 0);
+        }
+        (*obj(arr)).header.aux = len;
     }
 }
 
@@ -343,7 +420,11 @@ impl Heap {
     /// Allocates a reference array initialized directly from `elems`, avoiding
     /// redundant zero-initialization of the array object and element buffer.
     #[inline]
-    pub(crate) fn alloc_ref_array_from_slice(&mut self, elems: &[Raw]) -> Raw {
+    /// # Safety
+    ///
+    /// Each element must be `null`, `undefined` or a live object of this
+    /// heap.
+    pub(crate) unsafe fn alloc_ref_array_from_slice(&mut self, elems: &[Raw]) -> Raw {
         let len = elems.len() as u32;
         if len == 0 {
             return self.alloc_array(
@@ -381,7 +462,8 @@ impl Heap {
         }
         if self.gc.is_marking() {
             for &v in elems {
-                self.gc.shade(v);
+                // SAFETY: guaranteed by the caller.
+                unsafe { self.gc.shade(v) };
             }
         }
         arr
@@ -411,6 +493,52 @@ impl Heap {
         }
     }
 
+    /// Assigns `len` to the `length` of `target` (an interface value: an
+    /// array or a string). An array is shortened, or grown with `undefined`
+    /// (up to [`MAX_SPARSE_INDEX`]); a length that is not a valid array
+    /// length is a `RangeError`. A string's length is read-only (`TypeError`,
+    /// as in strict mode).
+    ///
+    /// # Safety
+    ///
+    /// `target` must be a live array or string of this heap.
+    pub unsafe fn set_length(&mut self, target: Raw, len: f64) -> Result<(), RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if self.kind_of(target) == crate::ValueKind::Str {
+                return Err(RuntimeError::new(
+                    ErrorKind::TypeError,
+                    format!(
+                        "Cannot assign to read only property 'length' of string '{}'",
+                        crate::str_ref(target)
+                    ),
+                ));
+            }
+            if !(len >= 0.0 && len <= u32::MAX as f64 && len.fract() == 0.0) {
+                return Err(invalid_length());
+            }
+            let len = len as u32;
+            let old = array_len(target);
+            if len > old {
+                // (Grown: `undefined` in the new slots; see `array_set_grow`.)
+                if len > MAX_SPARSE_INDEX {
+                    return Err(RuntimeError::new(
+                        ErrorKind::RangeError,
+                        format!("Cannot grow an array of length {old} to {len}"),
+                    ));
+                }
+                let hole = crate::missing_elem(layout_of(target).prim).unwrap_or(0);
+                self.array_reserve(target, len);
+                for _ in old..len {
+                    self.array_push(target, hole)?;
+                }
+                return Ok(());
+            }
+            array_truncate(target, len);
+            Ok(())
+        }
+    }
+
     /// Ensures `arr` has backing capacity for at least `min_cap` elements.
     ///
     /// # Safety
@@ -431,6 +559,7 @@ impl Heap {
                     },
                 )
             };
+            let min_cap = min_cap.min(MAX_ARRAY_LENGTH);
             if min_cap <= cap {
                 return;
             }
@@ -512,12 +641,43 @@ impl Heap {
         }
     }
 
+    /// `arr[i] = v` at or past the end (`i >= length`): appends, first
+    /// filling the slots between with `undefined` (in the element's
+    /// representation, 0 for the integer types), as holes read in
+    /// JavaScript. `false` for a negative index or one at or above
+    /// [`MAX_SPARSE_INDEX`] (an engine would switch to a dictionary there).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap and `v` a value of its
+    /// element type.
+    pub unsafe fn array_set_grow(
+        &mut self,
+        arr: Raw,
+        i: i64,
+        v: Raw,
+    ) -> Result<bool, RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let len = array_len(arr) as i64;
+            if i < len || i >= MAX_SPARSE_INDEX as i64 {
+                return Ok(false);
+            }
+            let hole = crate::missing_elem(layout_of(arr).prim).unwrap_or(0);
+            for _ in len..i {
+                self.array_push(arr, hole)?;
+            }
+            self.array_push(arr, v)?;
+            Ok(true)
+        }
+    }
+
     /// Appends `v` and returns the new length.
     ///
     /// # Safety
     ///
     /// `arr` must be a live array of this heap.
-    pub unsafe fn array_push(&mut self, arr: Raw, v: Raw) -> u32 {
+    pub unsafe fn array_push(&mut self, arr: Raw, v: Raw) -> Result<u32, RuntimeError> {
         // SAFETY: guaranteed by the caller.
         unsafe {
             let (len, cap, layout) = {
@@ -533,7 +693,12 @@ impl Heap {
                 )
             };
             if len == cap {
-                let new_cap = (cap.saturating_mul(2)).max(4);
+                if len >= MAX_ARRAY_LENGTH {
+                    return Err(invalid_length());
+                }
+                // (Capacity never exceeds the maximum length, so code that
+                // stores in place while `len < cap` stays within it.)
+                let new_cap = cap.saturating_mul(2).clamp(4, MAX_ARRAY_LENGTH);
                 let buffer = self.alloc_buffer_grow(layout, new_cap);
                 let a = &mut *obj(arr);
                 if a.buffer != 0 {
@@ -553,7 +718,7 @@ impl Heap {
             }
             write(slot(arr, len), layout.size, v);
             (*obj(arr)).header.aux = len + 1;
-            len + 1
+            Ok(len + 1)
         }
     }
 }
@@ -577,7 +742,10 @@ mod tests {
             assert_eq!(array_len(arr), 2);
             assert_eq!(array_get(arr, 1), Some(0));
             for i in 0..100u32 {
-                assert_eq!(heap.array_push(arr, (i as i32 - 50) as u32 as Raw), i + 3);
+                assert_eq!(
+                    heap.array_push(arr, (i as i32 - 50) as u32 as Raw),
+                    Ok(i + 3)
+                );
             }
             assert!(array_set(arr, 0, 7));
             assert!(!array_set(arr, 102, 1));
@@ -608,12 +776,12 @@ mod tests {
         for i in 0..1000 {
             let s = heap.alloc_str(format!("s{i}"));
             // SAFETY: `arr` is alive.
-            unsafe { heap.array_push(arr, s) };
+            unsafe { heap.array_push(arr, s) }.unwrap();
             heap.alloc_str("garbage");
         }
         // SAFETY: as above.
         let popped = unsafe { array_pop(arr) }.unwrap();
-        heap.collect(|m| m.mark(arr));
+        heap.collect(|m| unsafe { m.mark(arr) });
         // SAFETY: elements are reachable from `arr`.
         unsafe {
             assert_eq!(crate::str_ref(array_get(arr, 998).unwrap()), "s998");

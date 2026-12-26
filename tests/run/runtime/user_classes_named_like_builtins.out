@@ -1,0 +1,3 @@
+console.log: RegExp { source: 'x' } __bigint { n: 5 } Uint8Array { len: 2 }
+console.log: object [{"source":"x"},{"n":5},{"len":2}]
+console.log: bigint /y/g

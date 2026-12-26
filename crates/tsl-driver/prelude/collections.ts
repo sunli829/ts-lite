@@ -18,6 +18,64 @@
  * @module
  */
 
+declare module "native:hash" {
+  /** The identity hash of an object (not `null` or `undefined`). */
+  export function ref<T>(value: T): i32;
+}
+
+import {
+  str as __hashStr,
+  num as __hashNum,
+  value as __hashValue,
+  ref as __hashRef,
+} from "native:hash";
+
+/** Weak references and ephemerons (`WeakRef`, `WeakMap`, `WeakSet`). */
+declare module "native:weak" {
+  /** A weak reference cell to `target` (a `TypeError` for a primitive). */
+  export function newRef(target: unknown): unknown;
+  /** The target of a weak reference cell, `undefined` once collected. */
+  export function deref<T>(cell: unknown): T | undefined;
+  /** An ephemeron: `value` is kept while `key` is alive. */
+  export function newEntry<V>(key: unknown, value: V | undefined): unknown;
+  /** The key of an ephemeron, `undefined` once collected. */
+  export function entryKey<K>(entry: unknown): K | undefined;
+  /** The value of an ephemeron, `undefined` once its key is collected. */
+  export function entryValue<V>(entry: unknown): V | undefined;
+  /** Replaces the value of an ephemeron. */
+  export function setEntryValue<V>(entry: unknown, value: V | undefined): void;
+}
+
+import {
+  newRef as __weakRefNew,
+  deref as __weakRefDeref,
+  newEntry as __ephemeronNew,
+  entryKey as __ephemeronKey,
+  entryValue as __ephemeronVal,
+  setEntryValue as __ephemeronSetVal,
+} from "native:weak";
+
+/**
+ * The hash of a key: strings and numbers by value, objects by identity,
+ * other values through their runtime representation. The type tests fold
+ * away for a key type known when the collection is instantiated.
+ */
+function __hash<T>(k: T): i32 {
+  if (typeof k === "string") {
+    return __hashStr(k);
+  }
+  if (typeof k === "number") {
+    return __hashNum(k);
+  }
+  if (typeof k === "boolean") {
+    return __hashNum(k ? 1 : 0);
+  }
+  if ((typeof k === "object" || typeof k === "function") && k !== null) {
+    return __hashRef(k);
+  }
+  return __hashValue(k);
+}
+
 function __sameKey<K>(a: K, b: K): boolean {
   return a === b || (a !== a && b !== b);
 }
@@ -531,6 +589,17 @@ class Set<T> {
     return this.map.keys();
   }
   /**
+   * Returns a generator yielding `[value, value]` for every element in the
+   * set in insertion order (the same shape as `Map.prototype.entries`).
+   *
+   * @returns Generator of `[value, value]` pairs.
+   */
+  *entries(): Generator<[T, T]> {
+    for (const x of this.map.keys()) {
+      yield [x, x];
+    }
+  }
+  /**
    * Default iterator for `Set`, yielding every element in insertion order.
    *
    * @returns Generator of set elements.
@@ -554,7 +623,7 @@ class Set<T> {
  * ```
  */
 class WeakRef<T> {
-  private cell: any;
+  private cell: unknown;
 
   /**
    * Creates a weak reference targeting `target`.
@@ -616,7 +685,7 @@ class WeakRef<T> {
  * ```
  */
 class WeakMap<K, V> {
-  private eps: any[] = [];
+  private eps: unknown[] = [];
   private hashes: i32[] = [];
   private live: boolean[] = [];
   private count: i32 = 0;
@@ -689,7 +758,7 @@ class WeakMap<K, V> {
     const oldEps = this.eps;
     const oldHashes = this.hashes;
     const oldLive = this.live;
-    const eps: any[] = [];
+    const eps: unknown[] = [];
     const hashes: i32[] = [];
     const live: boolean[] = [];
     for (let i: i32 = 0; i < oldEps.length; i++) {
@@ -882,4 +951,51 @@ class WeakSet<T> {
   delete(value: T): boolean {
     return this.map.delete(value);
   }
+}
+
+/**
+ * The reading side of a {@link Map}: what a function that only looks a map
+ * up declares. Every `Map` is a `ReadonlyMap` (structurally).
+ *
+ * @example
+ * ```ts
+ * function total(prices: ReadonlyMap<string, number>): number {
+ *   let sum = 0;
+ *   for (const [, p] of prices) sum += p;
+ *   return sum;
+ * }
+ * console.log(total(new Map([["a", 1], ["b", 2]]))); // 3
+ * ```
+ */
+interface ReadonlyMap<K, V> {
+  readonly size: number;
+  get(key: K): V | undefined;
+  has(key: K): boolean;
+  forEach(f: (value: V, key: K, map: Map<K, V>) => void): void;
+  keys(): Generator<K>;
+  values(): Generator<V>;
+  entries(): Generator<[K, V]>;
+  [Symbol.iterator](): Generator<[K, V]>;
+}
+
+/**
+ * The reading side of a {@link Set}: what a function that only tests
+ * membership declares. Every `Set` is a `ReadonlySet` (structurally).
+ *
+ * @example
+ * ```ts
+ * function allowed(tags: ReadonlySet<string>, t: string): boolean {
+ *   return tags.has(t);
+ * }
+ * console.log(allowed(new Set(["a"]), "a")); // true
+ * ```
+ */
+interface ReadonlySet<T> {
+  readonly size: number;
+  has(value: T): boolean;
+  forEach(f: (value: T, value2: T, set: Set<T>) => void): void;
+  keys(): Generator<T>;
+  values(): Generator<T>;
+  entries(): Generator<[T, T]>;
+  [Symbol.iterator](): Generator<T>;
 }

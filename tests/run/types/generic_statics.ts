@@ -1,7 +1,7 @@
 // Static members of generic classes are shared by all instances.
 
 class Registry<T> {
-  static count: i32 = 0;
+  static count: number = 0;
   private static log: string = "";
   items: T[] = [];
   add(x: T): void {
@@ -18,7 +18,7 @@ class Registry<T> {
     return r;
   }
 }
-const a = new Registry<i32>();
+const a = new Registry<number>();
 a.add(1);
 a.add(2);
 const b = Registry.of("s");

@@ -1,0 +1,48 @@
+console.log: name! note!
+console.log: first
+console.log: second 1
+console.log: undefined true
+console.log: defined
+console.log: assigned
+console.log: parsed json
+console.log: literal undefined
+console.log: a undefined b n
+console.log: a a
+console.log: b b
+console.log: from the dictionary
+console.log: true
+console.log: set none, set b, set c, set none set none
+console.log: 1 2 text 5
+console.log: - v/undefined - c/d
+console.log: string 3
+console.log: number 2
+console.log: number 2.5
+console.log: boolean false
+console.log: boolean true
+console.log: null
+console.log: undefined
+console.log: function r
+console.log: holder 1
+console.log: named m
+console.log: array p+q
+console.log: sf5osos
+console.log: deep k,j null 3
+console.log: dog woof dog true
+console.log: puppy yip dog true
+console.log: cat meow other true
+console.log: event,shared changed
+console.log: no retried plain fine
+console.log: g1 undefined
+console.log: g2 lazy
+console.log: a other third a other third a=1,other:2,third:3
+console.log: P Q PP QQ
+console.log: Sell
+console.log: X:x,U:undefined
+console.log: red/undefined,blue/2,undefined/3
+console.log: o----ooff
+console.log: null text
+console.log: rex!,ace! cat?,fido! changed
+console.log: 1 new!
+console.log: 3.5 1.5 2 4
+console.log: p1 undefined
+console.log: p2 run

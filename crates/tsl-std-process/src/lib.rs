@@ -98,6 +98,16 @@ struct SpawnedChild {
 
 static NEXT_CHILD_ID: AtomicI32 = AtomicI32::new(1);
 
+/// `process.exitCode`: the code the process ends with when the program
+/// finishes normally (process-wide, like the OS process it describes).
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// The value of `process.exitCode` (`0` unless the program set it), for
+/// hosts to use as the process exit status when the program finishes.
+pub fn exit_code() -> i32 {
+    EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn children() -> &'static Mutex<HashMap<i32, SpawnedChild>> {
     static MAP: OnceLock<Mutex<HashMap<i32, SpawnedChild>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -235,6 +245,18 @@ mod host_process {
         } else {
             args
         }
+    }
+
+    /// Sets the exit code of a normal finish (`process.exitCode`).
+    #[ts_fn]
+    pub fn set_exit_code(code: i32) {
+        EXIT_CODE.store(code, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Ends the program with exit code `code`.
+    #[ts_fn]
+    pub fn exit(code: i32) -> std::result::Result<(), HostError> {
+        Err(HostError::exit(code))
     }
 
     #[ts_fn]

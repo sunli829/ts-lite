@@ -20,17 +20,21 @@ mod generics;
 mod hirwalk;
 mod iface;
 mod localclass;
+mod mapped;
 mod namespace;
 mod narrow;
 mod objthis;
+mod operator;
 mod overload;
 mod prelude;
+mod proto;
 mod regexp;
+mod restspec;
 mod resumable;
 mod stdlib;
 mod typeops;
 
-use std::collections::{HashMap, HashSet};
+use tsl_diagnostics::map::{HashMap, HashSet};
 
 use class::ClassInfo;
 use iface::IfaceInfo;
@@ -78,6 +82,9 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                 }
             },
             ast::TypeExpr::Array(e, _) => Ty::array(resolve(e, module, classes, diags)?),
+            ast::TypeExpr::ReadonlyArray(e, _) => {
+                Ty::readonly_array(resolve(e, module, classes, diags)?)
+            }
             ast::TypeExpr::Func {
                 params, ret, rest, ..
             } => {
@@ -133,7 +140,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
     let mut diags = Diagnostics::new();
     let mut sigs = Vec::new();
     // Class types first, so that signatures can mention any class.
-    let mut classes = Classes::new();
+    let mut classes = Classes::default();
     for d in decls {
         if let ast::Declared::Class(c) = d {
             classes.insert(
@@ -154,6 +161,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                     params: Vec::new(),
                     ret: ty,
                     allowed_importers: None,
+                    prim: None,
                 });
                 if let Some(ps) = &c.ctor {
                     if let Some(ps) = params(ps, &c.module, &classes, &mut diags) {
@@ -164,6 +172,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                             params: ps,
                             ret: ty,
                             allowed_importers: None,
+                            prim: None,
                         });
                     }
                 }
@@ -183,6 +192,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                         params: all,
                         ret,
                         allowed_importers: None,
+                        prim: None,
                     });
                 }
             }
@@ -209,6 +219,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                     params: ps,
                     ret,
                     allowed_importers: None,
+                    prim: None,
                 });
             }
         }
@@ -216,24 +227,298 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
     (sigs, diags)
 }
 
+/// When an object literal constant notes the layout it would need for what
+/// it is used as (`note_literal_layout`), for the next check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoteLayouts {
+    Never,
+    /// When it does not convert.
+    Failing,
+    /// Also when it would convert only by having its properties read by
+    /// name, which is slower: left unconverted.
+    ByName,
+}
+
+/// Modules with more items are checked again for literal layouts only when
+/// constants do not convert without them, not to make reads faster: the
+/// second check takes as long as the first.
+const LARGE_MODULE: usize = 2_000;
+
 pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnostics) {
+    let note = if module.items.len() > LARGE_MODULE {
+        NoteLayouts::Failing
+    } else {
+        NoteLayouts::ByName
+    };
+    if timing_on() {
+        eprintln!("timing   check: {} items", module.items.len());
+    }
+    let (program, diags, found) = check_with(module, hosts, HashMap::default(), note);
+    // Object literal constants used as an interface they do not convert to
+    // (`const o = { width: 1 }; open(o)` for `width?: number | null`): checked
+    // again created in the layout of that interface, when that removes
+    // errors without adding any (see `literal_layouts`).
+    let noted = !found.is_empty();
+    let hints = literal_layouts(found);
+    if !noted || !diags.has_errors() {
+        return (finish(program), diags);
+    }
+    if std::env::var_os("TSL_TIMINGS").is_some() {
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
+            .collect();
+        eprintln!(
+            "timing   check again for literal layouts: {} errors, {} hints",
+            errors.len(),
+            hints.len()
+        );
+        for d in errors.iter().take(10) {
+            eprintln!("timing     error {} {} at {:?}", d.code, d.message, d.span);
+        }
+    }
+    let chosen = |n: u32| {
+        if timing_on() {
+            eprintln!("timing   check: pass {n} chosen");
+        }
+    };
+    // (The constants without a layout then read by name what they lack,
+    // the first check having left that to the layouts.)
+    if hints.is_empty() {
+        let (program4, diags4, _) =
+            check_with(module, hosts, HashMap::default(), NoteLayouts::Never);
+        if layouts_help(&diags, &diags4) {
+            chosen(4);
+            return (finish(program4), diags4);
+        }
+        chosen(1);
+        return (finish(program), diags);
+    }
+    let (program2, diags2, _) = check_with(module, hosts, hints.clone(), NoteLayouts::Never);
+    if layouts_help(&diags, &diags2) {
+        chosen(2);
+        return (finish(program2), diags2);
+    }
+    drop(program2);
+    // Then the layouts of the files where they removed errors without
+    // adding any (one constant's layout adding errors does not keep another
+    // file's from removing some).
+    use tsl_diagnostics::map::{HashMap as Map, HashSet};
+    let errors = |d: &Diagnostics| {
+        let mut per: Map<tsl_diagnostics::FileId, usize> = Map::default();
+        for x in d
+            .iter()
+            .filter(|x| x.severity == tsl_diagnostics::Severity::Error)
+        {
+            if let Some(s) = x.span {
+                *per.entry(s.file).or_default() += 1;
+            }
+        }
+        per
+    };
+    let before: HashSet<_> = diags.iter().map(|d| (d.code, d.span)).collect();
+    let added: HashSet<_> = diags2
+        .iter()
+        .filter(|d| {
+            d.severity == tsl_diagnostics::Severity::Error && !before.contains(&(d.code, d.span))
+        })
+        .filter_map(|d| d.span.map(|s| s.file))
+        .collect();
+    if timing_on() {
+        for d in diags2.iter().filter(|d| {
+            d.severity == tsl_diagnostics::Severity::Error && !before.contains(&(d.code, d.span))
+        }) {
+            eprintln!(
+                "timing     added error {} {} at {:?}",
+                d.code, d.message, d.span
+            );
+        }
+        for (s, n) in &hints {
+            eprintln!("timing     hint {n} at {s:?}");
+        }
+    }
+    let (e1, e2) = (errors(&diags), errors(&diags2));
+    let kept: HashMap<Span, String> = hints
+        .iter()
+        .filter(|(s, _)| {
+            !added.contains(&s.file)
+                && e2.get(&s.file).copied().unwrap_or(0) < e1.get(&s.file).copied().unwrap_or(0)
+        })
+        .map(|(s, n)| (*s, n.clone()))
+        .collect();
+    if !kept.is_empty() && kept.len() < hints.len() {
+        let (program3, diags3, _) = check_with(module, hosts, kept, NoteLayouts::Never);
+        if layouts_help(&diags, &diags3) {
+            chosen(3);
+            return (finish(program3), diags3);
+        }
+    }
+    // Then none: the constants read by name what they lack.
+    let (program4, diags4, _) = check_with(module, hosts, HashMap::default(), NoteLayouts::Never);
+    if layouts_help(&diags, &diags4) {
+        chosen(4);
+        return (finish(program4), diags4);
+    }
+    chosen(1);
+    (finish(program), diags)
+}
+
+/// Whether the diagnostics of a check with literal layouts (`after`) have
+/// fewer errors than those without (`before`) and none at a new place.
+fn layouts_help(before: &Diagnostics, after: &Diagnostics) -> bool {
+    // (By code and place: the same problem may read differently, the
+    // members of union types being listed in the order created.)
+    let places: tsl_diagnostics::map::HashSet<_> =
+        before.iter().map(|d| (d.code, d.span)).collect();
+    let errors = |d: &Diagnostics| {
+        d.iter()
+            .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
+            .count()
+    };
+    !after.iter().any(|d| {
+        d.severity == tsl_diagnostics::Severity::Error && !places.contains(&(d.code, d.span))
+    }) && errors(after) < errors(before)
+}
+
+/// The prefix of a layout given as an interface's name followed (after
+/// `\u{2}`) by the handle of an object type of the constant's other
+/// properties and (after another) the names of the interface's it has,
+/// separated by `\u{3}` (see `extra_fields`).
+const EXT_LAYOUT: &str = "\u{1}ext:";
+
+/// The layout of each object literal constant from what it was used as:
+/// one interface (constants used as several are left as they are).
+fn literal_layouts(found: Vec<(Span, String)>) -> HashMap<Span, String> {
+    let mut out: HashMap<Span, Option<String>> = HashMap::default();
+    for (span, name) in found {
+        match out.get_mut(&span) {
+            None => {
+                out.insert(span, Some(name));
+            }
+            Some(Some(n)) if *n == name => {}
+            Some(slot) => *slot = None,
+        }
+    }
+    out.into_iter().filter_map(|(s, n)| Some((s, n?))).collect()
+}
+
+/// The object literal an initializer is (through `as const`).
+fn object_literal_init(init: &ast::Expr) -> Option<&ast::Expr> {
+    match &init.kind {
+        ast::ExprKind::Object(_) | ast::ExprKind::ObjectComputed(_) => Some(init),
+        ast::ExprKind::ConstAssert(inner) => object_literal_init(inner),
+        _ => None,
+    }
+}
+
+fn check_with<'a>(
+    module: &'a ast::Module,
+    hosts: &[HostSig],
+    hints: HashMap<Span, String>,
+    note_layouts: NoteLayouts,
+) -> (Checker<'a>, Diagnostics, Vec<(Span, String)>) {
+    // (`TSL_TIMINGS`: how long the phases and the slowest functions took.)
+    let timing = std::env::var_os("TSL_TIMINGS").is_some();
+    let mut lap = std::time::Instant::now();
+    let mut phase = |name: &str| {
+        if timing {
+            eprintln!(
+                "timing   check {name}: {:.1} ms",
+                lap.elapsed().as_secs_f64() * 1000.0
+            );
+            lap = std::time::Instant::now();
+        }
+    };
     let mut c = Checker::new(module, hosts);
+    c.layout_hints = hints;
+    c.note_layouts = note_layouts;
+    phase("new");
     c.collect();
+    phase("collect");
     c.check_field_initializers();
+    phase("field initializers");
     c.check_implements();
+    phase("implements");
     c.check_init();
+    phase("init");
     // Checking can create new instances of generic functions and classes,
     // and of generic methods implementing generic interface methods.
+    let mut slowest: Vec<(std::time::Duration, String)> = Vec::new();
     let mut i = 0;
     loop {
         while i < c.funcs.len() {
+            let started = timing.then(std::time::Instant::now);
             c.ensure_checked(FuncId(i as u32), None);
+            if let Some(started) = started {
+                slowest.push((started.elapsed(), c.funcs[i].name.clone()));
+            }
             i += 1;
         }
-        if !c.instantiate_iface_generics() {
+        let generics = c.instantiate_iface_generics();
+        let builtins = c.instantiate_builtin_impls();
+        if !generics && !builtins {
             break;
         }
     }
+    phase("bodies");
+    if timing {
+        eprintln!(
+            "timing   check: {} functions, {} classes, {} interfaces",
+            c.funcs.len(),
+            c.classes.len(),
+            c.ifaces.len()
+        );
+        slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+        for (d, name) in slowest.iter().take(10) {
+            eprintln!("timing     {:.1} ms {name}", d.as_secs_f64() * 1000.0);
+        }
+        // The functions by name without type arguments: what instances of
+        // generics make most of them.
+        let mut by_base: HashMap<&str, (usize, usize)> = HashMap::default();
+        let mut lambda_spans: HashMap<Span, usize> = HashMap::default();
+        type Sig = (Vec<Ty>, Option<Ty>);
+        let mut lambda_sigs: HashMap<Span, HashSet<Sig>> = HashMap::default();
+        for f in &c.funcs {
+            let base = match f.name.find('<') {
+                Some(0) => f.name.find('>').map_or(&f.name[..], |e| &f.name[..=e]),
+                Some(i) => &f.name[..i],
+                None => &f.name[..],
+            };
+            let e = by_base.entry(base).or_default();
+            e.0 += 1;
+            e.1 += usize::from(f.hir.is_some());
+            if base == "<lambda>" {
+                if let Some(h) = &f.hir {
+                    *lambda_spans.entry(h.span).or_default() += 1;
+                    lambda_sigs
+                        .entry(h.span)
+                        .or_default()
+                        .insert((f.params.clone(), f.ret));
+                }
+            }
+        }
+        let mut spans: Vec<_> = lambda_spans.iter().collect();
+        spans.sort_by(|a, b| b.1.cmp(a.1));
+        eprintln!(
+            "timing   check: {} lambdas with bodies at {} places; most at one:",
+            lambda_spans.values().sum::<usize>(),
+            lambda_spans.len()
+        );
+        for (span, n) in spans.iter().take(15) {
+            let sigs = &lambda_sigs[*span];
+            eprintln!("timing     {n} ({} signatures) at {span:?}", sigs.len());
+        }
+        let mut by_base: Vec<_> = by_base.into_iter().collect();
+        by_base.sort_by_key(|b| std::cmp::Reverse(b.1 .0));
+        let checked = c.funcs.iter().filter(|f| f.hir.is_some()).count();
+        eprintln!("timing   check: {checked} functions with bodies, by name:");
+        for (base, (n, with_body)) in by_base.iter().take(40) {
+            eprintln!("timing     {n} ({with_body} with bodies) {base}");
+        }
+        prof_report();
+    }
+    c.build_override_thunks();
+    phase("override thunks");
     // Without promises there is nothing for the host to run.
     if !c.classes.iter().any(|k| k.name.starts_with("Promise<")) {
         for f in c.funcs.iter_mut().filter(|f| f.name == "__runMicrotasks") {
@@ -241,13 +526,63 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
         }
     }
     let mut diags = std::mem::take(&mut c.diags);
+    for d in std::mem::take(&mut c.body_diags) {
+        diags.push(d);
+    }
+    // Uses of a name whose import failed (reported there; some uses are
+    // checked before the imports are reported).
+    if !c.failed_imports.is_empty() {
+        diags.retain(|d| {
+            if !matches!(
+                d.code,
+                codes::UNKNOWN_TYPE
+                    | codes::UNRESOLVED_NAME
+                    | codes::NOT_A_CLASS
+                    | codes::UNINITIALIZED
+            ) {
+                return true;
+            }
+            let (Some(span), Some(name)) = (d.span, d.message.split('`').nth(1)) else {
+                return true;
+            };
+            !c.failed_imports.contains(&(span.file, name.to_string()))
+        });
+    }
     diags.sort();
     // Instances of generics may report the same problem more than once.
     diags.dedup();
-    (c.finish(), diags)
+    let found = std::mem::take(&mut c.found_layouts);
+    (c, diags, found)
 }
 
-#[derive(Debug, Clone, Copy)]
+/// The program of a check (only that of the check `check` keeps: the
+/// interfaces' itables cost as much as checking the bodies).
+fn finish(c: Checker) -> hir::Program {
+    let started = std::time::Instant::now();
+    let program = c.finish();
+    if timing_on() {
+        eprintln!(
+            "timing   check finish: {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        prof_report();
+    }
+    program
+}
+
+use tsl_diagnostics::timing::{
+    add as prof_add, enabled as timing_on, part as prof, report as timing_report,
+};
+
+/// Prints and clears the times of `prof`.
+fn prof_report() {
+    timing_report("    ");
+}
+
+/// The importer name of the prelude, for `HostSig::allowed_importers`.
+pub const PRELUDE_IMPORTER: &str = "<prelude>";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Binding {
     Local {
         id: LocalId,
@@ -310,6 +645,26 @@ enum CheckState {
     Done,
 }
 
+/// A function the checker builds itself (adapters, thunks, companion
+/// methods): already checked, with no source of its own.
+pub(crate) struct SynthFunc {
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub ret: Option<Ty>,
+    pub hir: Option<hir::Function>,
+    pub this_class: Option<usize>,
+    pub class_scope: Option<usize>,
+}
+
+/// The body of a function that returns the value of `call` (of type `ret`).
+pub(crate) fn return_call(call: hir::Expr, ret: Ty) -> Vec<hir::Stmt> {
+    if ret == Ty::Void {
+        vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+    } else {
+        vec![hir::Stmt::Return(Some(call))]
+    }
+}
+
 struct FuncInfo {
     name: String,
     source: FuncSource,
@@ -352,23 +707,138 @@ pub(crate) struct ResolvedPredicate {
     pub asserts: bool,
 }
 
+/// A table that knows whether it was borrowed to change since its flag was
+/// last cleared.
+#[derive(Debug, Default)]
+struct Tracked<T> {
+    table: T,
+    changed: bool,
+}
+
+impl<T> std::ops::Deref for Tracked<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.table
+    }
+}
+
+impl<T> std::ops::DerefMut for Tracked<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.changed = true;
+        &mut self.table
+    }
+}
+
 struct Checker<'a> {
     /// Whether the expression being checked is inside a loop (for
     /// performance warnings).
     in_loop: bool,
+    /// Set for the next `check_expr` (a `const` initializer): its result
+    /// keeps a literal type.
+    pub(crate) keep_literals: bool,
+    /// Depth of aliased conditions being expanded (see `cond_facts`).
+    pub(crate) alias_depth: u32,
+    /// Whether the expression being checked keeps a literal type (the
+    /// branches of a conditional and the end of an optional chain keep
+    /// theirs).
+    pub(crate) literal_ctx: bool,
     module: &'a ast::Module,
     hosts: Vec<HostSig>,
     diags: Diagnostics,
     funcs: Vec<FuncInfo>,
     classes: Vec<ClassInfo>,
+    /// `classes` by their types' class ids, for [`Checker::class_index`]:
+    /// the first class of each id, filled up to `classes.len()` when asked
+    /// (classes are only ever appended).
+    class_ids: std::cell::RefCell<(usize, HashMap<hir::ClassUid, usize>)>,
+    /// `classes` by the names of their fields.
+    class_fields: std::cell::RefCell<class::ClassFields>,
     ifaces: Vec<IfaceInfo>,
+    /// `ifaces` by type, for [`Checker::iface_index`], as `class_ids`.
+    iface_ids: std::cell::RefCell<(usize, HashMap<Ty, usize>)>,
     /// Resolved type aliases by module item index.
     aliases: HashMap<usize, Ty>,
     resolving_aliases: Vec<usize>,
+    /// Object type aliases that refer to themselves: the interface each
+    /// stands for (see `iface::resolve_alias`).
+    recursive_aliases: HashMap<usize, usize>,
+    /// Union aliases that refer to themselves: their reserved types.
+    recursive_unions: HashMap<usize, Ty>,
+    /// The namespaces anonymous interfaces (object types with methods) are
+    /// written in.
+    anon_iface_ns: HashMap<usize, String>,
+    /// Types that share their name with a value (`interface Buffer` and
+    /// `var Buffer`, `type Easing` and `const Easing`), by the key of the
+    /// value in `module_scope`.
+    type_scope: Tracked<HashMap<String, Binding>>,
+    /// Set while looking a name up as a type (see `type_get`).
+    type_lookup: std::cell::Cell<bool>,
+    /// Object literal constants given the layout of the interface they are
+    /// used as (see `literal_layouts`): the statement's span and the
+    /// interface's qualified name.
+    layout_hints: HashMap<Span, String>,
+    /// Which object literal constants note the layout they would need.
+    note_layouts: NoteLayouts,
+    /// The pairs of types `open_fit` is checking (assumed to fit inside).
+    open_fit_assumed: Vec<(Ty, Ty)>,
+    /// The constants an object literal constant (by its declaration's
+    /// place) spreads (`{ ...base, nodes: … }`), by name.
+    literal_spreads: HashMap<Span, Vec<String>>,
+    /// The layouts the object literal constants of this check would need
+    /// (from the values that did not convert where they are used).
+    found_layouts: Vec<(Span, String)>,
+    /// Module-level object literal constants: their statements' spans.
+    literal_globals: HashMap<GlobalId, Span>,
+    /// Top-level `const` destructuring (item index): the module variables
+    /// of its names, given their values once destructured.
+    pattern_globals: HashMap<usize, Vec<(String, GlobalId)>>,
+    /// Set by `check_maybe_missing` for the expression it checks: a read
+    /// there may give `undefined` (see `match_missing_ok`).
+    missing_ok: bool,
+    /// For the index expression being checked: set when `missing_ok` was.
+    index_missing_ok: bool,
+    /// For the identifier being checked: set when `missing_ok` was (a
+    /// variable closures assign is then read as declared, unchecked).
+    ident_missing_ok: bool,
+    /// For the property or index read being checked: set when
+    /// `missing_ok` was (a dictionary entry is then `T | undefined`,
+    /// elsewhere `T`, a `TypeError` when missing).
+    dict_missing_ok: bool,
+    /// Set for an inferred function result: a fresh union of literals is
+    /// kept (see `check_expr`).
+    keep_literal_unions: bool,
+    /// The length of the tuple the next arrow function without an expected
+    /// result type returns when its body is an array literal of that many
+    /// elements (see `infer_call_inner`).
+    tuple_ret_hint: Option<usize>,
+    /// Set while an argument is checked to infer a type parameter whose
+    /// constraint is primitive (`T extends string`): literal types are kept
+    /// (also inside object and array literals, not in lambda bodies), as
+    /// TypeScript infers `T` as a union of literals there.
+    infer_literals: bool,
+    /// For the index access being checked: a group of a regular expression
+    /// match read where `undefined` is expected gives `string | undefined`
+    /// (elsewhere a missing group throws a `TypeError`).
+    match_missing_ok: bool,
+    /// The same for instances of generic aliases (`type S<T> = T | S<T>[]`).
+    recursive_generic_unions: HashMap<(usize, Vec<Ty>), Ty>,
     /// Interface-like types accessed dynamically (`hir::IfaceId` order).
     used_ifaces: Vec<Ty>,
+    /// `used_ifaces` by type (their ids).
+    used_iface_ids: HashMap<Ty, u32>,
+    /// Interface types an `as` gave to objects without all of their
+    /// members (design doc 11.17; see `hir::Iface::open`).
+    opened_ifaces: Vec<Ty>,
+    /// Interfaces opened by synthesized functions that are cached
+    /// (`any_to_callable`): a speculation's undo of `opened_ifaces` keeps
+    /// them, as the cached function stays.
+    sticky_opened: HashSet<Ty>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
+    /// Static types described for the runtime library
+    /// (`hir::Program::types`), and their indices by type.
+    types: Vec<hir::TypeDesc>,
+    type_descs: HashMap<Ty, u32>,
     /// Interned constructor type interfaces (`[abstract] new (...) => R`).
     ctor_ifaces: HashMap<(Vec<Ty>, Ty, bool, bool), Ty>,
     /// `typeof C` structural interfaces, by class index.
@@ -390,6 +860,53 @@ struct Checker<'a> {
     /// infers the return type from the other `return`s; the body is then
     /// checked again with it.
     rec_guess: HashSet<FuncId>,
+    /// Nesting of `speculate`.
+    spec_depth: u32,
+    /// Lambdas whose `void` return type is their context's (see
+    /// `FnCtx::void_from_context`).
+    contextual_void: HashSet<Span>,
+    /// Diagnostics of function bodies checked while speculating: theirs,
+    /// whatever the speculation's outcome (or that of a trial undone by
+    /// truncating the diagnostics), reported with the others at the end.
+    body_diags: Vec<tsl_diagnostics::Diagnostic>,
+    /// While declaring a function's signature: the functions whose
+    /// result `typeof` needs inferred (their bodies are checked later,
+    /// see `late_sigs`).
+    typeof_waits: Option<Vec<FuncId>>,
+    /// While declaring a function's signature: whether `typeof` named a
+    /// function of the module declared after it (resolved again once all
+    /// are declared, see `late_sigs`).
+    typeof_later: bool,
+    /// Functions whose signatures name `typeof` of a function without a
+    /// declared result: resolved during module initialization before item
+    /// `ready` (after the module variables those bodies use).
+    late_sigs: Vec<(FuncId, usize, usize)>,
+    /// Versions of functions with a rest parameter for a number of
+    /// arguments, by function and number (`None`: not possible; see
+    /// `restspec`).
+    rest_specs: HashMap<(FuncId, usize), Option<FuncId>>,
+    /// The functions converting an `any` value to a type with function
+    /// members (see `any_to_callable`), by type.
+    any_casts: HashMap<Ty, FuncId>,
+    /// The number of rest arguments of such versions.
+    rest_arity: HashMap<FuncId, usize>,
+    /// See `hir::Program::rest_methods`.
+    rest_methods: Vec<FuncId>,
+    /// Imports of functions of native modules the prelude declares
+    /// (`FnDecl::native`): the qualified local name and the declaration's
+    /// item, bound once the functions are declared.
+    native_imports: Vec<(ast::Ident, usize)>,
+    /// Methods added to built-in prototypes (`FnDecl::proto`), by
+    /// constructor name and method name.
+    proto_methods: HashMap<(String, String), FuncId>,
+    /// Built-in types (strings, arrays) whose values were converted to an
+    /// interface: the type, the interface and where that happened first
+    /// (see `Checker::builtin_mismatch`).
+    builtin_impls: Vec<(Ty, Ty, Span)>,
+    /// Arrays used as arrays of other element types (`Dog[]` as `readonly
+    /// Animal[]`): the value keeps its own runtime type, which needs the
+    /// itables of the type it is used as.
+    array_upcasts: Vec<(Ty, Ty)>,
     /// Functions checked while a guess was in use (with their return type
     /// before), to be checked again once it is replaced.
     guess_dependents: Vec<(FuncId, Option<Ty>)>,
@@ -409,7 +926,8 @@ struct Checker<'a> {
     site: Option<Span>,
     /// Current nesting/chain depth of generic monomorphization.
     inst_depth: u32,
-    /// Instantiation chain depth recorded for each monomorphized function/method.
+    /// Instantiation chain depth recorded for each monomorphized
+    /// function/method.
     func_inst_depth: HashMap<FuncId, u32>,
     /// Instantiation chain depth recorded for each monomorphized class.
     class_inst_depth: HashMap<usize, u32>,
@@ -420,10 +938,17 @@ struct Checker<'a> {
     typeof_locals: HashMap<String, Ty>,
     /// Module variables whose type is being inferred for `typeof`.
     typeof_pending: HashSet<GlobalId>,
+    /// The types of module variables found before their declarations are
+    /// checked (see `global_type_on_demand`).
+    on_demand_types: HashMap<GlobalId, Ty>,
     fn_instances: HashMap<(FuncId, Vec<Ty>), FuncId>,
     /// Functions filling in omitted arguments, by (function, number of
     /// arguments given).
     default_fillers: HashMap<(FuncId, usize, FuncId), FuncId>,
+    /// Fillers whose last given argument may be `undefined`, which gives
+    /// that parameter its default value (`f(o?.x)` for `x = 1`), by key
+    /// as for `default_fillers`.
+    maybe_fillers: HashMap<(FuncId, usize, FuncId), FuncId>,
     /// Counter for the names of temporaries (see `destructure`).
     temps: u32,
     /// Names of all accessor properties (`get x()` / `set x(v)`).
@@ -431,9 +956,28 @@ struct Checker<'a> {
     /// Synthesized getter/setter thunks for plain fields implementing
     /// accessor-backed interface properties or abstract properties.
     field_accessor_thunks: HashMap<(usize, String, bool), FuncId>,
+    /// The `length` accessors of built-in values used as interface values,
+    /// by type and whether it is the setter (`proto::length_thunk`).
+    length_thunks: HashMap<(Ty, bool), FuncId>,
+    /// Itable entries for class methods with fewer parameters than the
+    /// interface method, by class method and interface parameter count.
+    fewer_params_thunks: HashMap<(FuncId, usize), FuncId>,
+    /// Overrides with another signature than the method they override
+    /// (see `class::OverrideThunk`); their bodies are built after checking.
+    override_thunks: Vec<class::OverrideThunk>,
     /// Synthesized getter thunks for optional interface methods implemented
     /// by real class methods or omitted (`undefined`).
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
+    /// By class, the names of its fields and methods (see `itable_classes`).
+    class_member_names: HashMap<usize, Vec<String>>,
+    /// Whether class fields' types fit interface members' (`field_type_fits`),
+    /// kept once the program is checked.
+    field_fits: Option<HashMap<(Ty, Ty, iface::FieldUse), bool>>,
+    /// Whether mismatches with interfaces are found without their message.
+    quiet_mismatch: bool,
+    /// The function types [`Checker::fn_field_converts`] is trying (a
+    /// signature naming the interface being matched stops there).
+    fn_field_trials: Vec<(Ty, Ty)>,
     enums: Vec<enums::EnumInfo>,
     /// The namespace of the code being checked (see `namespace`).
     ns: String,
@@ -444,7 +988,8 @@ struct Checker<'a> {
     /// Literal values of properties declared with literal types, by
     /// object type and property (see `typeops`).
     discriminants: HashMap<(Ty, String), Vec<hir::Const>>,
-    /// Compile-time constant values of `const` globals (for computed property keys).
+    /// Compile-time constant values of `const` globals (for computed property
+    /// keys).
     const_globals: HashMap<GlobalId, hir::Const>,
     /// The keys being mapped over in mapped types: parameter, key.
     mapped_keys: Vec<(String, String)>,
@@ -458,10 +1003,17 @@ struct Checker<'a> {
     host_namespaces: Vec<String>,
     /// Explicit export bindings of a module (`(module_ns, exported_name)`):
     /// `export { a as b }`, `export { ... } from`, `export * [as ns] from`.
-    module_exports: HashMap<(String, String), Binding>,
+    module_exports: Tracked<HashMap<(String, String), Binding>>,
     /// Qualified names in `module_scope` that came from `import` statements
     /// (not re-exported by `export *` unless explicitly exported).
     imported_locals: HashSet<String>,
+    /// Names whose import failed (reported once, as TypeScript, which
+    /// types them `any`): by file, bound to an error value and type so
+    /// that their uses report nothing more.
+    failed_imports: HashSet<(tsl_diagnostics::FileId, String)>,
+    /// While checking the arguments of a call of an error value (whose
+    /// parameters are unknown): lambdas' parameters typed as errors.
+    error_args: u32,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -472,7 +1024,30 @@ struct Checker<'a> {
     globals: Vec<GlobalInfo>,
     /// Maps a top-level `StmtKind::Let` module item index to its `GlobalId`.
     let_globals: HashMap<usize, GlobalId>,
-    module_scope: HashMap<String, Binding>,
+    /// Module variables declared with `var` (readable before their
+    /// declaration runs, as `undefined`, when their type is written).
+    var_globals: HashSet<GlobalId>,
+    module_scope: Tracked<HashMap<String, Binding>>,
+    /// Top-level names bound in `module_scope` by prelude declarations
+    /// (user declarations may shadow them; see `declare_module_name`).
+    pub(crate) prelude_names: HashSet<String>,
+    /// Interfaces declared by the prelude (see `namespace::PRELUDE_NS`).
+    pub(crate) prelude_ifaces: HashSet<usize>,
+    /// Interfaces declared in global declaration files (see
+    /// `declare_interface`).
+    pub(crate) global_file_ifaces: HashSet<usize>,
+    /// Set while `implicit_open` must not apply (see `check_expr_coerce`).
+    pub(crate) no_implicit_open: bool,
+    /// Matching objects to interfaces for a conversion or an itable (see
+    /// `conversion_mismatch`).
+    pub(crate) absent_ok: bool,
+    /// The (value, property) type pairs `by_name_fits_deep` is checking
+    /// (a recursive type fits where it recurs).
+    pub(crate) by_name_stack: Vec<(Ty, Ty)>,
+    /// Functions, classes and enums merged with a namespace of the same
+    /// name (`function f() {}` + `namespace f { ... }`): the namespace's
+    /// index in `Module::namespaces`.
+    pub(crate) ns_merges: Vec<(Binding, usize)>,
     init: Option<hir::Function>,
     next_label: u32,
 }
@@ -501,6 +1076,9 @@ struct FnCtx {
     labels: Vec<Label>,
     /// Labels written just before the next loop, e.g. `outer: for (...)`.
     pending_labels: Vec<String>,
+    /// `for (const k in d)` over a dictionary local `d`: `(d, "k")`, so
+    /// `d[k]` in the body is the value type (as in tsc), not `| undefined`.
+    dict_keys: Vec<(hir::Place, String)>,
     /// True while checking module-level statements of the init function.
     is_init: bool,
     /// Globals whose declaration has been checked (for use-before-declare).
@@ -520,15 +1098,30 @@ struct FnCtx {
     is_lambda: bool,
     /// An arrow function: `this` is captured from the enclosing code.
     lexical_this: bool,
+    /// A function a transform made for an expression (see
+    /// `ast::Module::narrowing_fns`): the narrowed property paths of the
+    /// variables it captures are those of the enclosing code.
+    inherits_fields: bool,
     captures: Vec<closure::CaptureInfo>,
     /// Names of locals that must be boxed (see `closure::boxed_names`).
     boxed_names: HashSet<String>,
+    /// Names nested functions assign (see `closure::closure_assigned`).
+    closure_assigned: HashSet<String>,
     /// The function's own name and type, for recursion.
     self_name: Option<(String, Option<Ty>)>,
     /// Whether the closure referred to itself by `self_name`.
     self_used: bool,
     /// Narrowed types of paths at the current point (see `narrow`).
     narrow: HashMap<narrow::NKey, Ty>,
+    /// Counts the code checked so far that may run other code or write
+    /// state (calls, assignments, `await`, `yield`, and entering loops and
+    /// `try`); see `fresh`.
+    effects: u64,
+    /// For narrowed fields and module variables: the value of `effects`
+    /// when the narrowing test was made. While it is unchanged, nothing can
+    /// have changed the path, and narrowed reads need no check (design doc
+    /// 11.14).
+    fresh: HashMap<narrow::NKey, u64>,
     /// The scope `var` declarations go to (the function body's).
     var_scope: usize,
     /// Locals declared with `var` (a second declaration assigns).
@@ -543,27 +1136,56 @@ struct FnCtx {
     /// While probing: the evolving arrays, with the span of their
     /// initializer.
     evolving: Vec<(evolve::Slot, Span)>,
+    /// While probing: the array types evolving arrays are first used as
+    /// (passed where `T[]` is expected; see `note_evolving_use`).
+    evolve_uses: Vec<(evolve::Slot, Ty)>,
     /// Element types learned by probes, by initializer span.
     evolved: HashMap<Span, Ty>,
     /// With an inferred return type: a `return` widened it (see
     /// `inferred_ret`).
     ret_widened: bool,
+    /// With an inferred return type: a `return []` seen before any other
+    /// return (typed by the later returns; see `check_return`).
+    ret_empty_array: Option<Span>,
     /// Type predicates on `const` local arrow/function values.
     local_predicates: HashMap<LocalId, ResolvedPredicate>,
+    /// Variables and functions declared before their declaration for a
+    /// nested function in an earlier statement (see `forward_declare`), by
+    /// declaration span.
+    forward: HashMap<Span, LocalId>,
     /// Overload signatures of nested function declarations.
     local_overloads: HashMap<LocalId, Vec<overload::Overload>>,
-    /// Compile-time constant values of `const` locals (for computed property keys).
+    /// Compile-time constant values of `const` locals (for computed property
+    /// keys).
     const_locals: HashMap<LocalId, hir::Const>,
+    /// `const` locals initialized with an object literal: their statements'
+    /// spans (see `literal_layouts`).
+    literal_locals: HashMap<LocalId, Span>,
+    /// `const` locals initialized with a condition (`const ok = x !== null
+    /// && ...`): the condition, whose facts testing the local gives (as
+    /// TypeScript's aliased conditions; see `cond_facts`).
+    cond_aliases: HashMap<LocalId, ast::Expr>,
+    /// The names the function's body assigns (`None`: not known), for
+    /// aliased conditions on parameters (see `cond_facts`).
+    assigned_names: Option<HashSet<String>>,
+    /// A lambda's `void` return type from its context, not written: its
+    /// `return`s may give values (discarded), as TypeScript allows
+    /// (`(key) => { ...; return false; }` for `(key: string) => void`).
+    void_from_context: bool,
+    /// In a version of a function for a number of rest arguments: the rest
+    /// parameter's name and that number (see `restspec`).
+    rest_spec: Option<(String, usize)>,
 }
 
 impl FnCtx {
     fn new(ret: RetMode, is_init: bool, n_globals: usize) -> Self {
         Self {
             locals: Vec::new(),
-            scopes: vec![HashMap::new()],
+            scopes: vec![HashMap::default()],
             ret,
             labels: Vec::new(),
             pending_labels: Vec::new(),
+            dict_keys: Vec::new(),
             is_init,
             declared_globals: vec![false; n_globals],
             this_class: None,
@@ -573,22 +1195,34 @@ impl FnCtx {
             pending_setup: None,
             is_lambda: false,
             lexical_this: false,
+            inherits_fields: false,
             captures: Vec::new(),
-            boxed_names: HashSet::new(),
+            boxed_names: HashSet::default(),
+            closure_assigned: HashSet::default(),
             self_name: None,
             self_used: false,
-            narrow: HashMap::new(),
+            narrow: HashMap::default(),
+            effects: 0,
+            fresh: HashMap::default(),
             var_scope: 0,
-            var_locals: HashSet::new(),
+            var_locals: HashSet::default(),
             yield_ty: None,
             resumable: None,
             probing: false,
             evolving: Vec::new(),
-            evolved: HashMap::new(),
+            evolve_uses: Vec::new(),
+            evolved: HashMap::default(),
             ret_widened: false,
-            local_predicates: HashMap::new(),
-            local_overloads: HashMap::new(),
-            const_locals: HashMap::new(),
+            ret_empty_array: None,
+            local_predicates: HashMap::default(),
+            forward: HashMap::default(),
+            local_overloads: HashMap::default(),
+            const_locals: HashMap::default(),
+            cond_aliases: HashMap::default(),
+            assigned_names: None,
+            void_from_context: false,
+            literal_locals: HashMap::default(),
+            rest_spec: None,
         }
     }
 
@@ -603,67 +1237,151 @@ impl FnCtx {
 }
 
 impl<'a> Checker<'a> {
+    /// Adds a function the checker built (see [`SynthFunc`]).
+    pub(crate) fn push_synth_func(&mut self, f: SynthFunc) -> FuncId {
+        let id = FuncId(self.funcs.len() as u32);
+        self.funcs.push(FuncInfo {
+            name: f.name,
+            source: FuncSource::Abstract,
+            params: f.params,
+            ret: f.ret,
+            state: CheckState::Done,
+            hir: f.hir,
+            exported: false,
+            this_class: f.this_class,
+            class_scope: f.class_scope,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+        });
+        id
+    }
+
     fn new(module: &'a ast::Module, hosts: &[HostSig]) -> Self {
         Self {
             in_loop: false,
+            keep_literals: false,
+            alias_depth: 0,
+            literal_ctx: false,
             module,
             hosts: hosts.to_vec(),
             diags: Diagnostics::new(),
             funcs: Vec::new(),
             classes: Vec::new(),
+            class_ids: Default::default(),
+            class_fields: Default::default(),
+            iface_ids: Default::default(),
             ifaces: Vec::new(),
-            aliases: HashMap::new(),
+            aliases: HashMap::default(),
             resolving_aliases: Vec::new(),
+            recursive_aliases: HashMap::default(),
+            recursive_unions: HashMap::default(),
+            anon_iface_ns: HashMap::default(),
+            type_scope: Tracked::default(),
+            type_lookup: std::cell::Cell::new(false),
+            layout_hints: HashMap::default(),
+            note_layouts: NoteLayouts::ByName,
+            open_fit_assumed: Vec::new(),
+            literal_spreads: HashMap::default(),
+            found_layouts: Vec::new(),
+            literal_globals: HashMap::default(),
+            pattern_globals: HashMap::default(),
+            missing_ok: false,
+            index_missing_ok: false,
+            ident_missing_ok: false,
+            dict_missing_ok: false,
+            keep_literal_unions: false,
+            tuple_ret_hint: None,
+            infer_literals: false,
+            match_missing_ok: false,
+            recursive_generic_unions: HashMap::default(),
             used_ifaces: Vec::new(),
-            shape_classes: HashMap::new(),
-            ctor_ifaces: HashMap::new(),
-            class_typeofs: HashMap::new(),
-            class_values: HashMap::new(),
-            overloads: HashMap::new(),
-            generic_overloads: HashMap::new(),
-            predicates: HashMap::new(),
-            global_predicates: HashMap::new(),
-            rec_guess: HashSet::new(),
+            used_iface_ids: HashMap::default(),
+            opened_ifaces: Vec::new(),
+            sticky_opened: HashSet::default(),
+            shape_classes: HashMap::default(),
+            types: Vec::new(),
+            type_descs: HashMap::default(),
+            ctor_ifaces: HashMap::default(),
+            class_typeofs: HashMap::default(),
+            class_values: HashMap::default(),
+            overloads: HashMap::default(),
+            generic_overloads: HashMap::default(),
+            predicates: HashMap::default(),
+            global_predicates: HashMap::default(),
+            rec_guess: HashSet::default(),
+            spec_depth: 0,
+            contextual_void: HashSet::default(),
+            body_diags: Vec::new(),
+            typeof_waits: None,
+            typeof_later: false,
+            late_sigs: Vec::new(),
+            rest_specs: HashMap::default(),
+            any_casts: HashMap::default(),
+            rest_arity: HashMap::default(),
+            rest_methods: Vec::new(),
+            native_imports: Vec::new(),
+            proto_methods: HashMap::default(),
+            builtin_impls: Vec::new(),
+            array_upcasts: Vec::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
-            adapters: HashMap::new(),
+            adapters: HashMap::default(),
             type_env: Vec::new(),
             call_expected: None,
-            inst_sites: HashMap::new(),
+            inst_sites: HashMap::default(),
             site: None,
             inst_depth: 0,
-            func_inst_depth: HashMap::new(),
-            class_inst_depth: HashMap::new(),
+            func_inst_depth: HashMap::default(),
+            class_inst_depth: HashMap::default(),
             resolving_generic_aliases: Vec::new(),
-            typeof_locals: HashMap::new(),
-            typeof_pending: HashSet::new(),
-            fn_instances: HashMap::new(),
-            default_fillers: HashMap::new(),
+            typeof_locals: HashMap::default(),
+            typeof_pending: HashSet::default(),
+            on_demand_types: HashMap::default(),
+            fn_instances: HashMap::default(),
+            default_fillers: HashMap::default(),
+            maybe_fillers: HashMap::default(),
             temps: 0,
-            accessor_names: HashSet::new(),
-            field_accessor_thunks: HashMap::new(),
-            opt_method_thunks: HashMap::new(),
+            accessor_names: HashSet::default(),
+            field_accessor_thunks: HashMap::default(),
+            length_thunks: HashMap::default(),
+            fewer_params_thunks: HashMap::default(),
+            override_thunks: Vec::new(),
+            opt_method_thunks: HashMap::default(),
+            class_member_names: HashMap::default(),
+            field_fits: None,
+            quiet_mismatch: false,
+            fn_field_trials: Vec::new(),
             enums: Vec::new(),
             ns: String::new(),
             local_types: Vec::new(),
-            class_captures: HashMap::new(),
-            discriminants: HashMap::new(),
-            const_globals: HashMap::new(),
+            class_captures: HashMap::default(),
+            discriminants: HashMap::default(),
+            const_globals: HashMap::default(),
             mapped_keys: Vec::new(),
             ts_imports: Vec::new(),
             ts_exports: Vec::new(),
-            linked_imports: HashSet::new(),
+            linked_imports: HashSet::default(),
             host_namespaces: Vec::new(),
-            module_exports: HashMap::new(),
-            imported_locals: HashSet::new(),
-            bound_methods: HashMap::new(),
-            method_instances: HashMap::new(),
-            class_instances: HashMap::new(),
-            iface_instances: HashMap::new(),
-            alias_instances: HashMap::new(),
+            module_exports: Tracked::default(),
+            imported_locals: HashSet::default(),
+            failed_imports: HashSet::default(),
+            error_args: 0,
+            bound_methods: HashMap::default(),
+            method_instances: HashMap::default(),
+            class_instances: HashMap::default(),
+            iface_instances: HashMap::default(),
+            alias_instances: HashMap::default(),
             globals: Vec::new(),
-            let_globals: HashMap::new(),
-            module_scope: HashMap::new(),
+            let_globals: HashMap::default(),
+            var_globals: HashSet::default(),
+            module_scope: Tracked::default(),
+            prelude_names: HashSet::default(),
+            prelude_ifaces: HashSet::default(),
+            global_file_ifaces: HashSet::default(),
+            no_implicit_open: false,
+            absent_ok: false,
+            by_name_stack: Vec::new(),
+            ns_merges: Vec::new(),
             init: None,
             next_label: 0,
         }
@@ -689,9 +1407,37 @@ impl<'a> Checker<'a> {
                 id
             }
             ast::TypeExpr::Array(elem, _) => return self.array_type(elem),
+            ast::TypeExpr::Generic { name, args, .. }
+                if name.name == ast::DEFINITE_TYPE && args.len() == 1 =>
+            {
+                return self.resolve_type(&args[0]);
+            }
+            ast::TypeExpr::ReadonlyArray(elem, _) => {
+                return match self.array_type(elem).elem() {
+                    Some(e) => Ty::readonly_array(e),
+                    None => Ty::Error,
+                };
+            }
             ast::TypeExpr::Object(members, span) => return self.object_type(members, *span),
+            ast::TypeExpr::Intersection(members, span) => {
+                let tys: Vec<Ty> = members.iter().map(|m| self.resolve_type(m)).collect();
+                return self.intersection_type(tys, *span);
+            }
             ast::TypeExpr::Union(members, span) => {
                 let tys: Vec<Ty> = members.iter().map(|m| self.resolve_type(m)).collect();
+                // As in tsc, `never` adds nothing to a union, and `void` in
+                // one (`void | Promise<void>`) is `undefined`.
+                let tys: Vec<Ty> = tys
+                    .into_iter()
+                    .filter(|t| *t != Ty::Never)
+                    .map(|t| if t == Ty::Void { Ty::Undefined } else { t })
+                    .collect();
+                if tys.is_empty() {
+                    return Ty::Never;
+                }
+                if tys.len() == 1 {
+                    return tys[0];
+                }
                 if tys.iter().any(|t| !t.is_value()) {
                     self.error(
                         codes::TYPE_MISMATCH,
@@ -765,7 +1511,6 @@ impl<'a> Checker<'a> {
             }
             ast::TypeExpr::Literal(..)
             | ast::TypeExpr::Tuple(..)
-            | ast::TypeExpr::Intersection(..)
             | ast::TypeExpr::KeyOf(..)
             | ast::TypeExpr::TypeOf(_)
             | ast::TypeExpr::TypeOfGeneric { .. }
@@ -774,7 +1519,7 @@ impl<'a> Checker<'a> {
             | ast::TypeExpr::Mapped { .. }
             | ast::TypeExpr::TemplateLiteral { .. } => return self.resolve_type_op(t),
             ast::TypeExpr::Generic { name, args, span } => {
-                if name.name == "Array" && args.len() == 1 {
+                if self.is_builtin_type(name, "Array") && args.len() == 1 {
                     return self.array_type(&args[0]);
                 }
                 if let Some(t) = self.builtin_generic(name, args) {
@@ -783,12 +1528,17 @@ impl<'a> Checker<'a> {
                 return self.resolve_generic(name, args, *span);
             }
         };
+        // (The integer types and `f32` / `f64` are the prelude's and the
+        // extensions' only: user code has only `number`, design doc 1.3.)
+        let internal = matches!(id.name.as_str(), "f64" | "f32" | "i32" | "i64" | "u8")
+            && self.in_prelude(id.span);
         match id.name.as_str() {
-            "number" | "f64" => Ty::F64,
-            "f32" => Ty::F32,
-            "i32" => Ty::I32,
-            "i64" => Ty::I64,
-            "u8" => Ty::U8,
+            "number" => Ty::F64,
+            "f64" if internal => Ty::F64,
+            "f32" if internal => Ty::F32,
+            "i32" if internal => Ty::I32,
+            "i64" if internal => Ty::I64,
+            "u8" if internal => Ty::U8,
             "boolean" => Ty::Bool,
             "string" => Ty::Str,
             "void" => Ty::Void,
@@ -797,7 +1547,8 @@ impl<'a> Checker<'a> {
             "undefined" => Ty::Undefined,
             "any" => Ty::Any,
             "unknown" => Ty::Unknown,
-            "symbol" => match self.module_scope.get("__symbol") {
+            "object" => Ty::AnyObject,
+            "symbol" => match self.prelude_get("__symbol").as_ref() {
                 Some(Binding::Class(c)) => self.classes[*c].ty,
                 _ => {
                     self.error(codes::UNKNOWN_TYPE, "`symbol` is not available", id.span);
@@ -806,7 +1557,7 @@ impl<'a> Checker<'a> {
             },
             // `bigint` is the prelude's class `__bigint` (see
             // `prelude/bigint.ts`).
-            "bigint" => match self.module_scope.get("__bigint") {
+            "bigint" => match self.prelude_get("__bigint").as_ref() {
                 Some(Binding::Class(c)) => self.classes[*c].ty,
                 _ => {
                     self.error(codes::UNKNOWN_TYPE, "`bigint` is not available", id.span);
@@ -815,7 +1566,7 @@ impl<'a> Checker<'a> {
             },
             other
                 if matches!(
-                    self.module_get(other),
+                    self.type_get(other),
                     Some(
                         Binding::Class(_)
                             | Binding::Interface(_)
@@ -825,7 +1576,7 @@ impl<'a> Checker<'a> {
                     )
                 ) =>
             {
-                match self.module_get(other) {
+                match self.type_get(other) {
                     Some(Binding::HostClass(h)) => self.hosts[h.0 as usize].ret,
                     Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
                         if all_defaulted(&self.classes[c].type_params) {
@@ -856,6 +1607,13 @@ impl<'a> Checker<'a> {
                 let pair = crate::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
                 Ty::match_indices(Ty::union([pair, Ty::Undefined]))
             }
+            other
+                if self
+                    .failed_imports
+                    .contains(&(id.span.file, other.to_string())) =>
+            {
+                Ty::Error
+            }
             other => {
                 self.error(
                     codes::UNKNOWN_TYPE,
@@ -869,7 +1627,8 @@ impl<'a> Checker<'a> {
 
     fn array_type(&mut self, elem: &ast::TypeExpr) -> Ty {
         let e = self.resolve_type(elem);
-        if !e.is_value() {
+        // `never[]` is the empty array (and the empty tuple).
+        if !e.is_value() && e != Ty::Never {
             self.error(
                 codes::TYPE_MISMATCH,
                 format!("arrays cannot hold `{e}` values"),
@@ -903,9 +1662,11 @@ impl<'a> Checker<'a> {
         let module = self.module;
         self.pre_scan_accessors(module);
         for (i, ns) in module.namespaces.iter().enumerate() {
+            // A namespace has the span of its first member (so that the
+            // prelude's namespaces count as the prelude's).
             let name = ast::Ident {
                 name: ns.clone(),
-                span: Span::default(),
+                span: self.first_ns_member_span(ns).unwrap_or_default(),
             };
             self.declare_module_name(&name, Binding::Namespace(i));
         }
@@ -919,13 +1680,15 @@ impl<'a> Checker<'a> {
                     self.declare_module_name(name, Binding::Alias(index))
                 }
                 ast::Item::Enum(d) => {
-                    let ns = namespace::ns_of(&d.name.name);
+                    let ns = self.decl_ns(&d.name.name, Some(d.name.span));
                     self.with_ns(ns, |this| this.declare_enum(d))
                 }
                 _ => {}
             }
         }
         self.link_modules(false);
+        let mut annotated: Vec<(GlobalId, usize, &ast::TypeExpr)> = Vec::new();
+        let mut hinted: Vec<(GlobalId, String)> = Vec::new();
         for (index, item) in module.items.iter().enumerate() {
             self.ns = self.item_ns(index);
             match item {
@@ -945,29 +1708,28 @@ impl<'a> Checker<'a> {
                         type_params: f.type_params.clone(),
                         type_args: Vec::new(),
                     });
-                    self.declare_module_name(&f.name, Binding::Func(id));
+                    if f.proto.is_some() {
+                        self.declare_proto(f, id);
+                    } else {
+                        self.declare_module_name(&f.name, Binding::Func(id));
+                    }
                 }
                 ast::Item::Function(f) => {
+                    self.typeof_waits = Some(Vec::new());
+                    let mark = self.diags.len();
                     let params = self.param_list_types(&f.params);
                     let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
+                    let sigs =
+                        self.pending_sigs(&f.params, f.ret.as_ref(), &f.overloads, Vec::new());
                     let id = FuncId(self.funcs.len() as u32);
-                    if let Some(pred) = self.resolve_predicate(&f.params, f.ret.as_ref()) {
-                        self.predicates.insert(id, pred);
+                    let waits = self.typeof_waits.take().unwrap_or_default();
+                    if !waits.is_empty() || std::mem::take(&mut self.typeof_later) {
+                        // (Reported when resolved again.)
+                        self.diags.truncate(mark);
+                        let ready = self.late_sig_ready(&waits);
+                        self.late_sigs.push((id, index, ready));
                     }
-                    if !f.overloads.is_empty() {
-                        if f.overloads.iter().any(|o| !o.type_params.is_empty()) {
-                            self.generic_overloads.insert(
-                                id,
-                                overload::GenericOverloads {
-                                    outer: Vec::new(),
-                                    sigs: f.overloads.clone(),
-                                },
-                            );
-                        } else {
-                            let sigs = self.resolve_overloads(&f.overloads);
-                            self.overloads.insert(id, sigs);
-                        }
-                    }
+                    self.register_sigs(id, sigs);
                     self.funcs.push(FuncInfo {
                         name: f.name.name.clone(),
                         source: FuncSource::Function(index),
@@ -981,7 +1743,11 @@ impl<'a> Checker<'a> {
                         type_params: Vec::new(),
                         type_args: Vec::new(),
                     });
-                    self.declare_module_name(&f.name, Binding::Func(id));
+                    if f.proto.is_some() {
+                        self.declare_proto(f, id);
+                    } else {
+                        self.declare_module_name(&f.name, Binding::Func(id));
+                    }
                 }
                 ast::Item::Class(_)
                 | ast::Item::Interface(_)
@@ -999,8 +1765,13 @@ impl<'a> Checker<'a> {
                         },
                     span,
                 }) => {
-                    let ty = ty.as_ref().map(|t| self.resolve_type(t));
+                    // (Declared types are resolved once every declaration
+                    // is known: `typeof` may name a later one.)
                     let id = GlobalId(self.globals.len() as u32);
+                    if let Some(t) = ty {
+                        annotated.push((id, index, t));
+                    }
+                    let ty = None;
                     if *kind == ast::LetKind::Const {
                         if let Some(ast::Expr {
                             kind: ast::ExprKind::Lambda(lam),
@@ -1015,6 +1786,19 @@ impl<'a> Checker<'a> {
                         }
                     }
                     self.let_globals.insert(index, id);
+                    if *kind == ast::LetKind::Var {
+                        self.var_globals.insert(id);
+                    }
+                    if *kind == ast::LetKind::Const
+                        && ty.is_none()
+                        && init.as_ref().and_then(object_literal_init).is_some()
+                    {
+                        self.literal_globals.insert(id, *span);
+                        self.note_literal_spreads(*span, init.as_ref());
+                        if let Some(name) = self.layout_hints.get(span).cloned() {
+                            hinted.push((id, name));
+                        }
+                    }
                     self.globals.push(GlobalInfo {
                         name: name.name.clone(),
                         ty,
@@ -1029,14 +1813,79 @@ impl<'a> Checker<'a> {
                         },
                     );
                 }
+                // `const [a, b] = t;`: module variables `a` and `b`.
+                ast::Item::Stmt(ast::Stmt {
+                    kind:
+                        ast::StmtKind::LetPattern {
+                            kind: ast::LetKind::Const,
+                            pattern,
+                            ..
+                        },
+                    span,
+                }) => {
+                    let mut names = Vec::new();
+                    generator::pattern_names(pattern, &mut names);
+                    let ns = module
+                        .stmt_ns
+                        .iter()
+                        .find(|(k, _)| *k == index)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_default();
+                    let mut globals = Vec::new();
+                    for n in names {
+                        let id = GlobalId(self.globals.len() as u32);
+                        self.globals.push(GlobalInfo {
+                            name: n.name.clone(),
+                            ty: None,
+                            span: *span,
+                            maybe_unset: false,
+                        });
+                        let qualified = ast::Ident {
+                            name: if ns.is_empty() {
+                                n.name.clone()
+                            } else {
+                                format!("{ns}.{}", n.name)
+                            },
+                            span: n.span,
+                        };
+                        self.declare_module_name(
+                            &qualified,
+                            Binding::Global { id, mutable: false },
+                        );
+                        globals.push((n.name.clone(), id));
+                    }
+                    self.pattern_globals.insert(index, globals);
+                }
                 ast::Item::Stmt(_) => {}
             }
         }
         self.ns = String::new();
+        for (q, item) in std::mem::take(&mut self.native_imports) {
+            let id = self
+                .funcs
+                .iter()
+                .position(|f| matches!(f.source, FuncSource::Function(i) if i == item))
+                .expect("declared native function");
+            self.declare_module_name(&q, Binding::Func(FuncId(id as u32)));
+        }
         self.link_modules(true);
+        for (id, name) in hinted {
+            if let Some(t) = self.resolve_layout_name(&name) {
+                self.globals[id.0 as usize].ty = Some(t);
+            }
+        }
+        for (id, index, t) in annotated {
+            if self.globals[id.0 as usize].ty.is_none() {
+                self.ns = self.item_ns(index);
+                let ty = self.resolve_type(t);
+                self.globals[id.0 as usize].ty = Some(ty);
+            }
+        }
+        self.ns = String::new();
+        self.check_ns_merge_clashes();
         for c in 0..self.classes.len() {
             self.resolve_class(c);
-            let ns = namespace::ns_of(&self.classes[c].name);
+            let ns = self.class_ns(c);
             self.with_ns(ns, |this| this.resolve_template_statics(c));
         }
         for i in 0..self.ifaces.len() {
@@ -1066,19 +1915,23 @@ impl<'a> Checker<'a> {
     }
 
     fn implicit_any(&mut self, p: &ast::Param) {
+        // (An argument of a call of an error value: reported there.)
+        if self.error_args > 0 {
+            return;
+        }
         self.diags.push(
             Diagnostic::error(
                 codes::IMPLICIT_ANY,
                 format!("parameter `{}` needs a type annotation", p.name.name),
             )
             .with_span(p.span)
-            .with_help("implicit `any` is not supported; write the type, or `any` explicitly"),
+            .with_help("implicit `any` is not supported; write the type"),
         );
     }
 
     /// The `HostKind::Class` entry of a host class type.
     pub(crate) fn host_class_of(&self, ty: Ty) -> Option<u32> {
-        if !matches!(ty.kind(), hir::TyKind::Class(_)) {
+        if !matches!(ty.kind_ref(), hir::TyKind::Class(_)) {
             return None;
         }
         self.hosts
@@ -1108,7 +1961,9 @@ impl<'a> Checker<'a> {
         fn scan_type(te: &ast::TypeExpr, names: &mut HashSet<String>) {
             match te {
                 ast::TypeExpr::Object(sigs, _) => scan_sigs(sigs, names),
-                ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => scan_type(e, names),
+                ast::TypeExpr::Array(e, _)
+                | ast::TypeExpr::ReadonlyArray(e, _)
+                | ast::TypeExpr::KeyOf(e, _) => scan_type(e, names),
                 ast::TypeExpr::Generic { args, .. }
                 | ast::TypeExpr::Union(args, _)
                 | ast::TypeExpr::Intersection(args, _)
@@ -1233,6 +2088,10 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                E::Mapped { source, value, .. } => {
+                    scan_expr(source, names);
+                    scan_expr(value, names);
+                }
                 E::Array(xs) | E::Comma(xs) | E::Template { exprs: xs, .. } => {
                     xs.iter().for_each(|x| scan_expr(x, names));
                 }
@@ -1246,9 +2105,12 @@ impl<'a> Checker<'a> {
                 | E::Spread(x)
                 | E::Await(x)
                 | E::ConstAssert(x)
+                | E::Jsx(x, _)
                 | E::Instantiation { expr: x, .. }
                 | E::InstanceOf { expr: x, .. }
                 | E::Member { object: x, .. } => scan_expr(x, names),
+                // (Compiled when parsed, see `tsl_syntax::jsx`.)
+                E::JsxElement(_) => {}
                 E::As { expr: x, ty } | E::Satisfies { expr: x, ty } => {
                     scan_expr(x, names);
                     scan_type(ty, names);
@@ -1405,11 +2267,11 @@ impl<'a> Checker<'a> {
                     }
                     S::Labeled { body, .. } => scan_stmts(std::slice::from_ref(body), names),
                     S::Function(f) => scan_stmts(&f.body.stmts, names),
-                    S::LocalClass { .. } | S::LocalGenericFn { .. } => {}
+                    S::LocalClass { .. } | S::LocalGenericFn { .. } | S::LocalType { .. } => {}
                 }
             }
         }
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for item in &module.items {
             match item {
                 ast::Item::Class(c) => scan_class(c, &mut names),
@@ -1459,15 +2321,22 @@ impl<'a> Checker<'a> {
                 format!("cannot find module `{}`", d.source),
                 d.source_span,
             );
+            self.fail_imports(d);
             return;
         };
+        // The prelude imports like an extension's wrapper module, as the
+        // importer `<prelude>`; the names it imports are visible to prelude
+        // code only. (Extension wrapper modules count as prelude files for
+        // diagnostics but have their own namespace.)
+        let from_prelude = d.ns.is_empty() && self.in_prelude(d.source_span);
         if let Some(allowed) = &first_host.allowed_importers {
-            let importer = self
-                .module
-                .virtual_modules
-                .iter()
-                .find(|(ns, _)| ns == &d.ns)
-                .map(|(_, name)| name.as_str());
+            let importer = from_prelude.then_some(PRELUDE_IMPORTER).or_else(|| {
+                self.module
+                    .virtual_modules
+                    .iter()
+                    .find(|(ns, _)| ns == &d.ns)
+                    .map(|(_, name)| name.as_str())
+            });
             if !importer.is_some_and(|m| allowed.iter().any(|a| a == m)) {
                 self.error(
                     codes::PRIVATE_MODULE,
@@ -1480,11 +2349,16 @@ impl<'a> Checker<'a> {
                 return;
             }
         }
+        let ns = if from_prelude {
+            namespace::PRELUDE_NS
+        } else {
+            d.ns.as_str()
+        };
         let qualify = |local: &ast::Ident| ast::Ident {
-            name: if d.ns.is_empty() {
+            name: if ns.is_empty() {
                 local.name.clone()
             } else {
-                format!("{}.{}", d.ns, local.name)
+                format!("{ns}.{}", local.name)
             },
             span: local.span,
         };
@@ -1515,6 +2389,18 @@ impl<'a> Checker<'a> {
             self.declare_module_name(&q, binding);
         }
         for n in &d.names {
+            // A function whose types the prelude declares.
+            let declared = self.module.items.iter().position(|it| {
+                matches!(it, ast::Item::Function(f) if f.native.as_ref().is_some_and(|(m, x)| {
+                    *m == d.source && *x == n.imported.name
+                }))
+            });
+            if let Some(item) = declared.filter(|_| from_prelude) {
+                let q = qualify(&n.local);
+                self.imported_locals.insert(q.name.clone());
+                self.native_imports.push((q, item));
+                continue;
+            }
             let found = self
                 .hosts
                 .iter()
@@ -1531,16 +2417,65 @@ impl<'a> Checker<'a> {
                     self.imported_locals.insert(q.name.clone());
                     self.declare_module_name(&q, binding)
                 }
-                None => self.error(
-                    codes::NO_EXPORT,
-                    format!(
-                        "module `{}` has no export named `{}`",
-                        d.source, n.imported.name
-                    ),
-                    n.imported.span,
-                ),
+                None => {
+                    self.error(
+                        codes::NO_EXPORT,
+                        format!(
+                            "module `{}` has no export named `{}`",
+                            d.source, n.imported.name
+                        ),
+                        n.imported.span,
+                    );
+                    let q = qualify(&n.local);
+                    self.fail_import(&q);
+                }
             }
         }
+    }
+
+    /// Binds the names of import `d`, whose module was not found, as
+    /// failed (see `fail_import`).
+    fn fail_imports(&mut self, d: &ast::ImportDecl) {
+        let qualify = |local: &ast::Ident| ast::Ident {
+            name: if d.ns.is_empty() {
+                local.name.clone()
+            } else {
+                format!("{}.{}", d.ns, local.name)
+            },
+            span: local.span,
+        };
+        let locals: Vec<ast::Ident> = d
+            .namespace
+            .iter()
+            .chain(d.default.iter())
+            .chain(d.names.iter().map(|n| &n.local))
+            .map(qualify)
+            .collect();
+        for q in locals {
+            self.fail_import(&q);
+        }
+    }
+
+    /// A name whose import failed (and was reported): a constant of the
+    /// error type, and the error type as a type, so that its uses report
+    /// nothing more (TypeScript types it `any`).
+    fn fail_import(&mut self, q: &ast::Ident) {
+        let bare = q.name.rsplit('.').next().unwrap_or(&q.name).to_string();
+        if !self.failed_imports.insert((q.span.file, bare)) {
+            return;
+        }
+        if self.module_scope.contains_key(&q.name) {
+            return;
+        }
+        let id = GlobalId(self.globals.len() as u32);
+        self.globals.push(GlobalInfo {
+            name: q.name.clone(),
+            ty: Some(Ty::Error),
+            span: q.span,
+            maybe_unset: false,
+        });
+        self.imported_locals.insert(q.name.clone());
+        self.declare_module_name(q, Binding::Global { id, mutable: false });
     }
 
     fn host_ns_id(&mut self, module: &str) -> usize {
@@ -1666,6 +2601,16 @@ impl<'a> Checker<'a> {
 
     /// Looks up export `name` from module namespace `target`.
     pub(crate) fn resolve_export(&self, target: &str, name: &str) -> Option<Binding> {
+        if self.type_lookup.get() {
+            let key = if target.is_empty() {
+                name.to_string()
+            } else {
+                format!("{target}.{name}")
+            };
+            if let Some(&b) = self.type_scope.get(&key) {
+                return Some(b);
+            }
+        }
         if let Some(&b) = self
             .module_exports
             .get(&(target.to_string(), name.to_string()))
@@ -1693,21 +2638,49 @@ impl<'a> Checker<'a> {
         if self.imported_locals.contains(&q) {
             return None;
         }
-        self.module_scope.get(&q).copied()
+        if let Some(&b) = self.module_scope.get(&q) {
+            return Some(b);
+        }
+        // A member of the namespace merged with the `export =` value
+        // (`namespace path { interface ParsedPath ... }`, `export = path`).
+        let local = self
+            .module
+            .default_exports
+            .iter()
+            .find(|(ns, _)| ns == target)
+            .map(|(_, n)| n.clone())?;
+        let dq = if target.is_empty() {
+            local
+        } else {
+            format!("{target}.{local}")
+        };
+        let i = self.module_scope.get(&dq).and_then(|&b| match b {
+            Binding::Namespace(i) => Some(i),
+            b => self.merged_ns(b),
+        })?;
+        let ns = self.module.namespaces[i].clone();
+        if ns == target {
+            return None;
+        }
+        self.resolve_export(&ns, name)
     }
 
     /// Links module exports, re-exports, and imports to a fixpoint (first
     /// for types, then for functions and variables); `last` reports missing
     /// names.
-    fn link_modules(&mut self, last: bool) {
-        loop {
-            let mut progress = false;
-            progress |= self.link_exports_pass(false);
+    pub(crate) fn link_modules(&mut self, last: bool) {
+        // (Asked for on demand, many times: nothing to link when no name
+        // was declared since.)
+        let changed =
+            self.module_scope.changed || self.module_exports.changed || self.type_scope.changed;
+        let mut progress = changed;
+        while progress {
+            progress = self.link_exports_pass(false);
             progress |= self.link_imports_pass(false);
-            if !progress {
-                break;
-            }
         }
+        self.module_scope.changed = false;
+        self.module_exports.changed = false;
+        self.type_scope.changed = false;
         if last {
             self.link_exports_pass(true);
             self.link_imports_pass(true);
@@ -1723,14 +2696,16 @@ impl<'a> Checker<'a> {
                 (None, None) => {
                     for n in &d.names {
                         let key = (d.ns.clone(), n.exported.name.clone());
-                        if self.module_exports.contains_key(&key) {
-                            continue;
-                        }
                         let q = if d.ns.is_empty() {
                             n.local.name.clone()
                         } else {
                             format!("{}.{}", d.ns, n.local.name)
                         };
+                        if self.module_exports.contains_key(&key) {
+                            let now = self.module_scope.get(&q).copied();
+                            progress |= self.upgrade_export(&key, now);
+                            continue;
+                        }
                         match self.module_scope.get(&q).copied() {
                             Some(b) => {
                                 self.module_exports.insert(key, b);
@@ -1771,7 +2746,7 @@ impl<'a> Checker<'a> {
                         .filter(|((ns, name), _)| ns == &target && name != "default")
                         .map(|((_, name), &b)| (name.clone(), b))
                         .collect();
-                    for (q, &b) in &self.module_scope {
+                    for (q, &b) in self.module_scope.iter() {
                         if let Some(rest) = q.strip_prefix(&prefix) {
                             if !rest.contains('.')
                                 && !rest.starts_with('#')
@@ -1793,12 +2768,14 @@ impl<'a> Checker<'a> {
                             continue;
                         }
                         let key = (d.ns.clone(), name);
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            self.module_exports.entry(key)
-                        {
-                            e.insert(b);
-                            progress = true;
+                        if self.module_exports.contains_key(&key) {
+                            // (A type the module has since declared a value
+                            // of that name for: the value, with the type.)
+                            progress |= self.upgrade_export(&key, Some(b));
+                            continue;
                         }
+                        self.module_exports.insert(key, b);
+                        progress = true;
                     }
                 }
                 // `export { a, b as c, default as d } from "./mod"`.
@@ -1807,6 +2784,8 @@ impl<'a> Checker<'a> {
                     for n in &d.names {
                         let key = (d.ns.clone(), n.exported.name.clone());
                         if self.module_exports.contains_key(&key) {
+                            let now = self.resolve_export(&target, &n.local.name);
+                            progress |= self.upgrade_export(&key, now);
                             continue;
                         }
                         match self.resolve_export(&target, &n.local.name) {
@@ -1827,6 +2806,53 @@ impl<'a> Checker<'a> {
             }
         }
         progress
+    }
+
+    /// The file declaring a module variable, function or class.
+    fn binding_file(&self, b: Binding) -> Option<tsl_diagnostics::FileId> {
+        let module = self.module;
+        let item_file = |item: usize| {
+            module
+                .items
+                .get(item)
+                .and_then(namespace::item_name_span_pub)
+                .map(|s| s.file)
+        };
+        match b {
+            Binding::Global { id, .. } => Some(self.globals[id.0 as usize].span.file),
+            Binding::Func(f) => match self.funcs[f.0 as usize].source {
+                FuncSource::Function(item) => item_file(item),
+                _ => None,
+            },
+            Binding::Class(c) => item_file(self.classes[c].item),
+            Binding::Alias(item) => item_file(item),
+            _ => None,
+        }
+    }
+
+    /// An export linked to a type whose name has since been given to a
+    /// value too (`interface Buffer` and `var Buffer`): the value, with the
+    /// type in `type_scope`. Whether it changed.
+    fn upgrade_export(&mut self, key: &(String, String), now: Option<Binding>) -> bool {
+        let (Some(old), Some(now)) = (self.module_exports.get(key).copied(), now) else {
+            return false;
+        };
+        let type_only = matches!(old, Binding::Interface(_) | Binding::Alias(_));
+        let value_only = matches!(
+            now,
+            Binding::Global { .. } | Binding::Func(_) | Binding::Host(_)
+        );
+        if !type_only || !value_only {
+            return false;
+        }
+        let tk = if key.0.is_empty() {
+            key.1.clone()
+        } else {
+            format!("{}.{}", key.0, key.1)
+        };
+        self.type_scope.entry(tk).or_insert(old);
+        self.module_exports.insert(key.clone(), now);
+        true
     }
 
     /// Declares the names imported from TS files (types after the first
@@ -1873,6 +2899,23 @@ impl<'a> Checker<'a> {
                 let qname = qualify(&local.name);
                 let key = (d.ns.clone(), qname.clone());
                 if self.linked_imports.contains(&key) {
+                    // Linked to a type whose module has since declared a
+                    // value of that name: the value, with the type.
+                    let now = self.resolve_export(&target, &imported);
+                    let mine = self.module_scope.get(&qname).copied();
+                    if let (Some(v), Some(t)) = (now, mine) {
+                        if matches!(t, Binding::Interface(_) | Binding::Alias(_))
+                            && matches!(
+                                v,
+                                Binding::Global { .. } | Binding::Func(_) | Binding::Host(_)
+                            )
+                            && !self.type_scope.contains_key(&qname)
+                        {
+                            self.type_scope.insert(qname.clone(), t);
+                            self.module_scope.insert(qname.clone(), v);
+                            progress = true;
+                        }
+                    }
                     continue;
                 }
                 match self.resolve_export(&target, &imported) {
@@ -1882,15 +2925,39 @@ impl<'a> Checker<'a> {
                             name: qname.clone(),
                             span: local.span,
                         };
+                        // (With the type of that name, if it is another.)
+                        let ty_key = if target.is_empty() {
+                            imported.clone()
+                        } else {
+                            format!("{target}.{imported}")
+                        };
+                        if let Some(&t) = self.type_scope.get(&ty_key) {
+                            self.type_scope.insert(qname.clone(), t);
+                        }
+                        // An import hides a global of another file of that name
+                        // (`import process from "process"` with a global
+                        // `process`), as in a TypeScript module.
+                        if let Some(old) = self.module_scope.get(&qname).copied() {
+                            if self.binding_file(old).is_some_and(|f| f != local.span.file) {
+                                self.module_scope.remove(&qname);
+                            }
+                        }
                         self.imported_locals.insert(qname);
                         self.declare_module_name(&name, b);
                         progress = true;
                     }
-                    None if report => self.error(
-                        codes::NO_EXPORT,
-                        format!("module `{}` has no export named `{imported}`", d.source),
-                        local.span,
-                    ),
+                    None if report => {
+                        self.error(
+                            codes::NO_EXPORT,
+                            format!("module `{}` has no export named `{imported}`", d.source),
+                            local.span,
+                        );
+                        let q = ast::Ident {
+                            name: qname,
+                            span: local.span,
+                        };
+                        self.fail_import(&q);
+                    }
                     None => {}
                 }
             }
@@ -1904,6 +2971,69 @@ impl<'a> Checker<'a> {
             self.module_scope.get(&name.name),
             Some(Binding::Host(h)) if self.hosts[h.0 as usize].module.is_none()
         );
+        if self.merge_namespace(name, binding) {
+            return;
+        }
+        let new_prelude = self.in_prelude(name.span);
+        let top_level = !name.name.contains('.') && !name.name.starts_with('#');
+        if self.module_scope.contains_key(&name.name) && !shadows_host && top_level {
+            // User declarations shadow the prelude's: user code sees the
+            // user's, prelude code (and the compiler) the prelude's.
+            let key = format!("{}.{}", namespace::PRELUDE_NS, name.name);
+            let old_prelude = self.prelude_names.contains(&name.name);
+            if !self.module_scope.contains_key(&key) && old_prelude != new_prelude {
+                if new_prelude {
+                    self.module_scope.insert(key, binding);
+                } else {
+                    let old = self.module_scope.insert(name.name.clone(), binding);
+                    self.module_scope.insert(key, old.expect("checked above"));
+                    self.prelude_names.remove(&name.name);
+                }
+                return;
+            }
+        }
+        // A type and a value of one name (as TypeScript allows): the type
+        // goes to `type_scope`.
+        let type_only = |b: &Binding| matches!(b, Binding::Interface(_) | Binding::Alias(_));
+        let value_only = |b: &Binding| {
+            matches!(
+                b,
+                Binding::Global { .. } | Binding::Func(_) | Binding::Host(_)
+            )
+        };
+        if let Some(old) = self.module_scope.get(&name.name).copied() {
+            if type_only(&old) && value_only(&binding) && !self.type_scope.contains_key(&name.name)
+            {
+                self.type_scope.insert(name.name.clone(), old);
+                self.module_scope.insert(name.name.clone(), binding);
+                return;
+            }
+            if value_only(&old) && type_only(&binding) && !self.type_scope.contains_key(&name.name)
+            {
+                self.type_scope.insert(name.name.clone(), binding);
+                return;
+            }
+        }
+        // A module's own declaration hides a global declaration file's (as
+        // in a TypeScript module: `const URL = "..."`).
+        if let Some(old) = self.module_scope.get(&name.name).copied() {
+            let globals = &self.module.global_files;
+            if !globals.contains(&name.span.file)
+                && self.binding_file(old).is_some_and(|f| globals.contains(&f))
+            {
+                self.module_scope.insert(name.name.clone(), binding);
+                return;
+            }
+            // (And the other way round: the global declaration comes later.)
+            if globals.contains(&name.span.file)
+                && (self.imported_locals.contains(&name.name)
+                    || self
+                        .binding_file(old)
+                        .is_some_and(|f| !globals.contains(&f)))
+            {
+                return;
+            }
+        }
         if self.module_scope.contains_key(&name.name) && !shadows_host {
             self.error(
                 codes::DUPLICATE,
@@ -1913,6 +3043,9 @@ impl<'a> Checker<'a> {
             return;
         }
         self.module_scope.insert(name.name.clone(), binding);
+        if new_prelude && top_level {
+            self.prelude_names.insert(name.name.clone());
+        }
     }
 
     /// Checks the module's top-level statements as the init function.
@@ -1928,6 +3061,13 @@ impl<'a> Checker<'a> {
             })
             .collect();
         ctx.boxed_names = closure::boxed_names(&[], &top);
+        // (Module variables functions of the module assign, too: not
+        // narrowed by their initializers, as in TypeScript.)
+        let functions = module.items.iter().filter_map(|i| match i {
+            ast::Item::Function(f) => Some(f),
+            _ => None,
+        });
+        ctx.closure_assigned = closure::closure_assigned_by(&top, functions);
         // Top-level `await` makes the module a state machine (see
         // `generator`).
         self.begin_resumable(
@@ -1939,6 +3079,7 @@ impl<'a> Checker<'a> {
         );
         let mut body = Vec::new();
         self.init_range(&mut ctx, 0, module.items.len(), &mut body);
+        self.resolve_late_sigs(usize::MAX);
         self.ns = String::new();
         let mut f = hir::Function {
             name: "<module>".to_string(),
@@ -1960,9 +3101,121 @@ impl<'a> Checker<'a> {
         self.init = Some(f);
     }
 
+    /// The first item before which the signatures waiting for the results
+    /// of `waits` can be resolved: after the last module variable (without
+    /// a declared type) their bodies use.
+    fn late_sig_ready(&self, waits: &[FuncId]) -> usize {
+        let module = self.module;
+        let mut used = HashSet::default();
+        for &w in waits {
+            if let FuncSource::Function(i) = self.funcs[w.0 as usize].source {
+                if let ast::Item::Function(f) = &module.items[i] {
+                    used.extend(closure::names_used(&f.body.stmts));
+                }
+            }
+        }
+        let mut ready = 0;
+        for (index, item) in module.items.iter().enumerate() {
+            if let ast::Item::Stmt(ast::Stmt {
+                kind: ast::StmtKind::Let { name, ty: None, .. },
+                ..
+            }) = item
+            {
+                let short = name.name.rsplit('.').next().unwrap_or(&name.name);
+                if used.contains(&name.name) || used.contains(short) {
+                    ready = index + 1;
+                }
+            }
+        }
+        ready
+    }
+
+    /// Resolves the signatures waiting (see `late_sigs`) to be resolved
+    /// before item `index` (all of them past the last item).
+    fn resolve_late_sigs(&mut self, index: usize) {
+        if self.late_sigs.is_empty() {
+            return;
+        }
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late_sigs)
+            .into_iter()
+            .partition(|&(_, _, ready)| ready <= index);
+        self.late_sigs = later;
+        for (id, item, _) in now {
+            self.resolve_late_sig(id, item);
+        }
+    }
+
+    /// Resolves the signature of function `id` (module item `item`) that
+    /// waited (see `late_sigs`).
+    fn resolve_late_sig(&mut self, id: FuncId, item: usize) {
+        let module = self.module;
+        let ast::Item::Function(f) = &module.items[item] else {
+            return;
+        };
+        let ns = self.item_ns(item);
+        self.with_ns(ns, |this| {
+            let params = this.param_list_types(&f.params);
+            let ret = f.ret.as_ref().map(|t| this.resolve_type(t));
+            let sigs = this.pending_sigs(&f.params, f.ret.as_ref(), &f.overloads, Vec::new());
+            this.register_sigs(id, sigs);
+            let info = &mut this.funcs[id.0 as usize];
+            info.params = params;
+            if ret.is_some() {
+                info.ret = ret;
+            }
+        });
+    }
+
     /// The type of `init` (whose closures refer to the variable it
     /// initializes) from a first pass, or `None` if it has errors.
-    fn self_referring_type(&mut self, ctx: &mut FnCtx, init: &ast::Expr) -> Option<Ty> {
+    fn self_referring_type(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &ast::Ident,
+        init: &ast::Expr,
+    ) -> Option<Ty> {
+        // A function whose parameter and return types are all written:
+        // its type, as TypeScript takes it (before checking its body).
+        if let ast::ExprKind::Lambda(lam) = &init.kind {
+            if !lam.is_generator && lam.params.iter().all(|p| p.ty.is_some()) {
+                let (params, _) = self.closure_param_types(&lam.params, None);
+                let rest = lam.params.last().is_some_and(|p| p.rest);
+                if let Some(r) = &lam.ret {
+                    let ret = self.resolve_type(r);
+                    return (ret != Ty::Error).then(|| Ty::func_rest(params, ret, rest));
+                }
+                // Without a return type: inferred by a first pass in which
+                // its own calls have type `never` (as for a function
+                // declaration calling itself).
+                // (`Promise<never>` for an `async` one: `const step = async ()
+                // => { ...; setTimeout(step, 100); }`.)
+                let never = if lam.is_async {
+                    self.promise_of(Ty::Never, init.span)
+                } else {
+                    Ty::Never
+                };
+                let guess = Ty::func_rest(params.clone(), never, rest);
+                let name = name.clone();
+                let mut ty = None;
+                self.probe(ctx, Some(init.span), |this, ctx| {
+                    ctx.scopes.push(HashMap::default());
+                    let local = ctx.add_local(&name.name, guess);
+                    this.declare_local(
+                        ctx,
+                        &name,
+                        Binding::Local {
+                            id: local,
+                            mutable: false,
+                        },
+                    );
+                    ty = Some(this.check_expr(ctx, init, None).ty);
+                    ctx.scopes.pop();
+                });
+                let ret = ty.and_then(|t| t.signature()).map(|(_, r)| r)?;
+                return (ret != Ty::Error && ret != Ty::Never && ret != never)
+                    .then(|| Ty::func_rest(params, ret, rest));
+            }
+        }
         let mut ty = None;
         self.probe(ctx, Some(init.span), |this, ctx| {
             ty = Some(this.check_expr(ctx, init, None).ty);
@@ -1976,6 +3229,7 @@ impl<'a> Checker<'a> {
     fn init_range(&mut self, ctx: &mut FnCtx, start: usize, end: usize, body: &mut Vec<hir::Stmt>) {
         let module = self.module;
         for (index, item) in module.items.iter().enumerate().take(end).skip(start) {
+            self.resolve_late_sigs(index);
             if let ast::Item::Stmt(stmt) = item {
                 if let ast::StmtKind::Using {
                     name,
@@ -2051,7 +3305,7 @@ impl<'a> Checker<'a> {
         let try_stmt = ast::Stmt {
             kind: ast::StmtKind::Try {
                 body: ast::Block {
-                    stmts: rest.to_vec(),
+                    stmts: rest.to_vec().into(),
                     span,
                 },
                 catch: None,
@@ -2089,7 +3343,7 @@ impl<'a> Checker<'a> {
         };
         if res_ty == Ty::Error || res_ty == Ty::Null || res_ty == Ty::Undefined {
             return ast::Block {
-                stmts: Vec::new(),
+                stmts: Vec::new().into(),
                 span,
             };
         }
@@ -2109,7 +3363,7 @@ impl<'a> Checker<'a> {
                     span,
                 );
                 return ast::Block {
-                    stmts: Vec::new(),
+                    stmts: Vec::new().into(),
                     span,
                 };
             }
@@ -2122,7 +3376,7 @@ impl<'a> Checker<'a> {
                 span,
             );
             return ast::Block {
-                stmts: Vec::new(),
+                stmts: Vec::new().into(),
                 span,
             };
         };
@@ -2167,7 +3421,10 @@ impl<'a> Checker<'a> {
         } else {
             vec![dispose_stmt]
         };
-        ast::Block { stmts, span }
+        ast::Block {
+            stmts: stmts.into(),
+            span,
+        }
     }
 
     /// Checks module item `index` as part of the init function.
@@ -2207,7 +3464,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let Some(init) = init else {
-                // `let x: T;`: a zero value until assigned.
+                // `let x: T;`: `undefined` until assigned.
                 match declared {
                     Some(t) => {
                         if t.is_reference() && !t.is_nullable() {
@@ -2216,7 +3473,7 @@ impl<'a> Checker<'a> {
                         ctx.declared_globals[id.0 as usize] = true;
                         body.push(hir::Stmt::InitGlobal {
                             global: id,
-                            init: zero_value(t, name.span),
+                            init: self.missing_value(t, name.span),
                         });
                     }
                     None => self.needs_type_or_value(name),
@@ -2226,20 +3483,41 @@ impl<'a> Checker<'a> {
             // A closure in the initializer refers to the variable: its type
             // is that of a first pass over the initializer.
             if declared.is_none() && closure::refers_in_closure(&name.name, init) {
-                declared = self.self_referring_type(ctx, init);
+                declared = self.self_referring_type(ctx, name, init);
                 self.globals[id.0 as usize].ty = declared;
             }
+            // (An object literal constant in the layout of an interface: the
+            // literal itself, without `as const`.)
+            let init = match self.literal_globals.get(&id) {
+                Some(s) if self.layout_hints.contains_key(s) => {
+                    object_literal_init(init).unwrap_or(init)
+                }
+                _ => init,
+            };
             let value = match declared {
                 Some(t) => {
                     let e = self.check_expr_for(ctx, init, t);
                     let it = e.ty;
-                    let e = self.coerce(e, t);
-                    if t.is_union() && it != t && it.is_value() && it != Ty::Error {
-                        ctx.narrow.insert(narrow::NKey::Global(id), it);
+                    let e = self.coerce_value(ctx, e, t);
+                    // (Not to `null` / `undefined` alone when functions assign
+                    // it: `let sink: S | null = null` then `sink!`, which
+                    // TypeScript takes as `never` and erases.)
+                    let assigned = ctx.closure_assigned.contains(&name.name);
+                    let nullish = |n: Ty| {
+                        n.members()
+                            .iter()
+                            .all(|m| matches!(*m, Ty::Null | Ty::Undefined))
+                    };
+                    if let Some(n) = self
+                        .declared_narrowing(it, t)
+                        .filter(|&n| !(assigned && nullish(n)))
+                    {
+                        ctx.narrow.insert(narrow::NKey::Global(id), n);
                     }
                     e
                 }
                 None => {
+                    self.keep_literals = *kind == ast::LetKind::Const;
                     let e = self.check_expr(ctx, init, None);
                     self.check_storable(&e, ty.as_ref().map(|t| t.span()).unwrap_or(name.span));
                     e
@@ -2255,12 +3533,34 @@ impl<'a> Checker<'a> {
             });
         } else {
             self.check_stmt(ctx, stmt, body);
+            // (Top-level `const` destructuring: its module variables.)
+            for (name, id) in self
+                .pattern_globals
+                .get(&index)
+                .cloned()
+                .unwrap_or_default()
+            {
+                let Some(Binding::Local { id: local, .. }) = self.lookup(ctx, &name) else {
+                    continue;
+                };
+                let ty = ctx.locals[local.0 as usize].ty;
+                self.globals[id.0 as usize].ty = Some(ty);
+                ctx.declared_globals[id.0 as usize] = true;
+                body.push(hir::Stmt::InitGlobal {
+                    global: id,
+                    init: hir::Expr {
+                        kind: ExprKind::Load(hir::Place::Local(local)),
+                        ty,
+                        span: stmt.span,
+                    },
+                });
+            }
         }
     }
 
     /// Initializes the static fields of a class in the module init code.
     fn init_statics(&mut self, ctx: &mut FnCtx, c: &ast::ClassDecl, body: &mut Vec<hir::Stmt>) {
-        let Some(Binding::Class(idx)) = self.module_scope.get(&c.name.name).copied() else {
+        let Some(Binding::Class(idx)) = self.decl_binding(&c.name) else {
             return;
         };
         self.init_statics_for(ctx, idx, c, body);
@@ -2366,7 +3666,7 @@ impl<'a> Checker<'a> {
             is_loop: false,
             is_switch: true,
         });
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let mut body = Vec::new();
         let d = self.check_expr(ctx, disc, None);
         let d_local = ctx.add_local("#switch", d.ty);
@@ -2446,21 +3746,85 @@ impl<'a> Checker<'a> {
                 .map(|(key, ty)| (key, ty, property.name.clone())),
             _ => None,
         };
-        let mut entered: Vec<Option<hir::Const>> = Vec::new();
+        // `switch (x)` where `x` has literal types (`"up" | "down"`), or is
+        // a `string` or `number`: in the same way, `x` is narrowed to the
+        // values of the cases (as `x === "up"` narrows it).
+        let lit_path = match disc_path {
+            Some(_) => None,
+            None => self.path_of(ctx, disc).filter(|(_, t)| {
+                t.members()
+                    .iter()
+                    .any(|m| m.is_literal() || matches!(*m, Ty::Str | Ty::F64))
+            }),
+        };
+        let lit_of = |c: &hir::Const| match c {
+            hir::Const::Str(s) => Some(hir::Lit::Str(s.clone())),
+            hir::Const::F64(x) => Some(hir::Lit::num(*x)),
+            hir::Const::Bool(b) => Some(hir::Lit::Bool(*b)),
+            _ => None,
+        };
+        // (The `default` clause is entered with the values no case has:
+        // the members left, `never` when the cases cover them all, as in
+        // TypeScript.)
+        let tests: Vec<Option<hir::Const>> = cases
+            .iter()
+            .filter_map(|c| c.test.as_ref())
+            .map(|t| self.const_of(ctx, t))
+            .collect();
+        let all_tests: Option<Vec<hir::Const>> = tests.into_iter().collect();
+        let or_never = |t: Ty| if t.members().is_empty() { Ty::Never } else { t };
+        let disc_rest = disc_path.as_ref().and_then(|(_, ty, prop)| {
+            let mut rem = *ty;
+            for v in all_tests.as_ref()? {
+                rem = self.discriminate_out(rem, prop, v).unwrap_or(rem);
+            }
+            Some(rem)
+        });
+        let lit_rest = lit_path.as_ref().and_then(|(_, ty)| {
+            let lits: Vec<hir::Lit> = all_tests
+                .as_ref()?
+                .iter()
+                .map(lit_of)
+                .collect::<Option<_>>()?;
+            Some(narrow::without_lits(*ty, &lits))
+        });
+        // (Each case entering a clause: `None` for `default`.)
+        let mut entered: Vec<Option<Option<hir::Const>>> = Vec::new();
         // if (#case <= k) { clause k }
         for (k, c) in cases.iter().enumerate() {
-            entered.push(match &c.test {
-                Some(t) => self.const_of(ctx, t),
-                None => None,
-            });
+            entered.push(c.test.as_ref().map(|t| self.const_of(ctx, t)));
             let narrowing = disc_path.as_ref().and_then(|(key, ty, prop)| {
                 let mut members = Vec::new();
                 for v in &entered {
-                    let v = v.as_ref()?;
-                    let t = self.discriminate(*ty, prop, v, true)?;
+                    let Some(v) = v else {
+                        members.push(disc_rest?);
+                        continue;
+                    };
+                    let t = self.discriminate(*ty, prop, v.as_ref()?, true)?;
                     members.push(t);
                 }
-                Some((key.clone(), Ty::union(members)))
+                let members: Vec<Ty> = members.into_iter().filter(|t| *t != Ty::Never).collect();
+                Some((key.clone(), or_never(Ty::union(members))))
+            });
+            let narrowing = narrowing.or_else(|| {
+                let (key, ty) = lit_path.as_ref()?;
+                let mut members = Vec::new();
+                for v in &entered {
+                    let Some(v) = v else {
+                        members.push(lit_rest?);
+                        continue;
+                    };
+                    let l = lit_of(v.as_ref()?)?;
+                    if ty
+                        .members()
+                        .iter()
+                        .any(|m| Ty::lit(l.clone()).lit_within(*m))
+                    {
+                        members.push(Ty::lit(l));
+                    }
+                }
+                let members: Vec<Ty> = members.into_iter().filter(|t| *t != Ty::Never).collect();
+                Some((key.clone(), or_never(Ty::union(members))))
             });
             let saved = narrowing
                 .as_ref()
@@ -2477,7 +3841,7 @@ impl<'a> Checker<'a> {
                     }),
                     then: Box::new(ast::Stmt {
                         kind: ast::StmtKind::Block(ast::Block {
-                            stmts: c.body.clone(),
+                            stmts: c.body.clone().into(),
                             span,
                         }),
                         span,
@@ -2512,35 +3876,34 @@ impl<'a> Checker<'a> {
         }
         // Cases for every member of a discriminated union, without a
         // `default`: as in TypeScript, the end of the switch is not reached
-        // unless a clause leaves it (it throws, for a value that does not
-        // have its declared type).
+        // unless a clause leaves it (for the types; a value outside its type
+        // continues after the switch, as in JavaScript).
         if entry == n {
-            if let Some((_, ty, prop)) = &disc_path {
-                let tests: Vec<Option<hir::Const>> = cases
-                    .iter()
-                    .map(|c| c.test.as_ref().and_then(|t| self.const_of(ctx, t)))
-                    .collect();
-                let exhaustive = ty.members().iter().all(|m| {
+            let tests: Vec<Option<hir::Const>> = cases
+                .iter()
+                .map(|c| c.test.as_ref().and_then(|t| self.const_of(ctx, t)))
+                .collect();
+            let exhaustive = match (&disc_path, &lit_path) {
+                (Some((_, ty, prop)), _) => ty.members().iter().all(|m| {
                     self.discriminants
                         .get(&(*m, prop.clone()))
                         .is_some_and(|vs| vs.iter().all(|v| tests.contains(&Some(v.clone()))))
-                });
-                if exhaustive {
-                    let fail = ast::Stmt {
-                        kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
-                            class: ast::Ident {
-                                name: "TypeError".into(),
-                                span,
-                            },
-                            type_args: Vec::new(),
-                            args: vec![e(ast::ExprKind::Str(format!(
-                                "no case of the switch matches `{prop}` (the value does not have its declared type)"
-                            )))],
-                        })),
-                        span,
+                }),
+                // (Or the discriminant's type, `switch (phase())`.)
+                (None, lit) => {
+                    let ty = match lit {
+                        Some((_, ty)) => *ty,
+                        None => ctx.locals[d_local.0 as usize].ty,
                     };
-                    self.check_stmt(ctx, &fail, &mut body);
+                    let lits: Vec<hir::Lit> = tests.iter().flatten().filter_map(lit_of).collect();
+                    ty.members().iter().all(|m| {
+                        m.literals()
+                            .is_some_and(|(_, vs)| vs.iter().all(|v| lits.contains(v)))
+                    })
                 }
+            };
+            if exhaustive {
+                body.push(hir::Stmt::Exhausted);
             }
         }
         ctx.scopes.pop();
@@ -2633,6 +3996,12 @@ impl<'a> Checker<'a> {
             }
             CheckState::Pending => {}
         }
+        // (Its signature first, when it waited for others' results: the
+        // body is checked with its parameters' types.)
+        if let Some(i) = self.late_sigs.iter().position(|e| e.0 == id) {
+            let (_, item, _) = self.late_sigs.remove(i);
+            self.resolve_late_sig(id, item);
+        }
         self.funcs[id.0 as usize].state = CheckState::InProgress;
         let n_diags = self.diags.len();
         let site = self.inst_sites.get(&id).copied();
@@ -2669,6 +4038,12 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // (Not an instance of a generic, which a failed trial may have
+        // made with types of its own.)
+        if self.spec_depth > 0 && site.is_none() && self.funcs[id.0 as usize].type_args.is_empty() {
+            let body = self.diags.split_off(n_diags);
+            self.body_diags.extend(body);
+        }
         if !self.rec_guess.is_empty() {
             self.guess_dependents.push((id, ret_before));
         }
@@ -2696,6 +4071,14 @@ impl<'a> Checker<'a> {
             return;
         }
         let module = self.module;
+        if let FuncSource::Function(i) = self.funcs[id.0 as usize].source {
+            if let ast::Item::Function(f) = &module.items[i] {
+                if f.native.is_some() {
+                    self.native_body(id, f);
+                    return;
+                }
+            }
+        }
         let info = &self.funcs[id.0 as usize];
         let (this_class, class_scope) = (info.this_class, info.class_scope);
         let (fparams, fret, fbody, fname, fspan) = match info.source {
@@ -2740,6 +4123,9 @@ impl<'a> Checker<'a> {
         };
         let _ = fret;
         self.check_param_order(fparams);
+        if this_class.is_some() && fparams.last().is_some_and(|p| p.rest) {
+            self.rest_methods.push(id);
+        }
         let mut ret_mode = match self.funcs[id.0 as usize].ret {
             Some(t) => RetMode::Known(t),
             None => RetMode::Infer(None),
@@ -2749,6 +4135,8 @@ impl<'a> Checker<'a> {
         let (ctx, params, body, ret) = loop {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
+            ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
+            ctx.assigned_names = Some(narrow::assigned_paths(&fbody.stmts).0);
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]
             } else {
@@ -2756,8 +4144,36 @@ impl<'a> Checker<'a> {
             };
             let func_param_tys = self.funcs[id.0 as usize].params.clone();
             let mut inner_defaults: Vec<Option<Ty>> = Vec::with_capacity(fparams.len());
-            for (i, (p, &ty)) in fparams.iter().zip(&func_param_tys).enumerate() {
-                if defaults::has_required_after(fparams, i) && ty != Ty::Error {
+            let rest_arity = self.rest_arity.get(&id).copied();
+            // (A version for no rest arguments has no type for the rest
+            // parameter.)
+            let pad = std::iter::repeat_n(&Ty::Error, usize::from(rest_arity == Some(0)));
+            for (i, (p, &ty)) in fparams
+                .iter()
+                .zip(func_param_tys.iter().chain(pad))
+                .enumerate()
+            {
+                if let Some(n) = rest_arity.filter(|_| i + 1 == fparams.len()) {
+                    // One parameter per rest argument (see `restspec`).
+                    inner_defaults.push(None);
+                    for (k, &ty) in func_param_tys[i..i + n].iter().enumerate() {
+                        let hidden = ast::Ident {
+                            name: format!("#rest{k}"),
+                            span: p.name.span,
+                        };
+                        let local = ctx.add_local(&hidden.name, ty);
+                        params.push(local);
+                        self.declare_local(
+                            &mut ctx,
+                            &hidden,
+                            Binding::Local {
+                                id: local,
+                                mutable: false,
+                            },
+                        );
+                    }
+                    ctx.rest_spec = Some((p.name.name.clone(), n));
+                } else if defaults::has_required_after(fparams, i) && ty != Ty::Error {
                     inner_defaults.push(Some(ty.without(Ty::Undefined)));
                     let hidden = ast::Ident {
                         name: format!("#default{i}"),
@@ -2788,7 +4204,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let mut body = Vec::new();
-            ctx.scopes.push(HashMap::new());
+            ctx.scopes.push(HashMap::default());
             ctx.var_scope = ctx.scopes.len() - 1;
             self.param_defaults(&mut ctx, fparams, &inner_defaults, &mut body);
             self.param_patterns(&mut ctx, fparams, &mut body);
@@ -2872,13 +4288,24 @@ impl<'a> Checker<'a> {
         if !typeops::has_typeof(t) {
             return self.resolve_type(t);
         }
-        let mut locals = HashMap::new();
+        let locals = self.typeof_locals_of(ctx);
+        let saved = std::mem::replace(&mut self.typeof_locals, locals);
+        let ty = self.resolve_type(t);
+        self.typeof_locals = saved;
+        ty
+    }
+
+    /// The local variables `typeof x` may name in a function body (of this
+    /// function or an enclosing one), with their types.
+    pub(crate) fn typeof_locals_of(&self, ctx: &FnCtx) -> HashMap<String, Ty> {
+        let mut locals = HashMap::default();
         for c in self.outer.iter().chain([ctx]) {
             for scope in &c.scopes {
                 for (name, b) in scope {
                     match b {
                         Binding::Local { id, .. } => {
-                            locals.insert(name.clone(), c.locals[id.0 as usize].ty);
+                            let ty = c.locals[id.0 as usize].ty;
+                            locals.insert(name.clone(), ty);
                         }
                         _ => {
                             locals.remove(name);
@@ -2887,42 +4314,78 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let saved = std::mem::replace(&mut self.typeof_locals, locals);
-        let ty = self.resolve_type(t);
-        self.typeof_locals = saved;
-        ty
+        locals
     }
 
     /// The type of module variable `id` declared without a type, for
     /// `typeof`, before its initializer is checked: its initializer's type,
     /// found by a probe (`None` when it has none, or refers to itself).
-    pub(crate) fn global_type_on_demand(&mut self, id: GlobalId) -> Option<Ty> {
+    /// `const_only`: for `const` declarations only (whose type is that of
+    /// the initializer, unlike an evolving `let`).
+    pub(crate) fn global_type_on_demand(&mut self, id: GlobalId, const_only: bool) -> Option<Ty> {
         let span = self.globals[id.0 as usize].span;
         let module = self.module;
-        let init = module.items.iter().find_map(|i| match i {
+        // A declared type not resolved yet (named by `typeof` in an
+        // earlier declaration).
+        let declared = module.items.iter().enumerate().find_map(|(k, i)| match i {
+            ast::Item::Stmt(ast::Stmt {
+                kind: ast::StmtKind::Let { ty: Some(t), .. },
+                span: s,
+            }) if *s == span => Some((k, t)),
+            _ => None,
+        });
+        if let Some((k, t)) = declared {
+            if !self.typeof_pending.insert(id) {
+                return None;
+            }
+            let ns = self.item_ns(k);
+            let ty = self.with_ns(ns, |this| this.resolve_type(t));
+            self.typeof_pending.remove(&id);
+            self.globals[id.0 as usize].ty = Some(ty);
+            return Some(ty).filter(|t| *t != Ty::Error);
+        }
+        let (init, kind) = module.items.iter().find_map(|i| match i {
             ast::Item::Stmt(ast::Stmt {
                 kind:
                     ast::StmtKind::Let {
                         init: Some(e),
                         ty: None,
+                        kind,
                         ..
                     },
                 span: s,
-            }) if *s == span => Some(e),
+            }) if *s == span => Some((e, *kind)),
             _ => None,
         })?;
+        if const_only && kind != ast::LetKind::Const {
+            return None;
+        }
+        if let Some(&t) = self.on_demand_types.get(&id) {
+            return Some(t);
+        }
         if !self.typeof_pending.insert(id) {
             return None;
+        }
+        // (Imported functions it calls linked first: it may be needed while
+        // signatures are declared.)
+        if self.typeof_pending.len() == 1 {
+            self.link_modules(false);
         }
         let before = self.diags.len();
         let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
         let mut ty = None;
         self.probe(&mut ctx, None, |this, ctx| {
+            this.keep_literals = kind == ast::LetKind::Const;
             ty = Some(this.check_expr(ctx, init, None).ty);
         });
+        // (Not known when its initializer has errors here: a part of its
+        // type may be missing.)
+        let failed = self.has_errors_since(before);
         self.diags.truncate(before);
         self.typeof_pending.remove(&id);
-        ty.filter(|t| *t != Ty::Error)
+        let ty = ty.filter(|t| *t != Ty::Error && !failed)?;
+        self.on_demand_types.insert(id, ty);
+        Some(ty)
     }
 
     fn lookup(&self, ctx: &FnCtx, name: &str) -> Option<Binding> {
@@ -2931,11 +4394,14 @@ impl<'a> Checker<'a> {
                 return Some(*b);
             }
         }
+        if self.is_class_capture(ctx, name) {
+            return None;
+        }
         self.module_get(name)
     }
 
     fn check_block(&mut self, ctx: &mut FnCtx, stmts: &[ast::Stmt]) -> Vec<hir::Stmt> {
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let mut out = Vec::new();
         self.check_stmts(ctx, stmts, &mut out);
         ctx.scopes.pop();
@@ -2957,6 +4423,19 @@ impl<'a> Checker<'a> {
         out: &mut Vec<hir::Stmt>,
     ) {
         let labels = std::mem::take(&mut ctx.pending_labels);
+        // A loop body may run after code later in the loop; a `catch` or
+        // `finally` after any part of the `try`.
+        if matches!(
+            stmt.kind,
+            ast::StmtKind::While { .. }
+                | ast::StmtKind::DoWhile { .. }
+                | ast::StmtKind::For { .. }
+                | ast::StmtKind::ForOf { .. }
+                | ast::StmtKind::ForIn { .. }
+                | ast::StmtKind::Try { .. }
+        ) {
+            ctx.effects += 1;
+        }
         match &stmt.kind {
             ast::StmtKind::Let {
                 kind,
@@ -2964,111 +4443,7 @@ impl<'a> Checker<'a> {
                 ty,
                 init,
             } => {
-                let mut declared = ty.as_ref().map(|t| self.resolve_type_in(ctx, t));
-                let evolving = evolve::evolving_decl(stmt);
-                if let Some(at) = evolving {
-                    declared = self.evolving_type(ctx, at, init.is_none());
-                }
-                // A second `var` of the same name assigns.
-                if *kind == ast::LetKind::Var {
-                    let existing = ctx.scopes[ctx.var_scope].get(&name.name).copied();
-                    if let Some(Binding::Local { id, .. }) = existing {
-                        if ctx.var_locals.contains(&id) {
-                            if let Some(init) = init {
-                                let t = ctx.locals[id.0 as usize].ty;
-                                let value = self.check_expr_coerce(ctx, init, t);
-                                self.forget_local(ctx, id);
-                                ctx.narrow.remove(&narrow::NKey::Unassigned(id));
-                                out.push(hir::Stmt::Expr(hir::Expr {
-                                    kind: ExprKind::Assign {
-                                        place: hir::Place::Local(id),
-                                        value: Box::new(value),
-                                    },
-                                    ty: t,
-                                    span: stmt.span,
-                                }));
-                            }
-                            return;
-                        }
-                    }
-                }
-                let Some(init) = init else {
-                    // `let x: T;`: may not be read until assigned.
-                    let Some(t) = declared else {
-                        self.needs_type_or_value(name);
-                        return;
-                    };
-                    let local = ctx.add_local(&name.name, t);
-                    if let (Some(at), true) = (evolving, ctx.probing) {
-                        ctx.evolving.push((evolve::Slot::Local(local), at));
-                    }
-                    ctx.narrow
-                        .insert(narrow::NKey::Unassigned(local), Ty::Never);
-                    self.declare_let(ctx, *kind, name, local);
-                    out.push(hir::Stmt::Let {
-                        local,
-                        init: zero_value(t, name.span),
-                    });
-                    return;
-                };
-                // A closure in the initializer refers to the variable
-                // (`const t = setInterval(() => clearInterval(t))`): it is
-                // declared (boxed) first, then assigned.
-                if closure::refers_in_closure(&name.name, init) {
-                    if let Some(t) = declared.or_else(|| self.self_referring_type(ctx, init)) {
-                        let local = ctx.add_local(&name.name, t);
-                        self.declare_let(ctx, *kind, name, local);
-                        out.push(hir::Stmt::Let {
-                            local,
-                            init: zero_value(t, name.span),
-                        });
-                        let value = self.check_expr_coerce(ctx, init, t);
-                        out.push(hir::Stmt::Expr(hir::Expr {
-                            kind: ExprKind::Assign {
-                                place: hir::Place::Local(local),
-                                value: Box::new(value),
-                            },
-                            ty: t,
-                            span: stmt.span,
-                        }));
-                        return;
-                    }
-                }
-                let mut init_ty = None;
-                let value = match declared {
-                    Some(t) => {
-                        let e = self.check_expr_for(ctx, init, t);
-                        init_ty = Some(e.ty);
-                        self.coerce(e, t)
-                    }
-                    None => {
-                        let e = self.check_expr(ctx, init, None);
-                        self.check_storable(&e, name.span);
-                        e
-                    }
-                };
-                let local = ctx.add_local(&name.name, value.ty);
-                if let (Some(at), true) = (evolving, ctx.probing) {
-                    ctx.evolving.push((evolve::Slot::Local(local), at));
-                }
-                if let Some(it) = init_ty {
-                    // `let x: T | null = new T()` narrows `x` to `T`.
-                    if value.ty.is_union() && it != value.ty && it.is_value() && it != Ty::Error {
-                        ctx.narrow.insert(narrow::NKey::Local(local), it);
-                    }
-                }
-                if *kind == ast::LetKind::Const {
-                    if let Some(c) = self.const_of(ctx, init) {
-                        ctx.const_locals.insert(local, c);
-                    }
-                    if let ast::ExprKind::Lambda(lam) = &init.kind {
-                        if let Some(pred) = self.resolve_predicate(&lam.params, lam.ret.as_ref()) {
-                            ctx.local_predicates.insert(local, pred);
-                        }
-                    }
-                }
-                self.declare_let(ctx, *kind, name, local);
-                out.push(hir::Stmt::Let { local, init: value });
+                self.check_let_stmt(ctx, stmt, kind, name, ty, init, out);
             }
             ast::StmtKind::Using {
                 name,
@@ -3112,43 +4487,10 @@ impl<'a> Checker<'a> {
                 then,
                 else_,
             } => {
-                let (t, f) = self.cond_facts(ctx, c);
-                let cond = self.check_cond(ctx, c);
-                let saved = ctx.narrow.clone();
-                self.apply_facts(ctx, &t);
-                let then = self.check_body(ctx, then);
-                let then_state = (!leaves(&then)).then(|| ctx.narrow.clone());
-                ctx.narrow = saved;
-                self.apply_facts(ctx, &f);
-                let else_ = match else_ {
-                    Some(e) => self.check_body(ctx, e),
-                    None => Vec::new(),
-                };
-                let else_state = (!leaves(&else_)).then(|| ctx.narrow.clone());
-                ctx.narrow = Self::merge_states(then_state, else_state);
-                out.push(hir::Stmt::If { cond, then, else_ });
+                self.check_if(ctx, c, then, else_.as_deref(), out);
             }
             ast::StmtKind::While { cond: c, body } => {
-                self.forget_assigned(ctx, std::slice::from_ref(stmt));
-                let (t, f) = self.cond_facts(ctx, c);
-                let cond = self.check_cond(ctx, c);
-                let entry = ctx.narrow.clone();
-                self.apply_facts(ctx, &t);
-                let label = self.push_loop(ctx, labels);
-                let body_ast = body;
-                let body = self.check_body(ctx, body);
-                ctx.labels.retain(|l| l.id != label);
-                ctx.narrow = entry;
-                if !contains_break(body_ast) {
-                    self.apply_facts(ctx, &f);
-                }
-                out.push(hir::Stmt::Loop {
-                    label,
-                    pre_cond: Some(cond),
-                    body,
-                    update: None,
-                    post_cond: None,
-                });
+                self.check_while(ctx, stmt, c, body, labels, out);
             }
             ast::StmtKind::DoWhile { body, cond } => {
                 self.forget_assigned(ctx, std::slice::from_ref(stmt));
@@ -3170,87 +4512,7 @@ impl<'a> Checker<'a> {
                 update,
                 body,
             } => {
-                ctx.scopes.push(HashMap::new());
-                let mut stmts = Vec::new();
-                match init.as_deref() {
-                    // Several declarations (`let i = 0, j = 1`).
-                    Some(ast::Stmt {
-                        kind: ast::StmtKind::Block(b),
-                        ..
-                    }) => {
-                        for s in &b.stmts {
-                            self.check_stmt(ctx, s, &mut stmts);
-                        }
-                    }
-                    Some(init) => self.check_stmt(ctx, init, &mut stmts),
-                    None => {}
-                }
-                self.forget_assigned(ctx, std::slice::from_ref(stmt));
-                let facts = cond.as_ref().map(|c| self.cond_facts(ctx, c));
-                let cond = cond.as_ref().map(|c| self.check_cond(ctx, c));
-                let entry = ctx.narrow.clone();
-                let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
-                ctx.narrow = entry.clone();
-                if let Some((t, _)) = &facts {
-                    self.apply_facts(ctx, t);
-                }
-                // `let` variables of the loop captured by closures (boxed):
-                // each iteration has its own, as in JavaScript. Declaring
-                // a boxed local again makes a new box, so `let i = i;` runs
-                // before the update (after the body and on `continue`).
-                let rebox: Vec<hir::Stmt> = stmts
-                    .iter()
-                    .filter_map(|s| match s {
-                        hir::Stmt::Let { local, .. } if ctx.locals[local.0 as usize].boxed => {
-                            let ty = ctx.locals[local.0 as usize].ty;
-                            Some(hir::Stmt::Let {
-                                local: *local,
-                                init: hir::Expr {
-                                    kind: ExprKind::Load(hir::Place::Local(*local)),
-                                    ty,
-                                    span: stmt.span,
-                                },
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let update = if rebox.is_empty() {
-                    update
-                } else {
-                    let value = update.unwrap_or(hir::Expr {
-                        kind: ExprKind::Const(hir::Const::Bool(false)),
-                        ty: Ty::Bool,
-                        span: stmt.span,
-                    });
-                    Some(hir::Expr {
-                        ty: value.ty,
-                        span: value.span,
-                        kind: ExprKind::Seq {
-                            stmts: rebox,
-                            value: Box::new(value),
-                        },
-                    })
-                };
-                let label = self.push_loop(ctx, labels);
-                let body_ast = body;
-                let body = self.check_body(ctx, body);
-                ctx.labels.retain(|l| l.id != label);
-                ctx.scopes.pop();
-                ctx.narrow = entry;
-                if let Some((_, f)) = &facts {
-                    if !contains_break(body_ast) {
-                        self.apply_facts(ctx, f);
-                    }
-                }
-                stmts.push(hir::Stmt::Loop {
-                    label,
-                    pre_cond: cond,
-                    body,
-                    update,
-                    post_cond: None,
-                });
-                out.push(hir::Stmt::Block(stmts));
+                self.check_for(ctx, stmt, init, cond, update, body, labels, out);
             }
             ast::StmtKind::LetPattern {
                 kind,
@@ -3273,6 +4535,11 @@ impl<'a> Checker<'a> {
                     self.declare_local(ctx, name, b);
                 }
             }
+            ast::StmtKind::LocalType { name, qualified } => {
+                if let Some(b) = self.module_scope.get(qualified).copied() {
+                    self.local_types.push((name.name.clone(), b));
+                }
+            }
             ast::StmtKind::Switch { disc, cases } => {
                 self.check_switch(ctx, disc, cases, labels, stmt.span, out);
             }
@@ -3282,85 +4549,7 @@ impl<'a> Checker<'a> {
                 object,
                 body,
             } => {
-                // Iterates over the keys: those of a dictionary, or the
-                // field names of an object (known statically).
-                let saved = std::mem::take(&mut self.diags);
-                let t = self.check_expr(ctx, object, None).ty;
-                self.diags = saved;
-                let span = object.span;
-                let e = |kind| ast::Expr { kind, span };
-                let ident = |n: &str| ast::Ident {
-                    name: n.to_string(),
-                    span,
-                };
-                let keys: Option<Vec<String>> = if t.dict_value().is_some() || t == Ty::Error {
-                    None
-                } else if let Some(c) = self.class_index(t) {
-                    Some(
-                        self.classes[c]
-                            .fields
-                            .iter()
-                            .filter(|f| !hidden_field(&f.name))
-                            .map(|f| f.name.clone())
-                            .collect(),
-                    )
-                } else {
-                    // In source order for object literals (`fields_of`).
-                    self.fields_of(t)
-                        .map(|fs| fs.into_iter().map(|f| f.0).collect())
-                };
-                let iterable = match keys {
-                    Some(keys) => e(ast::ExprKind::Comma(vec![
-                        object.clone(),
-                        e(ast::ExprKind::Array(
-                            keys.into_iter().map(|k| e(ast::ExprKind::Str(k))).collect(),
-                        )),
-                    ])),
-                    None if t.elem().is_some() => {
-                        let elem = t.elem().unwrap();
-                        let obj_hir = self.check_expr(ctx, object, None);
-                        let keys_hir = self.call_prelude_static_hir(
-                            prelude::PreludeClass::Array,
-                            "keys",
-                            &[elem],
-                            vec![obj_hir],
-                            span,
-                        );
-                        self.bind_temp(ctx, keys_hir, out)
-                    }
-                    None if t.dict_value().is_some() => e(ast::ExprKind::Call {
-                        optional: false,
-                        callee: Box::new(e(ast::ExprKind::Member {
-                            object: Box::new(e(ast::ExprKind::Ident(ident("Object")))),
-                            property: ident("keys"),
-                            optional: false,
-                        })),
-                        type_args: Vec::new(),
-                        args: vec![object.clone()],
-                    }),
-                    None => {
-                        if t != Ty::Error {
-                            self.error(
-                                codes::NOT_IMPLEMENTED,
-                                format!("`for...in` over `{t}` is not implemented yet"),
-                                span,
-                            );
-                        }
-                        return;
-                    }
-                };
-                ctx.pending_labels = labels;
-                let desugared = ast::Stmt {
-                    kind: ast::StmtKind::ForOf {
-                        kind: *kind,
-                        name: name.clone(),
-                        iterable,
-                        body: body.clone(),
-                        is_await: false,
-                    },
-                    span: stmt.span,
-                };
-                self.check_stmt(ctx, &desugared, out);
+                self.check_for_in(ctx, stmt, kind, name, object, body, labels, out);
             }
             ast::StmtKind::Break(label) => match self.find_label(ctx, label.as_ref(), false) {
                 Some(id) => out.push(hir::Stmt::Break(id)),
@@ -3375,31 +4564,7 @@ impl<'a> Checker<'a> {
                 out.push(hir::Stmt::Block(stmts));
             }
             ast::StmtKind::Labeled { label, body } => {
-                let is_loop = matches!(
-                    body.kind,
-                    ast::StmtKind::While { .. }
-                        | ast::StmtKind::DoWhile { .. }
-                        | ast::StmtKind::For { .. }
-                        | ast::StmtKind::ForOf { .. }
-                        | ast::StmtKind::Labeled { .. }
-                );
-                if is_loop {
-                    let mut labels = labels;
-                    labels.push(label.name.clone());
-                    ctx.pending_labels = labels;
-                    self.check_stmt(ctx, body, out);
-                } else {
-                    let id = self.new_label();
-                    ctx.labels.push(Label {
-                        name: Some(label.name.clone()),
-                        id,
-                        is_loop: false,
-                        is_switch: false,
-                    });
-                    let body = self.check_body(ctx, body);
-                    ctx.labels.pop();
-                    out.push(hir::Stmt::Labeled { label: id, body });
-                }
+                self.check_labeled(ctx, label, body, labels, out);
             }
             ast::StmtKind::ForOf {
                 kind,
@@ -3408,278 +4573,9 @@ impl<'a> Checker<'a> {
                 body,
                 is_await,
             } => {
-                self.forget_assigned(ctx, std::slice::from_ref(stmt));
-                if *is_await {
-                    if !ctx.resumable.is_some_and(|r| {
-                        matches!(r.mode, generator::Mode::Async | generator::Mode::AsyncGen)
-                    }) {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            "`for await` is only allowed in `async` functions and at the top \
-                             level (not in nested functions)",
-                            stmt.span,
-                        );
-                        return;
-                    }
-                    let span = stmt.span;
-                    let it = self.check_expr(ctx, iterable, None);
-                    let it = self.tuple_as_array(ctx, it);
-                    if it.ty == Ty::Error {
-                        return;
-                    }
-                    // A class with `[Symbol.asyncIterator]()` (other than
-                    // `AsyncGenerator`, which is already an async iterator).
-                    if let Some(c) = self.class_index(it.ty) {
-                        if self.classes[c].method("@@asyncIterator").is_some()
-                            && self.async_generator_args(it.ty).is_none()
-                        {
-                            let tmp = self.bind_temp(ctx, it, out);
-                            let call = ast::Expr {
-                                kind: ast::ExprKind::Call {
-                                    optional: false,
-                                    callee: Box::new(ast::Expr {
-                                        kind: ast::ExprKind::Member {
-                                            object: Box::new(tmp),
-                                            property: ast::Ident {
-                                                name: "@@asyncIterator".into(),
-                                                span,
-                                            },
-                                            optional: false,
-                                        },
-                                        span,
-                                    }),
-                                    type_args: Vec::new(),
-                                    args: Vec::new(),
-                                },
-                                span,
-                            };
-                            let iter = self.check_expr(ctx, &call, None);
-                            let iter = self.bind_temp(ctx, iter, out);
-                            let lowered = self.iterate_next(iter, true, *kind, name, body, span);
-                            ctx.pending_labels = labels;
-                            self.check_stmt(ctx, &lowered, out);
-                            return;
-                        }
-                    }
-                    // `AsyncGenerator` or an async iterator with `next():
-                    // Promise<IteratorResult<...>>`.
-                    if self.async_iterator_elem(it.ty, iterable.span).is_some() {
-                        let iter = self.bind_temp(ctx, it, out);
-                        let lowered = self.iterate_next(iter, true, *kind, name, body, span);
-                        ctx.pending_labels = labels;
-                        self.check_stmt(ctx, &lowered, out);
-                        return;
-                    }
-                    // Sync iterable: `for (const #raw of xs) { const name =
-                    // await #raw; body }`.
-                    if self.iter_elem(it.ty, iterable.span).is_some() {
-                        let tmp = self.bind_temp(ctx, it, out);
-                        self.temps += 1;
-                        let raw = ast::Ident {
-                            name: format!("#aw_el{}", self.temps),
-                            span,
-                        };
-                        let bind = ast::Stmt {
-                            kind: ast::StmtKind::Let {
-                                kind: *kind,
-                                name: name.clone(),
-                                ty: None,
-                                init: Some(ast::Expr {
-                                    kind: ast::ExprKind::Await(Box::new(ast::Expr {
-                                        kind: ast::ExprKind::Ident(raw.clone()),
-                                        span,
-                                    })),
-                                    span,
-                                }),
-                            },
-                            span,
-                        };
-                        let lowered = ast::Stmt {
-                            kind: ast::StmtKind::ForOf {
-                                kind: ast::LetKind::Const,
-                                name: raw,
-                                iterable: tmp,
-                                body: Box::new(ast::Stmt {
-                                    kind: ast::StmtKind::Block(ast::Block {
-                                        stmts: vec![bind, (**body).clone()],
-                                        span,
-                                    }),
-                                    span,
-                                }),
-                                is_await: false,
-                            },
-                            span,
-                        };
-                        ctx.pending_labels = labels;
-                        self.check_stmt(ctx, &lowered, out);
-                        return;
-                    }
-                    self.error(
-                        codes::NOT_ITERABLE,
-                        format!(
-                            "a value of type `{}` cannot be iterated with `for await...of`",
-                            it.ty
-                        ),
-                        iterable.span,
-                    );
-                    return;
-                }
-                let it = self.check_expr(ctx, iterable, None);
-                let it = self.template_strings_as_array(it);
-                let it = self.tuple_as_array(ctx, it);
-                // A class with `[Symbol.iterator]()`: iterate over what it
-                // returns.
-                if let Some(c) = self.class_index(it.ty) {
-                    if self.classes[c].method("@@iterator").is_some()
-                        && self.generator_elem(it.ty).is_none()
-                    {
-                        let span = stmt.span;
-                        let tmp = self.bind_temp(ctx, it, out);
-                        let call = ast::Expr {
-                            kind: ast::ExprKind::Call {
-                                optional: false,
-                                callee: Box::new(ast::Expr {
-                                    kind: ast::ExprKind::Member {
-                                        object: Box::new(tmp),
-                                        property: ast::Ident {
-                                            name: "@@iterator".into(),
-                                            span,
-                                        },
-                                        optional: false,
-                                    },
-                                    span,
-                                }),
-                                type_args: Vec::new(),
-                                args: Vec::new(),
-                            },
-                            span,
-                        };
-                        let iter = self.check_expr(ctx, &call, None);
-                        let gen = self.generator_elem(iter.ty).is_some();
-                        let iter = self.bind_temp(ctx, iter, out);
-                        let lowered = self.iterate(iter, gen, *kind, name, body, span);
-                        ctx.pending_labels = labels;
-                        self.check_stmt(ctx, &lowered, out);
-                        return;
-                    }
-                }
-                // An iterator with `next()` (not a generator).
-                if self.generator_elem(it.ty).is_none()
-                    && it.ty.elem().is_none()
-                    && it.ty != Ty::Str
-                    && self
-                        .class_index(it.ty)
-                        .is_some_and(|c| self.classes[c].method("next").is_some())
-                {
-                    let span = stmt.span;
-                    let iter = self.bind_temp(ctx, it, out);
-                    let lowered = self.iterate(iter, false, *kind, name, body, span);
-                    ctx.pending_labels = labels;
-                    self.check_stmt(ctx, &lowered, out);
-                    return;
-                }
-                // A generator: `while (#it.advance()) { const x = #it.value;
-                // ... }`
-                if self.generator_elem(it.ty).is_some() {
-                    let span = stmt.span;
-                    let tmp = self.bind_temp(ctx, it, out);
-                    let call = |m: &str| ast::Expr {
-                        kind: ast::ExprKind::Call {
-                            optional: false,
-                            callee: Box::new(ast::Expr {
-                                kind: ast::ExprKind::Member {
-                                    object: Box::new(tmp.clone()),
-                                    property: ast::Ident {
-                                        name: m.to_string(),
-                                        span,
-                                    },
-                                    optional: false,
-                                },
-                                span,
-                            }),
-                            type_args: Vec::new(),
-                            args: Vec::new(),
-                        },
-                        span,
-                    };
-                    let value = ast::Expr {
-                        kind: ast::ExprKind::Member {
-                            object: Box::new(tmp.clone()),
-                            property: ast::Ident {
-                                name: "value".into(),
-                                span,
-                            },
-                            optional: false,
-                        },
-                        span,
-                    };
-                    let first = ast::Stmt {
-                        kind: ast::StmtKind::Let {
-                            kind: *kind,
-                            name: name.clone(),
-                            ty: None,
-                            init: Some(value),
-                        },
-                        span,
-                    };
-                    let mut loop_stmt = ast::Stmt {
-                        kind: ast::StmtKind::While {
-                            cond: call("advance"),
-                            body: Box::new(ast::Stmt {
-                                kind: ast::StmtKind::Block(ast::Block {
-                                    stmts: vec![first, (**body).clone()],
-                                    span,
-                                }),
-                                span,
-                            }),
-                        },
-                        span,
-                    };
-                    for label in labels.into_iter().rev() {
-                        loop_stmt = ast::Stmt {
-                            kind: ast::StmtKind::Labeled {
-                                label: ast::Ident { name: label, span },
-                                body: Box::new(loop_stmt),
-                            },
-                            span,
-                        };
-                    }
-                    let lowered = ast::Stmt {
-                        kind: ast::StmtKind::Try {
-                            body: ast::Block {
-                                stmts: vec![loop_stmt],
-                                span,
-                            },
-                            catch: None,
-                            finally: Some(ast::Block {
-                                stmts: vec![ast::Stmt {
-                                    kind: ast::StmtKind::Expr(call("__close")),
-                                    span,
-                                }],
-                                span,
-                            }),
-                        },
-                        span,
-                    };
-                    self.check_stmt(ctx, &lowered, out);
-                    return;
-                }
-                let elem_ty = match it.ty {
-                    Ty::Error => Ty::Error,
-                    Ty::Str => Ty::Str,
-                    t => match t.elem() {
-                        Some(e) => e,
-                        None => {
-                            self.error(
-                                codes::NOT_ITERABLE,
-                                format!("a value of type `{t}` cannot be iterated with `for...of`"),
-                                iterable.span,
-                            );
-                            Ty::Error
-                        }
-                    },
-                };
-                out.push(self.for_of(ctx, labels, *kind, name, it, elem_ty, body, stmt.span));
+                self.check_for_of(
+                    ctx, stmt, kind, name, iterable, body, *is_await, labels, out,
+                );
             }
             ast::StmtKind::Function(f) => self.check_nested_fn(ctx, f, out),
             ast::StmtKind::Throw(e) => {
@@ -3690,22 +4586,19 @@ impl<'a> Checker<'a> {
                 };
                 if is_error {
                     out.push(hir::Stmt::Throw(x));
-                } else if x.ty == Ty::Void {
-                    self.error(codes::TYPE_MISMATCH, "`void` cannot be thrown", e.span);
+                } else if let (Ty::Never, Some(err)) = (x.ty, self.error_class()) {
+                    // (A value narrowed to nothing, `if (!(e instanceof
+                    // Error)) throw e;`: unreachable, thrown as an error.)
+                    let t = self.classes[err].ty;
+                    let x = self.coerce(x, t);
+                    out.push(hir::Stmt::Throw(x));
                 } else {
-                    // Other values are wrapped in an `Error` (design doc
-                    // 1.2.2, P1).
-                    let span = x.span;
-                    let any = self.coerce(x, Ty::Any);
-                    let err_ty = self
-                        .error_class()
-                        .map(|c| self.classes[c].ty)
-                        .unwrap_or(Ty::Error);
-                    out.push(hir::Stmt::Throw(hir::Expr {
-                        kind: hir::ExprKind::ToError(Box::new(any)),
-                        ty: err_ty,
-                        span,
-                    }));
+                    // Only errors can be thrown (design doc 11.14).
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!("only `Error` values can be thrown, not `{}`", x.ty),
+                        e.span,
+                    );
                 }
             }
             ast::StmtKind::Try {
@@ -3713,54 +4606,1268 @@ impl<'a> Checker<'a> {
                 catch,
                 finally,
             } => {
-                self.forget_assigned(ctx, std::slice::from_ref(stmt));
-                let entry = ctx.narrow.clone();
-                let body = self.check_block(ctx, &body.stmts);
-                ctx.narrow = entry.clone();
-                let catch = catch
-                    .as_ref()
-                    .map(|ast::CatchClause { param, body: block }| {
-                        ctx.scopes.push(HashMap::new());
-                        let local = param.as_ref().map(|(name, ty)| {
-                            let err_ty = self
-                                .error_class()
-                                .map(|c| self.classes[c].ty)
-                                .unwrap_or(Ty::Error);
-                            if let Some(t) = ty {
-                                let declared = self.resolve_type(t);
-                                if declared != err_ty && declared != Ty::Error {
-                                    self.error(
-                                        codes::TYPE_MISMATCH,
-                                        "a catch variable has type `Error`",
-                                        t.span(),
-                                    );
-                                }
-                            }
-                            let local = ctx.add_local(&name.name, err_ty);
-                            self.declare_local(
-                                ctx,
-                                name,
-                                Binding::Local {
-                                    id: local,
-                                    mutable: true,
-                                },
-                            );
-                            local
-                        });
-                        let stmts = self.check_block(ctx, &block.stmts);
-                        ctx.scopes.pop();
-                        (local, stmts)
-                    });
-                ctx.narrow = entry;
-                let finally = finally.as_ref().map(|b| self.check_block(ctx, &b.stmts));
-                out.push(hir::Stmt::Try {
-                    body,
-                    catch,
-                    finally,
-                });
+                self.check_try(ctx, stmt, body, catch, finally, out);
             }
             ast::StmtKind::Empty => {}
         }
+    }
+
+    /// Checks `let` / `const` / `var name: T = init`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_let_stmt(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        kind: &ast::LetKind,
+        name: &ast::Ident,
+        ty: &Option<ast::TypeExpr>,
+        init: &Option<ast::Expr>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        let mut declared = ty.as_ref().map(|t| self.resolve_type_in(ctx, t));
+        let evolving = evolve::evolving_decl(stmt);
+        if let Some(at) = evolving {
+            declared = self.evolving_type(ctx, at, init.is_none());
+        }
+        // A second `var` of the same name assigns.
+        if *kind == ast::LetKind::Var {
+            let existing = ctx.scopes[ctx.var_scope].get(&name.name).copied();
+            if let Some(Binding::Local { id, .. }) = existing {
+                if ctx.var_locals.contains(&id) {
+                    if let Some(init) = init {
+                        let t = ctx.locals[id.0 as usize].ty;
+                        let value = self.check_expr_coerce(ctx, init, t);
+                        self.forget_local(ctx, id);
+                        ctx.narrow.remove(&narrow::NKey::Unassigned(id));
+                        out.push(hir::Stmt::Expr(hir::Expr {
+                            kind: ExprKind::Assign {
+                                place: hir::Place::Local(id),
+                                value: Box::new(value),
+                            },
+                            ty: t,
+                            span: stmt.span,
+                        }));
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(init) = init else {
+            // `let x: T;`: may not be read until assigned.
+            let Some(t) = declared else {
+                self.needs_type_or_value(name);
+                return;
+            };
+            // (`let x!: T;`: `undefined` until assigned, read as `T`, as in
+            // TypeScript.)
+            let definite = matches!(ty, Some(ast::TypeExpr::Generic { name: d, .. })
+                if d.name == ast::DEFINITE_TYPE);
+            let local = ctx.add_local(&name.name, t);
+            if let (Some(at), true) = (evolving, ctx.probing) {
+                ctx.evolving.push((evolve::Slot::Local(local), at));
+            }
+            // (A type with `undefined` starts as `undefined`, as in
+            // TypeScript: `let x: string | undefined; x ?? d`.)
+            if !t.has_member(Ty::Undefined) && !definite {
+                ctx.narrow
+                    .insert(narrow::NKey::Unassigned(local), Ty::Never);
+            }
+            self.declare_let(ctx, *kind, name, local);
+            out.push(hir::Stmt::Let {
+                local,
+                init: self.missing_value(t, name.span),
+            });
+            return;
+        };
+        // A closure in the initializer refers to the variable
+        // (`const t = setInterval(() => clearInterval(t))`): it is
+        // declared (boxed) first, then assigned.
+        if closure::refers_in_closure(&name.name, init) {
+            if let Some(t) = declared.or_else(|| self.self_referring_type(ctx, name, init)) {
+                let local = ctx.add_local(&name.name, t);
+                self.declare_let(ctx, *kind, name, local);
+                out.push(hir::Stmt::Let {
+                    local,
+                    init: self.missing_value(t, name.span),
+                });
+                let value = self.check_expr_coerce(ctx, init, t);
+                out.push(hir::Stmt::Expr(hir::Expr {
+                    kind: ExprKind::Assign {
+                        place: hir::Place::Local(local),
+                        value: Box::new(value),
+                    },
+                    ty: t,
+                    span: stmt.span,
+                }));
+                return;
+            }
+        }
+        // An object literal constant created in the layout of the interface
+        // it is used as (see `literal_layouts`).
+        let literal = (*kind == ast::LetKind::Const && ty.is_none())
+            .then(|| object_literal_init(init))
+            .flatten();
+        let mut init = init;
+        if let (Some(lit), None) = (literal, declared) {
+            if let Some(t) = self.layout_hint(stmt.span) {
+                declared = Some(t);
+                init = lit;
+            }
+        }
+        let mut init_ty = None;
+        let value = match declared {
+            Some(t) => {
+                let e = self.check_expr_for(ctx, init, t);
+                init_ty = Some(e.ty);
+                self.coerce_value(ctx, e, t)
+            }
+            None => {
+                // (Not for temporaries, e.g. of destructuring.)
+                self.keep_literals = *kind == ast::LetKind::Const && !name.name.starts_with('#');
+                let e = self.check_expr(ctx, init, None);
+                self.check_storable(&e, name.span);
+                e
+            }
+        };
+        let local = ctx.add_local(&name.name, value.ty);
+        if let Some(lit) = literal {
+            ctx.literal_locals.insert(local, stmt.span);
+            self.note_literal_spreads(stmt.span, Some(lit));
+        }
+        if let (Some(at), true) = (evolving, ctx.probing) {
+            ctx.evolving.push((evolve::Slot::Local(local), at));
+        }
+        if let Some(it) = init_ty.filter(|_| !ctx.closure_assigned.contains(&name.name)) {
+            // `let x: T | null = new T()` narrows `x` to `T` (unless closures
+            // assign it: it may have changed by any call).
+            if let Some(n) = self.declared_narrowing(it, value.ty) {
+                ctx.narrow.insert(narrow::NKey::Local(local), n);
+            }
+        }
+        if *kind == ast::LetKind::Const {
+            if let Some(c) = self.const_of(ctx, init) {
+                ctx.const_locals.insert(local, c);
+            }
+            if matches!(
+                init.kind,
+                ast::ExprKind::Logical { .. }
+                    | ast::ExprKind::Binary { .. }
+                    | ast::ExprKind::Unary {
+                        op: ast::UnaryOp::Not,
+                        ..
+                    }
+                    | ast::ExprKind::InstanceOf { .. }
+            ) {
+                ctx.cond_aliases.insert(local, init.clone());
+            }
+            if let ast::ExprKind::Lambda(lam) = &init.kind {
+                if let Some(pred) = self.resolve_predicate(&lam.params, lam.ret.as_ref()) {
+                    ctx.local_predicates.insert(local, pred);
+                }
+            }
+        }
+        self.declare_let(ctx, *kind, name, local);
+        out.push(hir::Stmt::Let { local, init: value });
+    }
+
+    /// The interface type an object literal constant's statement `span` is
+    /// to be created as (see `literal_layouts`).
+    fn layout_hint(&mut self, span: Span) -> Option<Ty> {
+        let name = self.layout_hints.get(&span)?.clone();
+        self.resolve_layout_name(&name)
+    }
+
+    /// An interface by its qualified name (`#m1.OpenOptions`).
+    fn resolve_layout_name(&mut self, name: &str) -> Option<Ty> {
+        // An interface's properties and others (`{ ...I, platform: string }`).
+        if let Some(rest) = name.strip_prefix(EXT_LAYOUT) {
+            let (iface, rest) = rest.split_once('\u{2}')?;
+            let (raw, has) = rest.split_once('\u{2}')?;
+            let has: Vec<&str> = has.split('\u{3}').collect();
+            let base = self.resolve_layout_name(iface)?;
+            let extra = Ty::from_raw(raw.parse().ok()?);
+            let hir::TyKind::Object(extra) = extra.kind() else {
+                return None;
+            };
+            let members = self.members_of(base)?;
+            // (Those it has, of values: `nodes: Record<string, string>`
+            // for `nodes?: Record<string, string> | null`.)
+            let given = |n: &str, t: Ty| {
+                if has.contains(&n) && t.non_null() != Ty::Never {
+                    t.non_null()
+                } else {
+                    t
+                }
+            };
+            let mut fields: Vec<(String, Ty)> = members
+                .fields
+                .iter()
+                .map(|f| (f.0.clone(), given(&f.0, f.1)))
+                .collect();
+            for (n, ps, r) in &members.methods {
+                if let Some(p) = n.strip_prefix("get#").filter(|_| ps.is_empty()) {
+                    fields.push((p.to_string(), given(p, *r)));
+                } else if !n.starts_with("set#") {
+                    return None;
+                }
+            }
+            fields.extend(extra);
+            return Some(Ty::object(fields));
+        }
+        let saved = std::mem::take(&mut self.ns);
+        let b = self.type_get(name);
+        self.ns = saved;
+        match b? {
+            Binding::Interface(i) if self.ifaces[i].type_params.is_empty() => {
+                Some(self.ifaces[i].ty)
+            }
+            _ => None,
+        }
+    }
+
+    /// `value` (the identifier `e`) did not convert to `target`: when it is
+    /// an object literal constant and `target` (or one member of it) a named
+    /// interface, the layout that constant would need.
+    pub(crate) fn note_literal_layout(&mut self, ctx: &FnCtx, e: &ast::Expr, target: Ty) {
+        let ast::ExprKind::Ident(id) = &e.kind else {
+            return;
+        };
+        if self.note_layouts == NoteLayouts::Never {
+            return;
+        }
+        let Some((own, span)) = self.literal_const(ctx, &id.name) else {
+            return;
+        };
+        let named: Vec<usize> = target
+            .members()
+            .into_iter()
+            .filter_map(|m| {
+                self.iface_index(m).filter(|&i| {
+                    let i = &self.ifaces[i];
+                    i.template.is_none()
+                        && i.type_params.is_empty()
+                        && !i.name.starts_with('{')
+                        && !i.name.contains(" & ")
+                })
+            })
+            .collect();
+        if let [i] = named[..] {
+            // (With the properties it has that the interface does not, in
+            // its layout too: `{ platform: "macos", width: 1200 }` for
+            // `OpenOptions` without `platform`.)
+            let iface_ty = self.ifaces[i].ty;
+            let iname = self.ifaces[i].name.clone();
+            let layout = |c: &mut Self, own: Option<Ty>| match own
+                .and_then(|t| c.extra_fields(t, iface_ty).map(|x| (t, x)))
+            {
+                Some((t, x)) => {
+                    // (The properties it has of values, when the interface
+                    // can be read by name; otherwise of the interface's
+                    // types, for it to be one as it is.)
+                    let readable = c.members_of(iface_ty).is_some_and(|m| {
+                        m.fields.iter().all(|f| c.castable(f.1))
+                            && m.methods
+                                .iter()
+                                .filter(|x| x.0.starts_with("get#"))
+                                .all(|x| c.castable(x.2))
+                    });
+                    let has = match t.kind() {
+                        _ if !readable => String::new(),
+                        hir::TyKind::Object(fs) => fs
+                            .into_iter()
+                            .map(|f| f.0)
+                            .collect::<Vec<_>>()
+                            .join("\u{3}"),
+                        _ => String::new(),
+                    };
+                    format!("{EXT_LAYOUT}{iname}\u{2}{}\u{2}{has}", x.to_raw())
+                }
+                None => iname.clone(),
+            };
+            let name = layout(self, own);
+            // (The constants it spreads in the same layout, for what they
+            // give it: `{ ...base, nodes: { … } }`.)
+            for n in self.literal_spreads.get(&span).cloned().unwrap_or_default() {
+                if let Some((o, s)) = self.literal_const(ctx, &n) {
+                    let l = layout(self, o);
+                    self.found_layouts.push((s, l));
+                }
+            }
+            self.found_layouts.push((span, name));
+        }
+    }
+
+    /// The type and place of the object literal constant `name` (as
+    /// `note_literal_layout` sees it).
+    fn literal_const(&self, ctx: &FnCtx, name: &str) -> Option<(Option<Ty>, Span)> {
+        let binding = self.lookup(ctx, name).or_else(|| {
+            ctx.captures
+                .iter()
+                .position(|c| c.name == name)
+                .map(|i| Binding::Captured(i as u32))
+        });
+        let own = match binding {
+            Some(Binding::Local { id, .. }) => Some(ctx.locals[id.0 as usize].ty),
+            Some(Binding::Global { id, .. }) => self.globals[id.0 as usize].ty,
+            Some(Binding::Captured(i)) => ctx.captures.get(i as usize).map(|c| c.ty),
+            _ => None,
+        };
+        let span = match binding {
+            Some(Binding::Local { id, .. }) => ctx.literal_locals.get(&id).copied(),
+            Some(Binding::Global { id, .. }) => self.literal_globals.get(&id).copied(),
+            // A local of an enclosing function, through the captures.
+            Some(Binding::Captured(i)) => {
+                let mut source = ctx.captures.get(i as usize).map(|c| c.source);
+                let mut level = self.outer.len();
+                let mut found = None;
+                while let (Some(src), Some(l)) = (source.take(), level.checked_sub(1)) {
+                    level = l;
+                    let outer = &self.outer[l];
+                    match src {
+                        closure::CaptureSource::Local(id) => {
+                            found = outer.literal_locals.get(&id).copied();
+                        }
+                        closure::CaptureSource::Capture(j) => {
+                            source = outer.captures.get(j as usize).map(|c| c.source);
+                        }
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        Some((own, span?))
+    }
+
+    /// Notes the constants object literal constant `span` (initialized
+    /// with `init`) spreads, for their layouts (see `note_literal_layout`).
+    fn note_literal_spreads(&mut self, span: Span, init: Option<&ast::Expr>) {
+        let Some(ast::Expr {
+            kind: ast::ExprKind::Object(props),
+            ..
+        }) = init.and_then(object_literal_init)
+        else {
+            return;
+        };
+        let names: Vec<String> = props
+            .iter()
+            .filter(|(k, _)| k.name == "...")
+            .filter_map(|(_, v)| match &v.kind {
+                ast::ExprKind::Ident(id) => Some(id.name.clone()),
+                _ => None,
+            })
+            .collect();
+        if !names.is_empty() {
+            self.literal_spreads.insert(span, names);
+        }
+    }
+
+    /// The properties of object literal constant type `own` interface
+    /// `iface` does not have, as an object type (of primitive values, the
+    /// same in every check); `None` when there are none.
+    fn extra_fields(&mut self, own: Ty, iface: Ty) -> Option<Ty> {
+        fn simple(t: Ty) -> bool {
+            t.members().iter().all(|&m| {
+                matches!(m, Ty::Str | Ty::F64 | Ty::Bool)
+                    || m.is_nullish()
+                    || m.is_literal()
+                    || m.elem().is_some_and(simple)
+                    || matches!(m.kind_ref(), hir::TyKind::Object(fs) if fs.iter().all(|(_, f)| simple(*f)))
+            })
+        }
+        let hir::TyKind::Object(fields) = own.kind() else {
+            return None;
+        };
+        let want = self.members_of(iface)?;
+        let extra: Vec<(String, Ty)> = fields
+            .into_iter()
+            .filter(|(n, _)| {
+                // (Or an accessor, the name being one of a class's somewhere.)
+                let getter = accessor::getter(n);
+                !want.fields.iter().any(|f| f.0 == *n)
+                    && !want.methods.iter().any(|m| m.0 == getter)
+            })
+            .map(|(n, t)| (n, t.widened()))
+            .collect();
+        (!extra.is_empty() && extra.iter().all(|(_, t)| simple(*t))).then(|| Ty::object(extra))
+    }
+
+    /// Checks `if (c) then else else_`, merging the narrowing of both branches.
+    fn check_if(
+        &mut self,
+        ctx: &mut FnCtx,
+        c: &ast::Expr,
+        then: &ast::Stmt,
+        else_: Option<&ast::Stmt>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        let (t, f) = self.cond_facts(ctx, c);
+        let cond = self.check_cond(ctx, c);
+        // `if (__isType<U>(x))` (a constant in each instance of a generic
+        // body): only the branch taken is checked, as each instance's other
+        // branch may not type-check (`v.value` of an untyped `Promise`).
+        let is_type_call = matches!(&c.kind, ast::ExprKind::Call { callee, .. }
+            if matches!(&callee.kind, ast::ExprKind::Ident(id) if id.name == "__isType"));
+        let known = match &cond.kind {
+            hir::ExprKind::Seq { value, .. } if is_type_call => match value.kind {
+                hir::ExprKind::Const(hir::Const::Bool(b)) => Some(b),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(b) = known {
+            let taken = if b { Some(then) } else { else_ };
+            let body = match taken {
+                Some(s) => self.check_body(ctx, s),
+                None => Vec::new(),
+            };
+            // (Inline: the branch's locals are resolved already.)
+            out.push(hir::Stmt::Expr(cond));
+            out.extend(body);
+            return;
+        }
+        let saved = ctx.narrow.clone();
+        self.apply_facts(ctx, &t);
+        let then = self.check_body(ctx, then);
+        let then_state = (!leaves(&then)).then(|| ctx.narrow.clone());
+        ctx.narrow = saved;
+        self.apply_facts(ctx, &f);
+        let else_ = match else_ {
+            Some(e) => self.check_body(ctx, e),
+            None => Vec::new(),
+        };
+        let else_state = (!leaves(&else_)).then(|| ctx.narrow.clone());
+        ctx.narrow = Self::merge_states(then_state, else_state);
+        // (A class and its subclasses merged: the class, as in tsc, where
+        // `if (o instanceof Sub) { ... }` leaves `o` a `Base`.)
+        for t in ctx.narrow.values_mut() {
+            let members = t.members();
+            if members.len() < 2 || members.iter().any(|m| self.class_index(*m).is_none()) {
+                continue;
+            }
+            let kept: Vec<Ty> = members
+                .iter()
+                .copied()
+                .filter(|m| !members.iter().any(|o| o != m && self.upcasts_to(*m, *o)))
+                .collect();
+            if kept.len() < members.len() {
+                *t = Ty::union(kept);
+            }
+        }
+        out.push(hir::Stmt::If { cond, then, else_ });
+    }
+
+    /// Checks `while (c) body`.
+    fn check_while(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        c: &ast::Expr,
+        body: &ast::Stmt,
+        labels: Vec<String>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        self.forget_assigned(ctx, std::slice::from_ref(stmt));
+        let (t, f) = self.cond_facts(ctx, c);
+        let cond = self.check_cond(ctx, c);
+        let entry = ctx.narrow.clone();
+        self.apply_facts(ctx, &t);
+        let label = self.push_loop(ctx, labels);
+        let body_ast = body;
+        let body = self.check_body(ctx, body);
+        ctx.labels.retain(|l| l.id != label);
+        ctx.narrow = entry;
+        if !contains_break(body_ast) {
+            self.apply_facts(ctx, &f);
+        }
+        out.push(hir::Stmt::Loop {
+            label,
+            pre_cond: Some(cond),
+            body,
+            update: None,
+            post_cond: None,
+        });
+    }
+
+    /// Checks `for (init; cond; update) body`, giving each iteration its own
+    /// copy of boxed loop variables.
+    #[allow(clippy::too_many_arguments)]
+    fn check_for(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        init: &Option<Box<ast::Stmt>>,
+        cond: &Option<ast::Expr>,
+        update: &Option<ast::Expr>,
+        body: &ast::Stmt,
+        labels: Vec<String>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        ctx.scopes.push(HashMap::default());
+        let mut stmts = Vec::new();
+        match init.as_deref() {
+            // Several declarations (`let i = 0, j = 1`).
+            Some(ast::Stmt {
+                kind: ast::StmtKind::Block(b),
+                ..
+            }) => {
+                for s in &b.stmts {
+                    self.check_stmt(ctx, s, &mut stmts);
+                }
+            }
+            Some(init) => self.check_stmt(ctx, init, &mut stmts),
+            None => {}
+        }
+        self.forget_assigned(ctx, std::slice::from_ref(stmt));
+        let facts = cond.as_ref().map(|c| self.cond_facts(ctx, c));
+        let cond = cond.as_ref().map(|c| self.check_cond(ctx, c));
+        let entry = ctx.narrow.clone();
+        // (After the body: the condition held, for what the body does not
+        // assign.)
+        if let Some((t, _)) = &facts {
+            self.apply_facts(ctx, t);
+            self.forget_assigned(ctx, std::slice::from_ref(body));
+        }
+        let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
+        ctx.narrow = entry.clone();
+        if let Some((t, _)) = &facts {
+            self.apply_facts(ctx, t);
+        }
+        // `let` variables of the loop captured by closures (boxed):
+        // each iteration has its own, as in JavaScript. Declaring
+        // a boxed local again makes a new box, so `let i = i;` runs
+        // before the update (after the body and on `continue`).
+        let rebox: Vec<hir::Stmt> = stmts
+            .iter()
+            .filter_map(|s| match s {
+                hir::Stmt::Let { local, .. } if ctx.locals[local.0 as usize].boxed => {
+                    let ty = ctx.locals[local.0 as usize].ty;
+                    Some(hir::Stmt::Let {
+                        local: *local,
+                        init: hir::Expr {
+                            kind: ExprKind::Load(hir::Place::Local(*local)),
+                            ty,
+                            span: stmt.span,
+                        },
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        let update = if rebox.is_empty() {
+            update
+        } else {
+            let value = update.unwrap_or(hir::Expr {
+                kind: ExprKind::Const(hir::Const::Bool(false)),
+                ty: Ty::Bool,
+                span: stmt.span,
+            });
+            Some(hir::Expr {
+                ty: value.ty,
+                span: value.span,
+                kind: ExprKind::Seq {
+                    stmts: rebox,
+                    value: Box::new(value),
+                },
+            })
+        };
+        let label = self.push_loop(ctx, labels);
+        let body_ast = body;
+        let body = self.check_body(ctx, body);
+        ctx.labels.retain(|l| l.id != label);
+        ctx.scopes.pop();
+        ctx.narrow = entry;
+        if let Some((_, f)) = &facts {
+            if !contains_break(body_ast) {
+                self.apply_facts(ctx, f);
+            }
+        }
+        stmts.push(hir::Stmt::Loop {
+            label,
+            pre_cond: cond,
+            body,
+            update,
+            post_cond: None,
+        });
+        out.push(hir::Stmt::Block(stmts));
+    }
+
+    /// Checks `for (kind name in object) body`: unrolled over the known
+    /// fields, or desugared to a `for...of` over the keys.
+    #[allow(clippy::too_many_arguments)]
+    fn check_for_in(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        kind: &ast::LetKind,
+        name: &ast::Ident,
+        object: &ast::Expr,
+        body: &ast::Stmt,
+        labels: Vec<String>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        // Iterates over the keys: those of a dictionary, or the
+        // field names of an object (known statically).
+        let (t, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
+        let span = object.span;
+        let e = |kind| ast::Expr { kind, span };
+        let keys: Option<Vec<String>> = if t.dict_value().is_some() || t == Ty::Error {
+            None
+        } else if let Some(c) = self.class_index(t) {
+            // (With an object literal's properties with getters, its
+            // `get#x#fn` fields, as in JS.)
+            let fields = &self.classes[c].fields;
+            let accessor = |n: &str| -> Option<String> {
+                let p = n.strip_suffix("#fn")?.strip_prefix("get#")?;
+                Some(p.to_string())
+            };
+            Some(
+                fields
+                    .iter()
+                    .filter_map(|f| {
+                        if hidden_field(&f.name) {
+                            accessor(&f.name)
+                        } else {
+                            Some(f.name.clone())
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            // In source order for object literals (`fields_of`).
+            self.fields_of(t)
+                .map(|fs| fs.into_iter().map(|f| f.0).collect())
+        };
+        // `for (const k in o)` over an object variable with known
+        // fields: the body once per field, with `k` a literal key,
+        // so `o[k]` is a field access (as `O[Extract<keyof O,
+        // string>]` in tsc).
+        if let (Some(keys), ast::LetKind::Const, ast::ExprKind::Ident(_)) =
+            (&keys, kind, &object.kind)
+        {
+            if labels.is_empty() && !contains_jump(body) {
+                let mut stmts = Vec::new();
+                for k in keys {
+                    ctx.scopes.push(HashMap::default());
+                    let bind = ast::Stmt {
+                        kind: ast::StmtKind::Let {
+                            kind: ast::LetKind::Const,
+                            name: name.clone(),
+                            ty: None,
+                            init: Some(e(ast::ExprKind::Str(k.clone()))),
+                        },
+                        span: name.span,
+                    };
+                    self.check_stmt(ctx, &bind, &mut stmts);
+                    self.check_stmt(ctx, body, &mut stmts);
+                    ctx.scopes.pop();
+                }
+                out.push(hir::Stmt::Block(stmts));
+                return;
+            }
+        }
+        let iterable = match keys {
+            Some(keys) => e(ast::ExprKind::Comma(vec![
+                object.clone(),
+                e(ast::ExprKind::Array(
+                    keys.into_iter().map(|k| e(ast::ExprKind::Str(k))).collect(),
+                )),
+            ])),
+            None if t.elem().is_some() => {
+                let elem = t.elem().unwrap();
+                let obj_hir = self.check_expr(ctx, object, None);
+                let keys_hir = self.call_prelude_static_hir(
+                    prelude::PreludeClass::Array,
+                    "keys",
+                    &[elem],
+                    vec![obj_hir],
+                    span,
+                );
+                self.bind_temp(ctx, keys_hir, out)
+            }
+            None if t.dict_value().is_some() => {
+                let obj_hir = self.check_expr(ctx, object, None);
+                let keys_hir = crate::expr::mk(
+                    ExprKind::DictKeys(Box::new(obj_hir)),
+                    Ty::array(Ty::Str),
+                    span,
+                );
+                self.bind_temp(ctx, keys_hir, out)
+            }
+            // Over an `any` value: its own enumerable keys at run time
+            // (`reflect.fieldNames`), as tsc / node do for any object.
+            None if matches!(t, Ty::Any) => {
+                let obj_hir = self.check_expr(ctx, object, None);
+                let keys_hir = crate::expr::mk(
+                    ExprKind::Intrinsic {
+                        op: hir::Intrinsic::AnyKeys,
+                        args: vec![obj_hir],
+                    },
+                    Ty::array(Ty::Str),
+                    span,
+                );
+                self.bind_temp(ctx, keys_hir, out)
+            }
+            None => {
+                // Over a union of object types: over the member it is
+                // (`if (o.tag === "path") for (k in o) ... else ...`), see
+                // `member_split`.
+                if labels.is_empty() {
+                    if let Some(split) = self.member_split(ctx, object) {
+                        let for_in = ast::Stmt {
+                            kind: ast::StmtKind::ForIn {
+                                kind: *kind,
+                                name: name.clone(),
+                                object: object.clone(),
+                                body: Box::new(body.clone()),
+                            },
+                            span: stmt.span,
+                        };
+                        let saved = ctx.narrow.clone();
+                        let mut parts = Vec::new();
+                        for (test, facts) in split {
+                            self.apply_facts(ctx, &facts);
+                            let mut stmts = Vec::new();
+                            self.check_stmt(ctx, &for_in, &mut stmts);
+                            ctx.narrow = saved.clone();
+                            parts.push((test, stmts));
+                        }
+                        let (_, last) = parts.pop().expect("members");
+                        let chain = parts.into_iter().rev().fold(last, |else_, (test, then)| {
+                            vec![hir::Stmt::If {
+                                cond: test.expect("a member's test"),
+                                then,
+                                else_,
+                            }]
+                        });
+                        out.push(hir::Stmt::Block(chain));
+                        return;
+                    }
+                }
+                if t != Ty::Error {
+                    self.error(
+                        codes::NOT_IMPLEMENTED,
+                        format!("`for...in` over `{t}` is not implemented yet"),
+                        span,
+                    );
+                }
+                return;
+            }
+        };
+        let dict_local = match (&object.kind, t.dict_value()) {
+            (ast::ExprKind::Ident(id), Some(_)) => match self.lookup(ctx, &id.name) {
+                Some(Binding::Local { id, .. }) => Some(hir::Place::Local(id)),
+                Some(Binding::Global { id, .. }) => Some(hir::Place::Global(id)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(d) = &dict_local {
+            ctx.dict_keys.push((d.clone(), name.name.clone()));
+        }
+        ctx.pending_labels = labels;
+        let desugared = ast::Stmt {
+            kind: ast::StmtKind::ForOf {
+                kind: *kind,
+                name: name.clone(),
+                iterable,
+                body: Box::new(body.clone()),
+                is_await: false,
+            },
+            span: stmt.span,
+        };
+        self.check_stmt(ctx, &desugared, out);
+        if dict_local.is_some() {
+            ctx.dict_keys.pop();
+        }
+    }
+
+    /// Checks `label: body` (a labeled loop or a labeled block).
+    fn check_labeled(
+        &mut self,
+        ctx: &mut FnCtx,
+        label: &ast::Ident,
+        body: &ast::Stmt,
+        labels: Vec<String>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        let is_loop = matches!(
+            body.kind,
+            ast::StmtKind::While { .. }
+                | ast::StmtKind::DoWhile { .. }
+                | ast::StmtKind::For { .. }
+                | ast::StmtKind::ForOf { .. }
+                | ast::StmtKind::Labeled { .. }
+        );
+        if is_loop {
+            let mut labels = labels;
+            labels.push(label.name.clone());
+            ctx.pending_labels = labels;
+            self.check_stmt(ctx, body, out);
+        } else {
+            let id = self.new_label();
+            ctx.labels.push(Label {
+                name: Some(label.name.clone()),
+                id,
+                is_loop: false,
+                is_switch: false,
+            });
+            let body = self.check_body(ctx, body);
+            ctx.labels.pop();
+            out.push(hir::Stmt::Labeled { label: id, body });
+        }
+    }
+
+    /// Checks `for [await] (kind name of iterable) body`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_for_of(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        kind: &ast::LetKind,
+        name: &ast::Ident,
+        iterable: &ast::Expr,
+        body: &ast::Stmt,
+        is_await: bool,
+        labels: Vec<String>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        self.forget_assigned(ctx, std::slice::from_ref(stmt));
+        if is_await {
+            self.check_for_await(ctx, stmt, kind, name, iterable, body, labels, out);
+            return;
+        }
+        if let (ast::ExprKind::Ident(x), Some((rest, n))) = (&iterable.kind, &ctx.rest_spec) {
+            if x.name == *rest {
+                let n = *n;
+                let lowered = self.unroll_rest_loop(n, *kind, name, body, &labels, stmt.span);
+                self.check_stmt(ctx, &lowered, out);
+                return;
+            }
+        }
+        let it = self.check_expr(ctx, iterable, None);
+        let it = self.template_strings_as_array(it);
+        let it = self.tuple_as_array(ctx, it);
+        let it = self.union_arrays_as_array(it);
+        // A class or interface with `[Symbol.iterator]()`: iterate
+        // over what it returns.
+        {
+            if self.has_method(it.ty, "@@iterator") && self.generator_elem(it.ty).is_none() {
+                let span = stmt.span;
+                let tmp = self.bind_temp(ctx, it, out);
+                let call = ast::Expr {
+                    kind: ast::ExprKind::Call {
+                        optional: false,
+                        callee: Box::new(ast::Expr {
+                            kind: ast::ExprKind::Member {
+                                object: Box::new(tmp),
+                                property: ast::Ident {
+                                    name: "@@iterator".into(),
+                                    span,
+                                },
+                                optional: false,
+                            },
+                            span,
+                        }),
+                        type_args: Vec::new(),
+                        args: Vec::new(),
+                    },
+                    span,
+                };
+                let iter = self.check_expr(ctx, &call, None);
+                let gen = self.generator_elem(iter.ty).is_some();
+                let iter = self.bind_temp(ctx, iter, out);
+                let lowered = self.iterate(iter, gen, *kind, name, body, span);
+                ctx.pending_labels = labels;
+                self.check_stmt(ctx, &lowered, out);
+                return;
+            }
+        }
+        // An iterator with `next()` (not a generator).
+        if self.generator_elem(it.ty).is_none()
+            && it.ty.elem().is_none()
+            && it.ty != Ty::Str
+            && self
+                .class_index(it.ty)
+                .is_some_and(|c| self.classes[c].method("next").is_some())
+        {
+            let span = stmt.span;
+            let iter = self.bind_temp(ctx, it, out);
+            let lowered = self.iterate(iter, false, *kind, name, body, span);
+            ctx.pending_labels = labels;
+            self.check_stmt(ctx, &lowered, out);
+            return;
+        }
+        // A generator: `while (#it.advance()) { const x = #it.value;
+        // ... }`
+        if self.generator_elem(it.ty).is_some() {
+            self.check_for_of_generator(ctx, stmt, it, kind, name, body, labels, out);
+            return;
+        }
+        // `any`: its elements (a string's characters or an array's
+        // elements, found at run time) as `any` values.
+        let it = match it.ty {
+            Ty::Any => {
+                let span = it.span;
+                self.perf(
+                    codes::PERF_ANY_ACCESS,
+                    "`for...of` over an `any` value".into(),
+                    span,
+                    "give the value a type",
+                );
+                self.call_prelude_fn_hir(crate::prelude::PreludeFn::AnyElems, &[], vec![it], span)
+            }
+            _ => it,
+        };
+        // `never` (unreachable code): no elements.
+        let it = if it.ty == Ty::Never {
+            let span = it.span;
+            crate::expr::mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(it)],
+                    value: Box::new(crate::expr::mk(
+                        ExprKind::ArrayLit(Vec::new()),
+                        Ty::array(Ty::Never),
+                        span,
+                    )),
+                },
+                Ty::array(Ty::Never),
+                span,
+            )
+        } else {
+            it
+        };
+        let elem_ty = match it.ty {
+            Ty::Error => Ty::Error,
+            Ty::Str => Ty::Str,
+            t => match t.elem() {
+                Some(e) => e,
+                None => {
+                    self.error(
+                        codes::NOT_ITERABLE,
+                        format!("a value of type `{t}` cannot be iterated with `for...of`"),
+                        iterable.span,
+                    );
+                    Ty::Error
+                }
+            },
+        };
+        out.push(self.for_of(ctx, labels, *kind, name, it, elem_ty, body, stmt.span));
+    }
+
+    /// Checks `for await (kind name of iterable) body`: over an async
+    /// iterable, an async iterator, or a sync iterable whose elements are
+    /// awaited.
+    #[allow(clippy::too_many_arguments)]
+    fn check_for_await(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        kind: &ast::LetKind,
+        name: &ast::Ident,
+        iterable: &ast::Expr,
+        body: &ast::Stmt,
+        labels: Vec<String>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        if !ctx
+            .resumable
+            .is_some_and(|r| matches!(r.mode, generator::Mode::Async | generator::Mode::AsyncGen))
+        {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                "`for await` is only allowed in `async` functions and at the top \
+                             level (not in nested functions)",
+                stmt.span,
+            );
+            return;
+        }
+        let span = stmt.span;
+        let it = self.check_expr(ctx, iterable, None);
+        let it = self.tuple_as_array(ctx, it);
+        if it.ty == Ty::Error {
+            return;
+        }
+        // A class or interface with `[Symbol.asyncIterator]()`
+        // (other than `AsyncGenerator`, which is already an async
+        // iterator).
+        {
+            if self.has_method(it.ty, "@@asyncIterator")
+                && self.async_generator_args(it.ty).is_none()
+            {
+                let tmp = self.bind_temp(ctx, it, out);
+                let call = ast::Expr {
+                    kind: ast::ExprKind::Call {
+                        optional: false,
+                        callee: Box::new(ast::Expr {
+                            kind: ast::ExprKind::Member {
+                                object: Box::new(tmp),
+                                property: ast::Ident {
+                                    name: "@@asyncIterator".into(),
+                                    span,
+                                },
+                                optional: false,
+                            },
+                            span,
+                        }),
+                        type_args: Vec::new(),
+                        args: Vec::new(),
+                    },
+                    span,
+                };
+                let iter = self.check_expr(ctx, &call, None);
+                let iter = self.bind_temp(ctx, iter, out);
+                let lowered = self.iterate_next(iter, true, *kind, name, body, span);
+                ctx.pending_labels = labels;
+                self.check_stmt(ctx, &lowered, out);
+                return;
+            }
+        }
+        // `AsyncGenerator` or an async iterator with `next():
+        // Promise<IteratorResult<...>>`.
+        if self.async_iterator_elem(it.ty, iterable.span).is_some() {
+            let iter = self.bind_temp(ctx, it, out);
+            let lowered = self.iterate_next(iter, true, *kind, name, body, span);
+            ctx.pending_labels = labels;
+            self.check_stmt(ctx, &lowered, out);
+            return;
+        }
+        // Sync iterable: `for (const #raw of xs) { const name =
+        // await #raw; body }`.
+        if self.iter_elem(it.ty, iterable.span).is_some() {
+            let tmp = self.bind_temp(ctx, it, out);
+            self.temps += 1;
+            let raw = ast::Ident {
+                name: format!("#aw_el{}", self.temps),
+                span,
+            };
+            let bind = ast::Stmt {
+                kind: ast::StmtKind::Let {
+                    kind: *kind,
+                    name: name.clone(),
+                    ty: None,
+                    init: Some(ast::Expr {
+                        kind: ast::ExprKind::Await(Box::new(ast::Expr {
+                            kind: ast::ExprKind::Ident(raw.clone()),
+                            span,
+                        })),
+                        span,
+                    }),
+                },
+                span,
+            };
+            let lowered = ast::Stmt {
+                kind: ast::StmtKind::ForOf {
+                    kind: ast::LetKind::Const,
+                    name: raw,
+                    iterable: tmp,
+                    body: Box::new(ast::Stmt {
+                        kind: ast::StmtKind::Block(ast::Block {
+                            stmts: vec![bind, body.clone()].into(),
+                            span,
+                        }),
+                        span,
+                    }),
+                    is_await: false,
+                },
+                span,
+            };
+            ctx.pending_labels = labels;
+            self.check_stmt(ctx, &lowered, out);
+            return;
+        }
+        self.error(
+            codes::NOT_ITERABLE,
+            format!(
+                "a value of type `{}` cannot be iterated with `for await...of`",
+                it.ty
+            ),
+            iterable.span,
+        );
+    }
+
+    /// Checks `for...of` over a generator `it`, lowered to `try { while
+    /// (#it.advance()) { const name = #it.value; body } } finally {
+    /// #it.__close() }`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_for_of_generator(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        it: hir::Expr,
+        kind: &ast::LetKind,
+        name: &ast::Ident,
+        body: &ast::Stmt,
+        labels: Vec<String>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        let span = stmt.span;
+        let tmp = self.bind_temp(ctx, it, out);
+        let call = |m: &str| ast::Expr {
+            kind: ast::ExprKind::Call {
+                optional: false,
+                callee: Box::new(ast::Expr {
+                    kind: ast::ExprKind::Member {
+                        object: Box::new(tmp.clone()),
+                        property: ast::Ident {
+                            name: m.to_string(),
+                            span,
+                        },
+                        optional: false,
+                    },
+                    span,
+                }),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+            span,
+        };
+        let value = ast::Expr {
+            kind: ast::ExprKind::Member {
+                object: Box::new(tmp.clone()),
+                property: ast::Ident {
+                    name: "value".into(),
+                    span,
+                },
+                optional: false,
+            },
+            span,
+        };
+        let first = ast::Stmt {
+            kind: ast::StmtKind::Let {
+                kind: *kind,
+                name: name.clone(),
+                ty: None,
+                init: Some(value),
+            },
+            span,
+        };
+        let mut loop_stmt = ast::Stmt {
+            kind: ast::StmtKind::While {
+                cond: call("advance"),
+                body: Box::new(ast::Stmt {
+                    kind: ast::StmtKind::Block(ast::Block {
+                        stmts: vec![first, body.clone()].into(),
+                        span,
+                    }),
+                    span,
+                }),
+            },
+            span,
+        };
+        for label in labels.into_iter().rev() {
+            loop_stmt = ast::Stmt {
+                kind: ast::StmtKind::Labeled {
+                    label: ast::Ident { name: label, span },
+                    body: Box::new(loop_stmt),
+                },
+                span,
+            };
+        }
+        let lowered = ast::Stmt {
+            kind: ast::StmtKind::Try {
+                body: ast::Block {
+                    stmts: vec![loop_stmt].into(),
+                    span,
+                },
+                catch: None,
+                finally: Some(ast::Block {
+                    stmts: vec![ast::Stmt {
+                        kind: ast::StmtKind::Expr(call("__close")),
+                        span,
+                    }]
+                    .into(),
+                    span,
+                }),
+            },
+            span,
+        };
+        self.check_stmt(ctx, &lowered, out);
+    }
+
+    /// Checks `try body catch finally`.
+    fn check_try(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        body: &ast::Block,
+        catch: &Option<ast::CatchClause>,
+        finally: &Option<ast::Block>,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        self.forget_assigned(ctx, std::slice::from_ref(stmt));
+        let entry = ctx.narrow.clone();
+        let body = self.check_block(ctx, &body.stmts);
+        let body_state = (!leaves(&body)).then(|| ctx.narrow.clone());
+        ctx.narrow = entry.clone();
+        let catch = catch
+            .as_ref()
+            .map(|ast::CatchClause { param, body: block }| {
+                ctx.scopes.push(HashMap::default());
+                let local = param.as_ref().map(|(name, ty)| {
+                    let err_ty = self
+                        .error_class()
+                        .map(|c| self.classes[c].ty)
+                        .unwrap_or(Ty::Error);
+                    if let Some(t) = ty {
+                        let declared = self.resolve_type(t);
+                        if declared != err_ty && declared != Ty::Error {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                "a catch variable has type `Error`",
+                                t.span(),
+                            );
+                        }
+                    }
+                    let local = ctx.add_local(&name.name, err_ty);
+                    self.declare_local(
+                        ctx,
+                        name,
+                        Binding::Local {
+                            id: local,
+                            mutable: true,
+                        },
+                    );
+                    local
+                });
+                let stmts = self.check_block(ctx, &block.stmts);
+                ctx.scopes.pop();
+                (local, stmts)
+            });
+        let catch_state = match &catch {
+            Some((_, stmts)) => (!leaves(stmts)).then(|| ctx.narrow.clone()),
+            None => None,
+        };
+        // Variables assigned on every way out of the statement: by the body
+        // when it completes, and by the `catch` when it does (without one,
+        // the statement completes only when the body does; a `finally`
+        // rethrows).
+        let assigned_after: Vec<narrow::NKey> = entry
+            .keys()
+            .filter(|k| matches!(k, narrow::NKey::Unassigned(_)))
+            .filter(|k| {
+                let by_body = body_state.as_ref().is_none_or(|s| !s.contains_key(*k));
+                let by_catch =
+                    catch.is_none() || catch_state.as_ref().is_none_or(|s| !s.contains_key(*k));
+                by_body && by_catch && (body_state.is_some() || catch_state.is_some())
+            })
+            .cloned()
+            .collect();
+        // (A `catch` that always leaves: what the body established holds
+        // after the statement, `try { x = f(); } catch { return; }`.)
+        ctx.narrow = match (&catch, &body_state, finally) {
+            (Some((_, stmts)), Some(state), None) if leaves(stmts) => state.clone(),
+            _ => entry,
+        };
+        let finally = finally.as_ref().map(|b| self.check_block(ctx, &b.stmts));
+        for k in assigned_after {
+            ctx.narrow.remove(&k);
+        }
+        out.push(hir::Stmt::Try {
+            body,
+            catch,
+            finally,
+        });
     }
 
     /// Lowers `for (const x of it) body` to an index loop:
@@ -3806,20 +5913,20 @@ impl<'a> Checker<'a> {
         );
         let element = if is_str {
             mk(
-                ExprKind::StrCharAt {
+                ExprKind::StrCodePointStr {
                     string: Box::new(load_tmp()),
                     index: Box::new(load_idx()),
                 },
                 Ty::Str,
             )
         } else {
-            mk(
+            crate::expr::checked_elem(mk(
                 ExprKind::Load(Place::Elem {
                     array: Box::new(load_tmp()),
                     index: Box::new(load_idx()),
                 }),
                 elem_ty,
-            )
+            ))
         };
         let step = if is_str {
             mk(
@@ -3841,7 +5948,7 @@ impl<'a> Checker<'a> {
             Ty::I32,
         );
         let label = self.push_loop(ctx, labels);
-        ctx.scopes.push(HashMap::new());
+        ctx.scopes.push(HashMap::default());
         let var = ctx.add_local(&name.name, elem_ty);
         self.declare_local(
             ctx,
@@ -3879,14 +5986,14 @@ impl<'a> Checker<'a> {
 
     /// The built-in `Error` class.
     fn error_class(&self) -> Option<usize> {
-        match self.module_scope.get("Error") {
+        match self.prelude_get("Error").as_ref() {
             Some(Binding::Class(c)) => Some(*c),
             _ => None,
         }
     }
 
     fn error_classes(&self) -> Option<hir::ErrorClasses> {
-        let class = |name: &str| match self.module_scope.get(name) {
+        let class = |name: &str| match self.prelude_get(name).as_ref() {
             Some(Binding::Class(c)) => Some(hir::ClassId(*c as u32)),
             _ => None,
         };
@@ -4026,7 +6133,10 @@ impl<'a> Checker<'a> {
     /// With an inferred return type: a `return` of type `t` where `prev`
     /// was inferred so far.
     fn widen_ret(&mut self, ctx: &mut FnCtx, prev: Ty, t: Ty) {
-        let new = typeops::common_type(prev, t);
+        // (Object types with different properties: one, see
+        // `normalized_objects`.)
+        let new =
+            typeops::normalized_objects(prev, t).unwrap_or_else(|| typeops::common_type(prev, t));
         if new != prev {
             ctx.ret = RetMode::Infer(Some(new));
             ctx.ret_widened = true;
@@ -4045,6 +6155,18 @@ impl<'a> Checker<'a> {
         name: &str,
         span: Span,
     ) -> Result<Ty, Ty> {
+        if let (RetMode::Infer(None), Some(at)) = (&ctx.ret, ctx.ret_empty_array) {
+            // Only `return []`: nothing gives its element type.
+            self.diags.push(
+                Diagnostic::error(
+                    codes::CANNOT_INFER,
+                    "cannot infer the element type of an empty array",
+                )
+                .with_span(at)
+                .with_help("add a return type annotation"),
+            );
+            return Ok(Ty::Error);
+        }
         let (ret, inferred) = match ctx.ret {
             RetMode::Known(t) => (t, false),
             RetMode::Infer(t) => (t.unwrap_or(Ty::Void), true),
@@ -4058,7 +6180,7 @@ impl<'a> Checker<'a> {
             });
         }
         if open {
-            if ret.members().contains(&Ty::Undefined) {
+            if ret == Ty::Unknown || ret == Ty::Any || ret.has_member(Ty::Undefined) {
                 let u = hir::Expr {
                     kind: ExprKind::Const(hir::Const::Undefined),
                     ty: Ty::Undefined,
@@ -4087,10 +6209,38 @@ impl<'a> Checker<'a> {
             self.error(codes::BAD_JUMP, "`return` outside of a function", span);
             return;
         }
+        // A promise returned from an async function: its value (as
+        // `return await p`; the function's promise follows it in JavaScript).
+        let awaited;
+        let value = match value {
+            Some(v)
+                if ctx
+                    .resumable
+                    .is_some_and(|r| r.mode == generator::Mode::Async)
+                    && !matches!(v.kind, ast::ExprKind::Await(_))
+                    && {
+                        let (t, _) = self.speculate(|c| c.check_expr(ctx, v, None).ty);
+                        self.promise_elem(t).is_some()
+                    } =>
+            {
+                awaited = ast::Expr {
+                    kind: ast::ExprKind::Await(Box::new(v.clone())),
+                    span: v.span,
+                };
+                Some(&awaited)
+            }
+            v => v,
+        };
         match (&ctx.ret, value) {
             (RetMode::Known(Ty::Void), Some(v)) => {
                 let e = self.check_expr(ctx, v, None);
-                if !matches!(e.ty, Ty::Void | Ty::Error | Ty::Never) {
+                // (`undefined` too, as TypeScript allows: `return void f()`.)
+                // (`any` too: it is assignable to everything.)
+                if !matches!(
+                    e.ty,
+                    Ty::Void | Ty::Undefined | Ty::Error | Ty::Never | Ty::Any
+                ) && !ctx.void_from_context
+                {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!(
@@ -4108,7 +6258,11 @@ impl<'a> Checker<'a> {
                 let e = self.check_expr_coerce(ctx, v, t);
                 out.push(hir::Stmt::Return(Some(e)));
             }
-            (RetMode::Known(t), None) if t.members().contains(&Ty::Undefined) => {
+            // (`return;` gives `undefined`, which `unknown` and `any` take,
+            // as in TypeScript: a callback typed `(k) => unknown`.)
+            (RetMode::Known(t), None)
+                if t.has_member(Ty::Undefined) || matches!(*t, Ty::Unknown | Ty::Any) =>
+            {
                 let t = *t;
                 let u = hir::Expr {
                     kind: ExprKind::Const(hir::Const::Undefined),
@@ -4139,10 +6293,23 @@ impl<'a> Checker<'a> {
                         e
                     }
                     Some(t) => {
-                        let e = self.check_expr_for(ctx, v, t);
+                        // (An object type returned before says nothing of
+                        // an object literal of other properties returned
+                        // now, also as a branch of a conditional.)
+                        let other = other_literal(v, t);
+                        let e = if other {
+                            self.check_expr(ctx, v, None)
+                        } else {
+                            self.check_expr_for(ctx, v, t)
+                        };
                         let mark = self.diags.len();
                         let y = self.coerce(e.clone(), t);
-                        if self.diags.len() == mark || e.ty == Ty::Void {
+                        // (Such a literal widens the type even when it
+                        // would convert: its other properties are read.)
+                        let widens = other
+                            && e.ty != t
+                            && typeops::normalized_objects(t, e.ty).is_some_and(|n| n != t);
+                        if (self.diags.len() == mark || e.ty == Ty::Void) && !widens {
                             y
                         } else {
                             // Another type: the return type is the
@@ -4153,7 +6320,21 @@ impl<'a> Checker<'a> {
                             e
                         }
                     }
+                    None if matches!(&v.kind, ast::ExprKind::Array(items) if items.is_empty()) => {
+                        // `return []` first: typed by the other returns
+                        // (checked again with their type, see
+                        // `finish_ret`; `never[]` in TypeScript, which
+                        // the other array types absorb).
+                        ctx.ret_empty_array.get_or_insert(v.span);
+                        ctx.ret_widened = true;
+                        out.push(hir::Stmt::Return(Some(crate::expr::error_expr(v.span))));
+                        return;
+                    }
                     None => {
+                        // (As in TypeScript, a union of literals returned is
+                        // the return type: `b ? "a" : "b"`; one literal
+                        // widens.)
+                        self.keep_literal_unions = true;
                         let e = self.check_expr(ctx, v, None);
                         ctx.ret = RetMode::Infer(Some(e.ty));
                         e
@@ -4178,13 +6359,17 @@ impl<'a> Checker<'a> {
     }
 
     fn finish(mut self) -> hir::Program {
-        self.prepend_class_value_inits();
-        let (ifaces, itables) = self.finish_ifaces();
+        prof("finish: class values", || self.prepend_class_value_inits());
+        let (ifaces, itables) = prof("finish: interfaces", || self.finish_ifaces());
         let mut funcs: Vec<hir::Function> = Vec::new();
         let mut exports = Vec::new();
-        let mut exported_names: HashSet<String> = HashSet::new();
+        let mut exported_names: HashSet<String> = HashSet::default();
         for (i, info) in self.funcs.iter_mut().enumerate() {
-            if info.exported {
+            // (The exports of the entry module, and the library's: another
+            // module's, `#m1.name`, are for the modules importing it, not
+            // for the host.)
+            let of_entry = info.name == "#default" || !info.name.starts_with('#');
+            if info.exported && of_entry {
                 let name = if info.name == "#default" {
                     "default".to_string()
                 } else {
@@ -4232,6 +6417,7 @@ impl<'a> Checker<'a> {
         let init = FuncId(funcs.len() as u32);
         funcs.push(self.init.take().expect("init checked"));
         hir::Program {
+            rest_methods: std::mem::take(&mut self.rest_methods),
             funcs,
             classes: self.finish_classes(),
             ifaces,
@@ -4247,6 +6433,7 @@ impl<'a> Checker<'a> {
             init,
             exports,
             errors: self.error_classes(),
+            types: std::mem::take(&mut self.types),
             hosts: self.hosts,
         }
     }
@@ -4297,7 +6484,7 @@ fn stmt_terminates(s: &hir::Stmt) -> bool {
             infinite && !breaks_to(body, *label)
         }
         hir::Stmt::Expr(e) => e.ty == Ty::Never,
-        hir::Stmt::Throw(_) => true,
+        hir::Stmt::Throw(_) | hir::Stmt::Exhausted => true,
         hir::Stmt::Try {
             body,
             catch,
@@ -4322,6 +6509,40 @@ fn breaks_to(stmts: &[hir::Stmt], label: LabelId) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a statement contains a `break` or `continue` (conservatively, at
+/// any depth, also in nested loops).
+fn contains_jump(s: &ast::Stmt) -> bool {
+    use ast::StmtKind as S;
+    match &s.kind {
+        S::Break(_) | S::Continue(_) => true,
+        S::Block(b) => b.stmts.iter().any(contains_jump),
+        S::If { then, else_, .. } => {
+            contains_jump(then) || else_.as_deref().is_some_and(contains_jump)
+        }
+        S::While { body, .. }
+        | S::DoWhile { body, .. }
+        | S::For { body, .. }
+        | S::ForOf { body, .. }
+        | S::ForIn { body, .. }
+        | S::Labeled { body, .. } => contains_jump(body),
+        S::Switch { cases, .. } => cases.iter().any(|c| c.body.iter().any(contains_jump)),
+        S::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            body.stmts.iter().any(contains_jump)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| c.body.stmts.iter().any(contains_jump))
+                || finally
+                    .as_ref()
+                    .is_some_and(|b| b.stmts.iter().any(contains_jump))
+        }
+        _ => false,
+    }
+}
 
 /// Whether a loop body contains a `break` (conservatively, at any depth).
 fn contains_break(s: &ast::Stmt) -> bool {
@@ -4385,5 +6606,28 @@ pub(crate) fn zero_value(t: Ty, span: Span) -> hir::Expr {
         kind: ExprKind::Const(c),
         ty: t,
         span,
+    }
+}
+
+/// Whether `v` is (or has as a conditional's branch) an object literal
+/// whose properties are not those of object type `t`, required ones
+/// included.
+fn other_literal(v: &ast::Expr, t: Ty) -> bool {
+    match &v.kind {
+        ast::ExprKind::Cond { then, else_, .. } => {
+            other_literal(then, t) || other_literal(else_, t)
+        }
+        ast::ExprKind::Object(props) => {
+            let hir::TyKind::Object(fields) = t.kind() else {
+                return false;
+            };
+            props
+                .iter()
+                .any(|(k, _)| !fields.iter().any(|f| f.0 == k.name))
+                || fields.iter().any(|(n, ft)| {
+                    !ft.has_member(Ty::Undefined) && !props.iter().any(|(k, _)| k.name == *n)
+                })
+        }
+        _ => false,
     }
 }

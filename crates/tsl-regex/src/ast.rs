@@ -18,7 +18,8 @@ pub struct Flags {
     pub dot_all: bool,
     /// `u` — Unicode code-point mode.
     pub unicode: bool,
-    /// `v` — Unicode sets mode (supersedes `u` with nested classes and set ops).
+    /// `v` — Unicode sets mode (supersedes `u` with nested classes and set
+    /// ops).
     pub unicode_sets: bool,
 }
 

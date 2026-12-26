@@ -1,0 +1,12 @@
+console.log: bad config true true
+console.log: true 5
+console.log: why 1
+console.log: Error: outer {
+  [cause]: Error: inner
+}
+console.log: Error: v {
+  [cause]: { code: 7 }
+}
+console.log: true
+console.log: rejected: nope
+console.log: resolved: 42

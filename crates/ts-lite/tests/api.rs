@@ -3,12 +3,12 @@
 use ts_lite::{Error, RuntimeError, Type, Vm};
 
 const SRC: &str = r#"
-export function add(a: i32, b: i32): i32 { return a + b; }
-export function scale(x: number, k: f32): number { return x * k; }
+export function add(a: number, b: number): number { return a + b; }
+export function scale(x: number, k: number): number { return x * k; }
 export function greet(name: string): string { return "hello, " + name; }
-export function isBig(n: i64): boolean { return n > i64(1000); }
+export function isBig(n: number): boolean { return n > 1000; }
 export function nothing(): void {}
-function hidden(): i32 { return 1; }
+function hidden(): number { return 1; }
 "#;
 
 fn vm() -> Vm {
@@ -41,9 +41,9 @@ fn calls_exported_functions_with_typed_signatures() {
 #[test]
 fn rejects_wrong_signatures_and_unknown_names() {
     let vm = vm();
-    match vm.get_func::<(f64, f64), f64>("add") {
+    match vm.get_func::<(String, f64), f64>("add") {
         Err(Error::Signature(msg)) => {
-            assert!(msg.contains("(i32, i32) => i32"), "{msg}");
+            assert!(msg.contains("(number, number) => number"), "{msg}");
         }
         other => panic!("expected a signature error, got {:?}", other.err()),
     }
@@ -86,10 +86,10 @@ fn host_functions_receive_and_return_values() {
 #[test]
 fn compile_errors_are_rendered() {
     let mut vm = Vm::new();
-    match vm.load("bad.ts", "let x: i32 = 1.5;") {
+    match vm.load("bad.ts", "let x: number = \"a\";") {
         Err(Error::Compile { rendered, .. }) => {
             assert!(rendered.contains("error[TSL2001]"), "{rendered}");
-            assert!(rendered.contains("bad.ts:1:14"), "{rendered}");
+            assert!(rendered.contains("bad.ts:1:17"), "{rendered}");
         }
         other => panic!("expected a compile error, got {:?}", other.err()),
     }
@@ -118,7 +118,7 @@ fn deep_recursion_with_references_reports_range_error() {
     vm.load(
         "deep.ts",
         r#"
-export function down(s: string, n: i32): i32 {
+export function down(s: string, n: number): number {
   const a = s + "x";
   const b: string[] = [a, s];
   return down(b[1], n + 1);
@@ -152,10 +152,10 @@ fn garbage_is_collected_and_memory_stays_bounded() {
     vm.load(
         "churn.ts",
         r#"
-export function churn(n: i32): i32 {
+export function churn(n: number): number {
   let keep = "";
-  let total: i32 = 0;
-  for (let i: i32 = 0; i < n; i++) {
+  let total: number = 0;
+  for (let i: number = 0; i < n; i++) {
     const s = "value " + i + " " + i * 2;
     total += s.length;
     if (i % 10000 == 0) {
@@ -178,39 +178,25 @@ export function churn(n: i32): i32 {
 }
 
 #[test]
-fn array_runtime_errors() {
+fn array_reads_past_the_end() {
     let mut vm = Vm::new();
     vm.load(
         "arr.ts",
         r#"
 export function popEmpty(): string { const e: string[] = []; return e.pop()!; }
 export function fractional(): number { const a = [1, 2]; return a[0.5]; }
-export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
+export function negative(i: number): number { const a = [1, 2]; return a[i]; }
 "#,
     )
     .unwrap();
+    // (Reads past the end give `undefined`, as in JavaScript; a host
+    // `String` sees its text and an `f64` the NaN that holds it.)
     let pop = vm.get_func::<(), String>("popEmpty").unwrap();
-    match pop.call(&mut vm, ()) {
-        Err(Error::Runtime(e)) => assert_eq!(e.message, RuntimeError::nullish().message),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(pop.call(&mut vm, ()).unwrap(), "undefined");
     let frac = vm.get_func::<(), f64>("fractional").unwrap();
-    match frac.call(&mut vm, ()) {
-        Err(Error::Runtime(e)) => {
-            assert_eq!(e.message, "index 0.5 is not a valid integer index")
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(frac.call(&mut vm, ()).unwrap().is_nan());
     let neg = vm.get_func::<(i32,), f64>("negative").unwrap();
-    match neg.call(&mut vm, (-1,)) {
-        Err(Error::Runtime(e)) => {
-            assert_eq!(
-                e.message,
-                "index -1 is out of range for an array of length 2"
-            )
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(neg.call(&mut vm, (-1,)).unwrap().is_nan());
     assert_eq!(neg.call(&mut vm, (1,)).unwrap(), 2.0);
 }
 
@@ -218,15 +204,18 @@ export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
 #[test]
 fn jit_compiles_functions_and_matches_the_interpreter() {
     let src = r#"
-export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+export function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 export function hypot(x: number, y: number): number { return (x * x + y * y) ** 0.5; }
-export function label(n: i32): string { return "n=" + n; }
-export function div(a: i32, b: i32): i32 { return a / b; }
-export function apply(n: i32): i32 { const f = (x: i32): i32 => x + n; return f(1); }
-function safeDiv(a: i32, b: i32): i32 {
+export function label(n: number): string { return "n=" + n; }
+export function div(a: number, b: number): number {
+  if (b === 0) throw new RangeError("division by zero");
+  return a / b;
+}
+export function apply(n: number): number { const f = (x: number): number => x + n; return f(1); }
+function safeDiv(a: number, b: number): number {
   try { return div(a, b); } catch (e) { return -1; }
 }
-export function viaInterp(a: i32, b: i32): i32 { return safeDiv(a, b) * 10; }
+export function viaInterp(a: number, b: number): number { return safeDiv(a, b) * 10; }
 export function trace(): string {
   try { div(1, 0); } catch (e) { return e.stack; }
   return "";
@@ -288,10 +277,10 @@ export function trace(): string {
     assert_eq!(jit.2, "n=7");
     assert_eq!(jit.3, i32::MIN);
     assert_eq!(jit.5, 42);
-    assert_eq!(jit.6, (30, -10));
+    assert_eq!(jit.6, (35, -10));
     assert_eq!(
         jit.7,
-        "RangeError: integer division by zero\n    at div (jit.ts:5)\n    at trace (jit.ts:12)"
+        "RangeError: division by zero\n    at div (jit.ts:6)\n    at trace (jit.ts:15)"
     );
 }
 
@@ -299,16 +288,16 @@ export function trace(): string {
 #[test]
 fn lazy_jit_compiles_functions_on_first_call() {
     let src = r#"
-export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
-export function twice(n: i32): i32 { return double(n); }
-function double(n: i32): i32 {
-  let r: i32 = 0;
-  for (let i: i32 = 0; i < 2; i++) r += n;
+export function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+export function twice(n: number): number { return double(n); }
+function double(n: number): number {
+  let r: number = 0;
+  for (let i: number = 0; i < 2; i++) r += n;
   return r;
 }
-export function never(): i32 { return 0; }
-export function small(n: i32): i32 { return triple(n) + 1; }
-function triple(n: i32): i32 { return n * 3; }
+export function never(): number { return 0; }
+export function small(n: number): number { return triple(n) + 1; }
+function triple(n: number): number { return n * 3; }
 "#;
     // Without tiering: every function is compiled on its first call.
     let mut vm = Vm::with_config(ts_lite::VmConfig {
@@ -345,13 +334,13 @@ function triple(n: i32): i32 { return n * 3; }
 #[test]
 fn tiered_jit_interprets_until_functions_are_called_often() {
     let src = r#"
-export function add(a: i32, b: i32): i32 { return a + b + 1; }
-export function sum(n: i32): i32 {
-  let s: i32 = 0;
-  for (let i: i32 = 0; i < n; i++) s += i;
+export function add(a: number, b: number): number { return a + b + 1; }
+export function sum(n: number): number {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) s += i;
   return s;
 }
-const once: i32 = add(1, 2);
+const once: number = add(1, 2);
 "#;
     let mut vm = Vm::with_config(ts_lite::VmConfig {
         jit_tier_calls: 3,
@@ -370,8 +359,12 @@ const once: i32 = add(1, 2);
     };
     // The top-level code has no loop and ran once: interpreted.
     assert!(native(&vm).is_empty(), "{:?}", native(&vm));
-    // A function with a loop is compiled on its first call.
+    // A function whose loop goes round often goes on in native code there,
+    // and is compiled when it is called again.
     let sum = vm.get_func::<(i32,), i32>("sum").unwrap();
+    assert_eq!(sum.call(&mut vm, (10,)).unwrap(), 45);
+    assert_eq!(sum.call(&mut vm, (3000,)).unwrap(), 4498500);
+    assert!(native(&vm).is_empty(), "{:?}", native(&vm));
     assert_eq!(sum.call(&mut vm, (10,)).unwrap(), 45);
     assert_eq!(native(&vm), ["sum"]);
     // `add` is compiled on its fourth call (the top-level call was
@@ -388,13 +381,13 @@ const once: i32 = add(1, 2);
 #[test]
 fn async_work_runs_when_microtasks_run() {
     let src = r#"
-let result: i32 = 0;
-async function work(n: i32): Promise<void> {
+let result: number = 0;
+async function work(n: number): Promise<void> {
   const v = await Promise.resolve(n);
   result = v * 2;
 }
-export function start(n: i32): void { work(n); }
-export function get(): i32 { return result; }
+export function start(n: number): void { work(n); }
+export function get(): number { return result; }
 "#;
     let mut vm = Vm::new();
     vm.load("async.ts", src).unwrap();
@@ -413,19 +406,20 @@ fn reexported_and_aliased_host_exports() {
     vm.add_source(
         "lib.ts",
         r#"
-function add(a: i32, b: i32): i32 { return a + b; }
+function add(a: number, b: number): number { return a + b; }
 export { add as sum };
-export function triple(x: i32): i32 { return x * 3; }
+export function triple(x: number): number { return x * 3; }
 "#,
-    );
+    )
+    .unwrap();
     vm.load(
         "main.ts",
         r#"
-function inc(x: i32): i32 { return x + 1; }
+function inc(x: number): number { return x + 1; }
 export { inc as bump };
 export { sum as total } from "./lib";
 export * from "./lib";
-export default function (x: i32): i32 { return x * 2; }
+export default function (x: number): number { return x * 2; }
 "#,
     )
     .unwrap();
@@ -437,4 +431,14 @@ export default function (x: i32): i32 { return x * 2; }
     assert_eq!(total.call(&mut vm, (3, 7)).unwrap(), 10);
     assert_eq!(triple.call(&mut vm, (6,)).unwrap(), 18);
     assert_eq!(def.call(&mut vm, (9,)).unwrap(), 18);
+}
+
+#[test]
+fn typed_funcs_belong_to_their_vm_and_module() {
+    let mut a = vm();
+    let mut b = vm();
+    let add = a.get_func::<(i32, i32), i32>("add").unwrap();
+    assert_eq!(add.call(&mut a, (1, 2)).unwrap(), 3);
+    // Another VM, even with the same module, is rejected.
+    assert!(matches!(add.call(&mut b, (1, 2)), Err(Error::State(_))));
 }

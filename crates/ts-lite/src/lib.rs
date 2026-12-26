@@ -11,7 +11,7 @@
 //! .unwrap();
 //! vm.load(
 //!     "main.ts",
-//!     "export function add(a: i32, b: i32): i32 { return a + b; }",
+//!     "export function add(a: number, b: number): number { return a + b; }",
 //! )
 //! .unwrap();
 //! let add = vm.get_func::<(i32, i32), i32>("add").unwrap();
@@ -23,9 +23,12 @@ extern crate self as ts_lite;
 mod asyncs;
 mod binary;
 mod bindgen;
+mod cache;
 mod callback;
 mod class;
 mod host;
+#[cfg(feature = "js")]
+mod js;
 mod native;
 mod send_vm;
 mod std_core;
@@ -34,22 +37,30 @@ mod value;
 use std::{collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
 pub use asyncs::IntoAsyncHostFn;
-pub use binary::CompiledModule;
+pub use binary::{CompiledModule, ExportSig};
 pub use bindgen::generate_rust_bindings;
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
+#[cfg(feature = "js")]
+pub use js::{JsModule, JsOptions, JsProgram, Jsx, JS_RUNTIME};
 pub use send_vm::SendVm;
 pub use tsl_abi;
-pub use tsl_diagnostics::{Diagnostic, Diagnostics, Severity, SourceMap};
+pub use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, Severity, SourceMap, Span};
 use tsl_driver::ExportInfo;
+pub use tsl_driver::{FileModules, Inputs, Project, Transforms};
 pub use tsl_hir::Ty as Type;
 use tsl_hir::{HostKind, HostSig};
 use tsl_interp::Machine;
-pub use tsl_interp::{ExecMode, HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig};
+pub use tsl_interp::{
+    ExecMode, HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig, ValueRef, ValueView,
+};
 pub use tsl_macros::{ts_class, ts_constructor, ts_fn, ts_module, TsValue};
 pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
-pub use value::{__derive, Args, Ret, TsValue};
+/// The ts-lite AST and parsing, for [`Project::transforms`]
+/// ([`syntax::SyntaxTransform`]).
+pub use tsl_syntax as syntax;
+pub use value::{__derive, AnyValue, Args, Ret, TsValue};
 
 /// Errors returned by the embedding API.
 #[derive(Debug)]
@@ -88,6 +99,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// `diagnostics` rendered, the errors before the warnings (each in their
+/// order): what failed comes first, ahead of the notes on the code's cost
+/// (an embedder shows the start of it, as nsh's error overlay does).
+fn render_errors_first(sources: &SourceMap, diagnostics: &Diagnostics) -> String {
+    let (errors, rest): (Vec<&Diagnostic>, Vec<&Diagnostic>) = diagnostics
+        .iter()
+        .partition(|d| d.severity == Severity::Error);
+    errors
+        .into_iter()
+        .chain(rest)
+        .map(|d| sources.render(d))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl From<RuntimeError> for Error {
     fn from(e: RuntimeError) -> Self {
         Error::Runtime(e)
@@ -114,10 +140,15 @@ pub struct Vm {
     host_docs: Vec<(Vec<String>, Option<String>)>,
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     machine: Option<Machine>,
+    /// Identifies the loaded module (unique in the process), so that a
+    /// [`TypedFunc`] is only called on the module it was looked up in.
+    module_id: u64,
     exports: HashMap<String, ExportInfo>,
     warnings: Diagnostics,
     config: VmConfig,
     timings: LoadTimings,
+    /// Module settings of the project the scripts belong to.
+    project: Project,
 }
 
 /// Stops a VM's execution from any thread ([`Vm::interrupt_handle`]).
@@ -131,11 +162,24 @@ impl InterruptHandle {
     }
 }
 
-/// Durations of the phases of [`Vm::load`].
+/// The result of [`Vm::check`].
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    /// Errors, warnings and performance notes (P1 notes have severity
+    /// `Info`).
+    pub diagnostics: Diagnostics,
+    /// A per-function summary of the performance diagnostics.
+    pub perf_report: String,
+}
+
+/// Durations of the phases of [`Vm::load`] (and [`Vm::load_bytes`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoadTimings {
-    /// Parsing, type checking and lowering to bytecode and MIR.
+    /// Parsing, type checking and lowering to bytecode and MIR (zero for a
+    /// precompiled module).
     pub compile: std::time::Duration,
+    /// Decoding a `.tslc` binary ([`Vm::load_bytes`]).
+    pub decode: std::time::Duration,
     /// Generating native code.
     pub jit: std::time::Duration,
     /// Running the module's top-level code.
@@ -154,13 +198,31 @@ impl Vm {
     }
 
     pub fn with_config(config: VmConfig) -> Self {
-        // The built-in host functions (the timers), in the order of
+        // The built-in host functions (timers, `native:math`), in the order of
         // `tsl_driver::builtin_hosts`.
         let host_sigs = tsl_driver::builtin_hosts();
-        let host_fns: Vec<HostFn> = vec![
+        let mut host_fns: Vec<HostFn> = vec![
             Box::new(asyncs::timer_start),
             Box::new(asyncs::timer_cancel),
         ];
+        // `native:math` (bound to primitives, so only called when the
+        // runtime evaluates one directly).
+        for &op in tsl_hir::MathOp::ALL.iter() {
+            host_fns.push(Box::new(move |_, args: &[Raw]| {
+                let a = args.first().map_or(0.0, |&x| f64::from_bits(x));
+                let b = args.get(1).map_or(a, |&x| f64::from_bits(x));
+                Ok(tsl_hir::eval_math(op, a, b).to_bits())
+            }));
+        }
+        // `native:number`, `native:string`, `native:console`: always
+        // compiled to their primitives.
+        for _ in 0..tsl_driver::INTRINSIC_PRIM_HOSTS {
+            host_fns.push(Box::new(|_, _: &[Raw]| {
+                Err(RuntimeError::host(
+                    "primitive host function called directly",
+                ))
+            }));
+        }
         debug_assert_eq!(host_sigs.len(), host_fns.len());
         let host_docs = vec![(Vec::new(), None); host_sigs.len()];
         let mut data = HostData::new();
@@ -183,14 +245,23 @@ impl Vm {
             host_docs,
             interrupt: Default::default(),
             machine: None,
+            module_id: 0,
             exports: HashMap::new(),
             warnings: Diagnostics::new(),
             config,
             timings: LoadTimings::default(),
+            project: Project::default(),
         };
         std_core::register(&mut vm);
         vm.builtin_host_count = vm.host_sigs.len();
         vm
+    }
+
+    /// Sets the module settings of the project the scripts belong to (a
+    /// `tsconfig.json`'s `paths` and global declaration files), used by
+    /// [`Vm::check`] and [`Vm::load`].
+    pub fn set_project(&mut self, project: Project) {
+        self.project = project;
     }
 
     /// Statistics of the garbage collector (all zero before a module is
@@ -241,6 +312,7 @@ impl Vm {
             params: params.to_vec(),
             ret,
             allowed_importers: None,
+            prim: None,
         });
         self.host_fns.push(Box::new(f));
         Ok(())
@@ -301,14 +373,47 @@ impl Vm {
             .collect()
     }
 
-    /// Mutable access to the VM's source map (for tools like `tsl check`).
-    pub fn sources_mut(&mut self) -> &mut SourceMap {
-        &mut self.sources
+    /// Type-checks `source` (named `name`) against the registered host API
+    /// and the host functions declared in `declarations` (`(file name,
+    /// text)` of `.d.ts` files), without compiling or running it. Errors in
+    /// a declaration file are returned as [`Error::Compile`]; the script's
+    /// own diagnostics, including performance notes, are in the result.
+    pub fn check(
+        &mut self,
+        name: &str,
+        source: &str,
+        declarations: &[(&str, &str)],
+    ) -> Result<CheckResult> {
+        let mut hosts = self.host_sigs.clone();
+        for (decl_name, text) in declarations {
+            let file = self.sources.add(*decl_name, *text);
+            let (sigs, diags) = tsl_driver::host_declarations(&self.sources, file);
+            if diags.has_errors() {
+                return Err(Error::Compile {
+                    rendered: self.sources.render_all(&diags),
+                    diagnostics: diags,
+                });
+            }
+            hosts.extend(sigs);
+        }
+        let file = self.sources.add(name, source);
+        let diagnostics = tsl_driver::check_project(&mut self.sources, file, &hosts, &self.project);
+        let perf_report = tsl_driver::perf_report(&self.sources, file, &diagnostics);
+        Ok(CheckResult {
+            diagnostics,
+            perf_report,
+        })
     }
 
-    /// The registered host signatures (for tools like `tsl check`).
-    pub fn host_sigs(&self) -> &[HostSig] {
-        &self.host_sigs
+    /// The built-in prelude's TypeScript sources (`(logical name, text)`),
+    /// for documentation tools (`tsl doc`).
+    pub fn prelude_sources() -> Vec<(&'static str, &'static str)> {
+        tsl_driver::prelude_sources()
+    }
+
+    /// Renders diagnostics (with source excerpts) like the compiler does.
+    pub fn render(&self, diagnostics: &Diagnostics) -> String {
+        self.sources.render_all(diagnostics)
     }
 
     /// Registers a module of host functions that TypeScript code can import.
@@ -337,6 +442,7 @@ impl Vm {
                 params: Vec::new(),
                 ret: c.ty,
                 allowed_importers: allowed.clone(),
+                prim: None,
             });
             self.host_fns.push(Box::new(|_, _| {
                 Err(RuntimeError::host("a host class is not a function"))
@@ -355,6 +461,7 @@ impl Vm {
                     params: f.params,
                     ret: f.ret,
                     allowed_importers: allowed.clone(),
+                    prim: None,
                 });
                 self.host_fns.push(f.f);
             }
@@ -372,6 +479,7 @@ impl Vm {
                 params: f.params,
                 ret: f.ret,
                 allowed_importers: allowed.clone(),
+                prim: None,
             });
             self.host_fns.push(f.f);
         }
@@ -475,8 +583,11 @@ impl Vm {
     /// `import { f } from "./util"` in a module named `main.ts` finds the
     /// source added as `util.ts` (paths are resolved relative to the
     /// importing module's name; files not added are read from disk).
-    pub fn add_source(&mut self, name: &str, source: &str) {
-        self.sources.add(name, source);
+    ///
+    /// Like [`Vm::register_ts_module`], it fails after a module was loaded
+    /// or when a source with that name was already added.
+    pub fn add_source(&mut self, name: &str, source: &str) -> Result<()> {
+        self.register_ts_module(name, source)
     }
 
     /// Compiles `source` into a reusable [`CompiledModule`] (bytecode, MIR, and
@@ -495,15 +606,16 @@ impl Vm {
         }
         self.validate_extension_requires()?;
         let file = self.sources.add(name, source);
-        let deny = self.config.deny_dynamic;
         // P1 notes are only shown by `tsl check --perf-verbose`.
         let prepare = |diags: &mut Diagnostics| {
             diags.retain(|d| !(d.is_perf() && d.severity == Severity::Info));
-            if deny {
-                tsl_driver::deny_dynamic(diags);
-            }
         };
-        let compiled = match tsl_driver::compile(&mut self.sources, file, &self.host_sigs) {
+        let compiled = match tsl_driver::compile_project(
+            &mut self.sources,
+            file,
+            &self.host_sigs,
+            &self.project,
+        ) {
             Ok(mut c) => {
                 prepare(&mut c.warnings);
                 if c.warnings.has_errors() {
@@ -518,12 +630,12 @@ impl Vm {
             }
         }
         .map_err(|diagnostics| Error::Compile {
-            rendered: self.sources.render_all(&diagnostics),
+            rendered: render_errors_first(&self.sources, &diagnostics),
             diagnostics,
         })?;
         Ok(CompiledModule {
-            bytecode: compiled.bytecode,
-            mir: Some(compiled.mir),
+            bytecode: compiled.bytecode.into(),
+            mir: Some(tsl_mir::Packed::new(compiled.mir).into()),
             exports: compiled.exports,
             warnings: compiled.warnings,
             host_sig_hash: binary::host_sig_hash(&self.host_sigs),
@@ -532,30 +644,51 @@ impl Vm {
     }
 
     /// Loads a precompiled [`CompiledModule`] and runs its top-level code
-    /// without running the frontend compiler.
+    /// without running the frontend compiler. The module's code is shared
+    /// (reference-counted), not copied.
     pub fn load_compiled(&mut self, module: &CompiledModule) -> Result<()> {
-        self.load_compiled_inner(module.clone(), std::time::Duration::ZERO)
+        self.load_compiled_inner(module.clone(), LoadTimings::default())
     }
 
     /// Loads a shared `Arc<CompiledModule>` (for example, compiled once and
-    /// shared across multiple VMs in a thread pool) and runs its top-level code.
+    /// shared across multiple VMs in a thread pool) and runs its top-level
+    /// code. Like [`Vm::load_compiled`], it shares the module's code rather
+    /// than copying it.
     pub fn load_shared(&mut self, module: &Arc<CompiledModule>) -> Result<()> {
-        self.load_compiled_inner((**module).clone(), std::time::Duration::ZERO)
+        self.load_compiled(module)
     }
 
     /// Decodes a `.tslc` binary produced by [`CompiledModule::to_bytes`] and
-    /// runs its top-level code.
+    /// runs its top-level code. Only for binaries from a trusted source (see
+    /// [`CompiledModule::from_bytes`]).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         let start = std::time::Instant::now();
-        let module = CompiledModule::from_bytes(bytes)?;
+        let module = self.decode(bytes)?;
         let decode_time = start.elapsed();
-        self.load_compiled_inner(module, decode_time)
+        self.load_compiled_inner(
+            module,
+            LoadTimings {
+                decode: decode_time,
+                ..LoadTimings::default()
+            },
+        )
+    }
+
+    /// A `.tslc` binary's module, its host classes this VM's.
+    fn decode(&self, bytes: &[u8]) -> Result<CompiledModule> {
+        CompiledModule::from_bytes_with(bytes, &|name| {
+            self.host_sigs
+                .iter()
+                .find(|h| matches!(h.kind, HostKind::Class) && h.name == name)
+                .map(|h| h.ret)
+        })
     }
 
     fn load_compiled_inner(
         &mut self,
         module: CompiledModule,
-        compile_time: std::time::Duration,
+        // The compile or decode time (the rest is measured here).
+        timings: LoadTimings,
     ) -> Result<()> {
         if self.machine.is_some() {
             return Err(Error::State(
@@ -609,6 +742,8 @@ impl Vm {
             None
         };
         let jitted_at = std::time::Instant::now();
+        static NEXT_MODULE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.module_id = NEXT_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let machine = self.machine.insert(Machine::with_native(
             module.bytecode,
             hosts,
@@ -627,7 +762,8 @@ impl Vm {
             Err(e) => Err(Error::from(e)),
         };
         self.timings = LoadTimings {
-            compile: compile_time,
+            compile: timings.compile,
+            decode: timings.decode,
             jit: jitted_at - jit_start,
             init: jitted_at.elapsed(),
         };
@@ -638,8 +774,14 @@ impl Vm {
     pub fn load(&mut self, name: &str, source: &str) -> Result<()> {
         let start = std::time::Instant::now();
         let compiled = self.compile(name, source)?;
-        let compile_time = start.elapsed();
-        self.load_compiled_inner(compiled, compile_time)
+        let compile = start.elapsed();
+        self.load_compiled_inner(
+            compiled,
+            LoadTimings {
+                compile,
+                ..LoadTimings::default()
+            },
+        )
     }
 
     /// Runs the callbacks of settled promises (and those they queue) until
@@ -707,6 +849,7 @@ impl Vm {
         }
         Ok(TypedFunc {
             func: info.func,
+            module_id: self.module_id,
             _marker: PhantomData,
         })
     }
@@ -715,6 +858,7 @@ impl Vm {
 /// A handle to an exported TypeScript function with a checked signature.
 pub struct TypedFunc<A, R> {
     func: u32,
+    module_id: u64,
     _marker: PhantomData<fn(A) -> R>,
 }
 
@@ -735,7 +879,14 @@ impl Vm {
 }
 
 impl<A: Args, R: Ret> TypedFunc<A, R> {
+    /// Calls the function in `vm`, which must be the VM (and module) it was
+    /// looked up in (otherwise `Error::State`).
     pub fn call(&self, vm: &mut Vm, args: A) -> Result<R> {
+        if vm.module_id != self.module_id {
+            return Err(Error::State(
+                "the function belongs to another VM or module".into(),
+            ));
+        }
         let machine = vm
             .machine
             .as_mut()
@@ -747,7 +898,8 @@ impl<A: Args, R: Ret> TypedFunc<A, R> {
 }
 
 /// Returns whether native JIT compilation is compiled in and permitted by the
-/// host operating system at runtime (W^X executable page probe, design doc 5.4).
+/// host operating system at runtime (W^X executable page probe, design doc
+/// 5.4).
 pub fn jit_available() -> bool {
     #[cfg(not(feature = "jit"))]
     {
@@ -778,7 +930,8 @@ fn probe_executable_memory() -> bool {
             fn VirtualProtect(addr: *mut u8, size: usize, new_protect: u32, old: *mut u32) -> i32;
             fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
         }
-        // SAFETY: allocates a private page, toggles RW -> RX (W^X), and immediately frees it.
+        // SAFETY: allocates a private page, toggles RW -> RX (W^X), and
+        // immediately frees it.
         unsafe {
             let p = VirtualAlloc(
                 std::ptr::null_mut(),
@@ -861,28 +1014,27 @@ fn probe_executable_memory() -> bool {
 /// JIT is unavailable on this platform or fails.
 #[cfg(feature = "jit")]
 fn compile_native(
-    mir: &tsl_mir::Program,
+    mir: &tsl_mir::Packed,
     config: &VmConfig,
 ) -> Option<tsl_runtime::native::NativeCode> {
-    let all = |_: u32, _: &str| true;
-    let select: &dyn Fn(u32, &str) -> bool = match &config.jit_select {
-        Some(f) => f,
-        None => &all,
-    };
+    let select = config.jit_select.as_ref().map(|f| f as tsl_jit::Select<'_>);
     tsl_jit::compile(
         mir,
         &tsl_interp::helper_table(),
-        select,
-        config.jit_lazy,
-        config.limits(),
-        !config.gc_stress,
-        config.jit_tier_calls,
+        &tsl_jit::Config {
+            select,
+            lazy: config.jit_lazy,
+            limits: config.limits(),
+            inline_alloc: !config.gc_stress,
+            tier_calls: config.jit_tier_calls,
+            loop_rounds: config.jit_loop_rounds,
+        },
     )
     .ok()
 }
 
 #[cfg(not(feature = "jit"))]
-fn compile_native(_: &tsl_mir::Program, _: &VmConfig) -> Option<tsl_runtime::native::NativeCode> {
+fn compile_native(_: &tsl_mir::Packed, _: &VmConfig) -> Option<tsl_runtime::native::NativeCode> {
     None
 }
 
@@ -940,14 +1092,10 @@ fn declarations(decls: &[HostDecl<'_>], builtins: usize) -> String {
             out.push_str(indent);
             out.push_str("/**\n");
             for line in doc.lines() {
-                let _ = writeln!(out, "{indent} * {line}");
+                // No trailing space on an empty line.
+                let sep = if line.is_empty() { "" } else { " " };
+                let _ = writeln!(out, "{indent} *{sep}{line}");
             }
-            // No trailing spaces on empty lines.
-            *out = out.replace(
-                " * 
-", " *
-",
-            );
             let _ = writeln!(out, "{indent} */");
         }
         // Methods do not declare the object parameter.
@@ -1041,6 +1189,7 @@ fn declarations(decls: &[HostDecl<'_>], builtins: usize) -> String {
 
 /// Element types of arrays that host functions can borrow as `&[T]` /
 /// `&mut [T]` (with the macros): their array elements have `T`'s layout.
+/// Rust integers other than `u8` cross as `number` and are not borrowable.
 pub trait ArrayElem: TsValue + Copy + sealed::Sealed {}
 
 mod sealed {
@@ -1056,7 +1205,7 @@ macro_rules! array_elem {
     };
 }
 
-array_elem!(u8, i32, i64, f32, f64, bool);
+array_elem!(u8, f64, bool);
 
 #[doc(hidden)]
 pub mod __private {

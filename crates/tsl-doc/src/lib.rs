@@ -1,4 +1,5 @@
-//! TypeScript API documentation extractor and static HTML generator (`tsl doc`).
+//! TypeScript API documentation extractor and static HTML generator (`tsl
+//! doc`).
 //!
 //! Extracts declarations and TSDoc / JSDoc comments (`/** ... */`) exclusively
 //! from TypeScript source files (user projects, standard library virtual
@@ -13,14 +14,13 @@ mod tsdoc;
 
 use std::collections::HashSet;
 
+use extract::{extract_module, slugify};
 pub use model::{
     DocComment, DocConfig, DocEnumMember, DocItem, DocKind, DocMember, DocMemberKind, DocModule,
     DocOverload, DocReExport, DocSite, DocTagParam, ModuleCategory, ModuleInput, Theme,
 };
 pub use render::write_html_site;
 pub use tsdoc::parse_tsdoc;
-
-use extract::{extract_module, slugify};
 
 /// Extracts documentation from `inputs` and produces a [`DocSite`].
 pub fn generate_docs(config: DocConfig, inputs: &[ModuleInput]) -> DocSite {
@@ -89,7 +89,8 @@ pub fn generate_docs(config: DocConfig, inputs: &[ModuleInput]) -> DocSite {
         });
     }
 
-    // Sort modules within each category alphabetically for deterministic navigation.
+    // Sort modules within each category alphabetically for deterministic
+    // navigation.
     modules.sort_by(|a, b| {
         a.category
             .cmp(&b.category)

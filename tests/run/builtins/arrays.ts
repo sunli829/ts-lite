@@ -21,14 +21,14 @@ for (const n of nums) {
 }
 print("sorted: " + line);
 
-// Sieve of Eratosthenes with a u8 array.
-function primes(limit: i32): i32[] {
-  const composite: u8[] = [];
-  for (let i: i32 = 0; i <= limit; i++) {
+// Sieve of Eratosthenes with a number array.
+function primes(limit: number): number[] {
+  const composite: number[] = [];
+  for (let i: number = 0; i <= limit; i++) {
     composite.push(0);
   }
-  const out: i32[] = [];
-  for (let i: i32 = 2; i <= limit; i++) {
+  const out: number[] = [];
+  for (let i: number = 2; i <= limit; i++) {
     if (composite[i] == 0) {
       out.push(i);
       for (let j = i * i; j <= limit; j += i) {
@@ -66,9 +66,9 @@ print(`words: ${words.length}, total length ${total}, words[299] = ${words[299]}
 print(`pop: ${words.pop()} ${words.pop()} -> ${words.length}`);
 
 // Writing at index == length appends.
-const grow: i64[] = [];
-grow[0] = i64(7);
-grow[1] = i64(8);
+const grow: number[] = [];
+grow[0] = 7;
+grow[1] = 8;
 print(`grow: ${grow.length} ${grow[0] + grow[1]}`);
 
 // for...of with break/continue and labels; iteration over a string.
@@ -94,11 +94,11 @@ print(chars);
 
 // The array and index of a compound assignment are evaluated once.
 let calls = 0;
-function at(i: i32): i32 {
+function at(i: number): number {
   calls++;
   return i;
 }
-const counts: i32[] = [0, 0];
+const counts: number[] = [0, 0];
 counts[at(1)] += 5;
 counts[at(1)]++;
 print(`counts ${counts[0]},${counts[1]} calls=${calls}`);

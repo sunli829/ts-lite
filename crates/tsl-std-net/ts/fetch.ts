@@ -761,7 +761,7 @@ export class Request {
    * Marks {@link bodyUsed} as `true`; calling any body reader method a second time throws
    * a `TypeError`. Use {@link clone} first if you need to read the body more than once.
    *
-   * @template T - Expected parsed JSON value type.
+   * @template T - Expected parsed JSON value type (`any` by default, as in TypeScript).
    * @returns A promise resolving to the parsed JSON value.
    * @throws {TypeError} If the body has already been consumed.
    * @throws {SyntaxError} If the body is not valid JSON.
@@ -965,7 +965,7 @@ export class Response {
    * Marks {@link bodyUsed} as `true`. Check `res.ok` before calling `json()` if non-2xx
    * responses may return plain-text or HTML error pages.
    *
-   * @template T - Expected parsed JSON value type.
+   * @template T - Expected parsed JSON value type (`any` by default, as in TypeScript).
    * @returns A promise resolving to the parsed JSON value.
    * @throws {TypeError} If the body has already been consumed.
    * @throws {SyntaxError} If the response body is not valid JSON.
@@ -1089,10 +1089,10 @@ interface WireFetchMeta {
 
 function unpackFetchResponse(packed: u8[]): Response {
   const mlen =
-    (i32(packed[0]) & 0xff) |
-    ((i32(packed[1]) & 0xff) << 8) |
-    ((i32(packed[2]) & 0xff) << 16) |
-    ((i32(packed[3]) & 0xff) << 24);
+    (f64(packed[0]) & 0xff) |
+    ((f64(packed[1]) & 0xff) << 8) |
+    ((f64(packed[2]) & 0xff) << 16) |
+    ((f64(packed[3]) & 0xff) << 24);
   const metaBuf = Buffer.fromBytes(packed.slice(4, 4 + mlen));
   const meta = JSON.parse<WireFetchMeta>(metaBuf.toString("utf8"));
   const bodyBytes = packed.slice(4 + mlen);
@@ -1179,11 +1179,11 @@ export async function fetch(
     throw signal.reason ?? new AbortError();
   }
 
-  let abortId: i32 = i32(0);
+  let abortId: number = 0;
   let onAbort: AbortListener | null = null;
   if (signal !== undefined) {
     abortId = fetchAbortCreate();
-    const capturedId: i32 = abortId;
+    const capturedId: number = abortId;
     onAbort = () => {
       fetchAbortTrigger(capturedId);
     };

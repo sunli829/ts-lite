@@ -1,0 +1,4 @@
+console.log: SYSTEM,LIGHT,DARK
+console.log: [ 'dark' ] true
+console.log: number,string
+console.log: false true 0

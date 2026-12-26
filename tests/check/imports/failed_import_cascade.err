@@ -1,0 +1,5 @@
+error[TSL2020]: cannot find module `nope-mod`
+ --> failed_import_cascade.ts:2:36
+  |
+2 | import { Foo, type Bar, baz } from "nope-mod";
+  |                                    ^^^^^^^^^^

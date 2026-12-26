@@ -1,0 +1,4 @@
+console.log: https://x/posts {"body":[{"id":1}]}
+console.log: https://x/posts {"error":"offline"}
+console.log: https://x/posts {"body":[{"id":1}]}
+console.log: live

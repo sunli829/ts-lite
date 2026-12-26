@@ -92,6 +92,9 @@ pub mod error_kind {
     pub const ERROR: u32 = 0;
     pub const TYPE_ERROR: u32 = 1;
     pub const RANGE_ERROR: u32 = 2;
+    /// Ends the program (`process.exit`); the message is the exit code in
+    /// decimal. TypeScript code cannot catch it.
+    pub const EXIT: u32 = 3;
 }
 
 /// Bit flags on [`TslFnDesc::flags`].

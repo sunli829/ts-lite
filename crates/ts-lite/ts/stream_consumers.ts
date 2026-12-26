@@ -43,7 +43,7 @@ import { Readable } from "stream";
 export function buffer(stream: Readable): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
-    stream.on("data", (chunk: any) => {
+    stream.on("data", (chunk: unknown) => {
       if (chunk instanceof Buffer) {
         chunks.push(chunk);
       } else {
@@ -101,12 +101,12 @@ export async function text(stream: Readable): Promise<string> {
  * import { json } from "stream/consumers";
  *
  * const src = Readable.from(['{"name":"ts-lite",', '"version":1}']);
- * const parsed = await json(src); // { name: "ts-lite", version: 1 }
+ * const parsed = await json<{ name: string; version: number }>(src);
  * ```
  */
-export async function json(stream: Readable): Promise<any> {
+export async function json<T = unknown>(stream: Readable): Promise<T> {
   const s = await text(stream);
-  return JSON.parse(s);
+  return JSON.parse<T>(s);
 }
 
 /** Default export bundling {@link buffer}, {@link text}, and {@link json}. */

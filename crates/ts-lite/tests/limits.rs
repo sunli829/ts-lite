@@ -18,8 +18,8 @@ fn configs(base: VmConfig) -> Vec<VmConfig> {
 
 const SRC: &str = r#"
 import { each } from "host:iter";
-export function forever(): i32 {
-  let i: i32 = 0;
+export function forever(): number {
+  let i: number = 0;
   try {
     while (true) {
       i++;
@@ -31,9 +31,9 @@ export function forever(): i32 {
   }
   return i;
 }
-function down(n: i32): i32 { return n == 0 ? 0 : 1 + down(n - 1); }
-export function work(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 1000; i++) { t += down(10); } return t; }
-export function hog(): i32 {
+function down(n: number): number { return n == 0 ? 0 : 1 + down(n - 1); }
+export function work(): number { let t: number = 0; for (let i: number = 0; i < 1000; i++) { t += down(10); } return t; }
+export function hog(): number {
   const keep: string[] = [];
   while (true) {
     keep.push("block " + keep.length + " ........................................");
@@ -42,7 +42,7 @@ export function hog(): i32 {
 }
 export function viaHost(): string {
   try {
-    each([1, 2], (x: i32): void => { while (true) {} });
+    each([1, 2], (x: number): void => { while (true) {} });
   } catch (e) {
     return "caught";
   }

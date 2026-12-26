@@ -1,0 +1,6 @@
+console.log: a,b
+console.log: 1
+console.log: true 3
+console.log: 3
+console.log: `missing` is declared but not provided by the host
+console.log: `new Ghost` is declared but not provided by the host

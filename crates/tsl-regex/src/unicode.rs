@@ -3,8 +3,10 @@
 
 use std::sync::OnceLock;
 
-use crate::ast::{CodePointSet, MAX_BMP, MAX_UNICODE};
-use crate::unicode_data as data;
+use crate::{
+    ast::{CodePointSet, MAX_BMP, MAX_UNICODE},
+    unicode_data as data,
+};
 
 /// ECMAScript `LineTerminator` code points: LF, CR, LS (U+2028), PS (U+2029).
 #[inline(always)]
@@ -191,7 +193,8 @@ fn legacy_canon_map() -> &'static [(u32, u32)] {
     MAP.get_or_init(|| build_canon_map(data::CASE_FOLD_LEGACY, false))
 }
 
-/// Resolves an ECMAScript `\p{...}` property expression (`name` or `key=value`).
+/// Resolves an ECMAScript `\p{...}` property expression (`name` or
+/// `key=value`).
 pub(crate) fn lookup_property(spec: &str) -> Option<CodePointSet> {
     if let Some((k, v)) = spec.split_once('=') {
         match k {

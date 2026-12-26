@@ -110,7 +110,7 @@ fn stmt(s: &mut ast::Stmt, name: &str, found: &mut bool) {
             }
         }
         // Their own `this`.
-        S::Function(_) | S::LocalClass { .. } | S::LocalGenericFn { .. } => {}
+        S::Function(_) | S::LocalClass { .. } | S::LocalGenericFn { .. } | S::LocalType { .. } => {}
         S::Break(_) | S::Continue(_) | S::Empty => {}
     }
 }
@@ -190,6 +190,7 @@ fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
         | E::As { expr: x, .. }
         | E::Satisfies { expr: x, .. }
         | E::ConstAssert(x)
+        | E::Jsx(x, _)
         | E::Unary { expr: x, .. }
         | E::Update { target: x, .. }
         | E::Member { object: x, .. }
@@ -211,6 +212,7 @@ fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
                 ast::ObjEntry::Computed(k, v) => vec![k, v],
             })
             .collect(),
+        E::Mapped { source, value, .. } => vec![&mut **source, &mut **value],
         E::New { args, .. } => args.iter_mut().collect(),
         _ => Vec::new(),
     }

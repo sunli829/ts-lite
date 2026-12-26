@@ -4,44 +4,44 @@ error[TSL2010]: type `User` has no property `nope`
 5 | type A = Pick<User, "nope">;
   |          ^^^^
 
-error[TSL2001]: property `a` has different types in this intersection
+error[TSL2010]: type `User` has no property `missing`
  --> type_ops.ts:6:10
   |
-6 | type B = { a: number } & { a: string };
-  |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-error[TSL2010]: type `User` has no property `missing`
- --> type_ops.ts:7:10
-  |
-7 | type C = User["missing"];
+6 | type C = User["missing"];
   |          ^^^^^^^^^^^^^^^
 
+error[TSL2001]: expected `1`, found `2`
+ --> type_ops.ts:9:25
+  |
+9 |   let x: typeof local = 2;
+  |                         ^
+
 error[TSL2010]: type `[number, string]` has no property `2`
-  --> type_ops.ts:13:15
+  --> type_ops.ts:12:15
    |
-13 | const bad = t[2];
+12 | const bad = t[2];
    |               ^
 
 error[TSL0900]: tuple pattern has more elements than the tuple
-  --> type_ops.ts:14:7
+  --> type_ops.ts:13:7
    |
-14 | const [p, q, r] = t;
+13 | const [p, q, r] = t;
    |       ^^^^^^^^^
 
 error[TSL0900]: the keys of a mapped type must be `keyof T` or string literals
-  --> type_ops.ts:15:10
+  --> type_ops.ts:14:10
    |
-15 | type D = { [K in string]: number };
+14 | type D = { [K in string]: number };
    |          ^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error[TSL2010]: type `Circle` has no property `side`
-  --> type_ops.ts:25:37
+  --> type_ops.ts:24:37
    |
-25 |   if (s.kind === "circle") return s.side;
+24 |   if (s.kind === "circle") return s.side;
    |                                     ^^^^
 
 error[TSL2010]: type `Square` has no property `r`
-  --> type_ops.ts:26:12
+  --> type_ops.ts:25:12
    |
-26 |   return s.r;
+25 |   return s.r;
    |            ^

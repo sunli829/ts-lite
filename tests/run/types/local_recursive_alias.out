@@ -1,0 +1,4 @@
+console.log: 0 doc -
+console.log: 1 p hi
+console.log: 1 p -
+console.log: 2 t x

@@ -181,3 +181,24 @@ interface AsyncDisposable {
 function Symbol(description?: string): __symbol {
   return new __symbol(description);
 }
+
+/**
+ * The well-known symbols and the registry functions of {@link Symbol}
+ * (`Symbol.for` is `__symbol.for`: `for` cannot name a namespace member).
+ */
+namespace Symbol {
+  /** The method that returns an object's default iterator. */
+  export const iterator: __symbol = __symbol.iterator;
+  /** The method that returns an object's default async iterator. */
+  export const asyncIterator: __symbol = __symbol.asyncIterator;
+  /** The method `using` calls to release a resource. */
+  export const dispose: __symbol = __symbol.dispose;
+  /** The method `await using` calls to release a resource. */
+  export const asyncDispose: __symbol = __symbol.asyncDispose;
+  /** The property that names an object's type for `toString`. */
+  export const toStringTag: __symbol = __symbol.toStringTag;
+  /** The key of a symbol from {@link Symbol.for}, else `undefined`. */
+  export function keyFor(sym: __symbol): string | undefined {
+    return __symbol.keyFor(sym);
+  }
+}

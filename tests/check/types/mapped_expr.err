@@ -1,0 +1,17 @@
+error[TSL2001]: a mapped expression needs an object, tuple or array, not a value of type `number`
+ --> mapped_expr.ts:3:25
+  |
+3 | const a = { [P in keyof n]: 1 };
+  |                         ^
+
+error[TSL0900]: an `as` clause cannot rename the keys of an array
+ --> mapped_expr.ts:5:11
+  |
+5 | const b = { [P in keyof arr as `k${P}`]: arr[P] };
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[TSL0900]: the source of a mapped expression must be a variable
+ --> mapped_expr.ts:9:25
+  |
+9 | const c = { [P in keyof f()]: 1 };
+  |                         ^^^

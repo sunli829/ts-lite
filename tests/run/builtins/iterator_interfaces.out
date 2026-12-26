@@ -1,0 +1,14 @@
+console.log: 2 1 true
+console.log: 3,2,1
+console.log: 7,8
+console.log: ii 7
+console.log: ii 8
+console.log: 0a,1b 0,1 5,6
+console.log: 0 p
+console.log: 1 q
+console.log: 499500 2,3
+console.log: 3
+console.log: 1
+console.log: aii 1
+console.log: 6 3 5
+console.log: aii 2

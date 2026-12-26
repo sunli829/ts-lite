@@ -6,7 +6,7 @@
 
 use tsl_diagnostics::{FileId, Span};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Module {
     pub file: FileId,
     pub items: Vec<Item>,
@@ -15,13 +15,74 @@ pub struct Module {
     /// statement item inside one, its item index and namespace.
     pub namespaces: Vec<String>,
     pub stmt_ns: Vec<(usize, String)>,
+    /// The qualified names of the values a namespace exports (`N.f` for
+    /// `namespace N { export function f() {} }`, nested namespaces too).
+    pub ns_exports: Vec<String>,
     /// `export default name`: namespace (empty at the top level), name.
     pub default_exports: Vec<(String, String)>,
     /// The files of the prelude (set by the driver).
     pub prelude_files: Vec<FileId>,
-    /// Virtual TypeScript modules loaded by the driver: `(internal_ns, logical_name)`.
-    /// Used by the type checker to enforce private native module visibility.
+    /// The global declaration files (a project's `files`): a module's own
+    /// top-level declarations hide theirs.
+    pub global_files: Vec<FileId>,
+    /// Virtual TypeScript modules loaded by the driver: `(internal_ns,
+    /// logical_name)`. Used by the type checker to enforce private native
+    /// module visibility.
     pub virtual_modules: Vec<(String, String)>,
+    /// Ambient modules (`declare module "name" { ... }`): the module name
+    /// (a pattern with one `*` for wildcard modules) and the namespace its
+    /// declarations are in. The driver resolves imports of the name to it.
+    pub ambient_modules: Vec<(String, String)>,
+    /// Module augmentations (`declare module "name" { ... }` in a module
+    /// file): the module name and the namespace the declarations are in.
+    /// The driver gives their interfaces to the module (see
+    /// `Item::Interface`; they merge with its declarations).
+    pub augmentations: Vec<(String, String)>,
+    /// Functions a syntax transform made that stand for an expression of
+    /// the source (nsh's JSX props as getters), by span: they keep the
+    /// narrowing of the code around them (`c.icon ? <Icon name={c.icon} />
+    /// : null` narrows `c.icon` in the getter, as tsc reads the source).
+    pub narrowing_fns: Vec<Span>,
+}
+
+impl Module {
+    /// A module of `file` without declarations.
+    pub fn empty(file: FileId) -> Module {
+        Module {
+            file,
+            ..Module::default()
+        }
+    }
+
+    /// The namespace of an imported file's declarations (`#mK`), if it is
+    /// one: its top-level names are `#mK.name`.
+    pub fn module_ns(&self) -> Option<&str> {
+        self.namespaces
+            .first()
+            .map(String::as_str)
+            .filter(|n| n.starts_with("#m") && !n.contains('.'))
+    }
+
+    /// Puts the items of `other` (parsed in the same namespace, as with
+    /// `parse_in(file, text, module_ns)`) before this module's.
+    pub fn prepend(&mut self, other: Module) {
+        let n = other.items.len();
+        for (i, _) in &mut self.stmt_ns {
+            *i += n;
+        }
+        let mut stmt_ns = other.stmt_ns;
+        stmt_ns.append(&mut self.stmt_ns);
+        self.stmt_ns = stmt_ns;
+        let mut items = other.items;
+        items.append(&mut self.items);
+        self.items = items;
+        for ns in other.namespaces {
+            if !self.namespaces.contains(&ns) {
+                self.namespaces.push(ns);
+            }
+        }
+        self.ns_exports.extend(other.ns_exports);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,10 +199,35 @@ pub struct ExportName {
     pub exported: Ident,
 }
 
+/// The prefix of a name in synthesized code that refers to a top-level
+/// prelude declaration whatever user code declares (see [`Ident::prelude`]).
+pub const PRELUDE_REF: &str = "#prelude.";
+
+/// The hidden property holding the function of a function with properties
+/// (a type with a call signature and other members, or a function type
+/// intersected with an object type).
+pub const CALL_MEMBER: &str = "#call";
+
+/// The type of `let x!: T;` (a definite assignment assertion): `#definite<T>`,
+/// `T` (a local variable holds `T | undefined`, checked when read before an
+/// assignment is known).
+pub const DEFINITE_TYPE: &str = "#definite";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ident {
     pub name: String,
     pub span: Span,
+}
+
+impl Ident {
+    /// An identifier for the prelude's top-level declaration `name`, for
+    /// code the compiler synthesizes (user code may shadow `name`).
+    pub fn prelude(name: &str, span: Span) -> Ident {
+        Ident {
+            name: format!("{PRELUDE_REF}{name}"),
+            span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +246,24 @@ pub struct FnDecl {
     pub generator: bool,
     /// `async function`: `ret` is `Promise<T>`.
     pub is_async: bool,
+    /// The last parameter is a rest parameter `...xs` used only as `for
+    /// (... of xs)` (at least once) and `xs.length`, not assigned, shadowed
+    /// or referenced from a nested function: a call with a fixed number of
+    /// arguments may use a version with one parameter per argument and the
+    /// loops unrolled (see `tsl_types` `restspec`).
+    pub rest_unrollable: bool,
+    /// A function of a native module declared in the prelude (`declare
+    /// module "native:m" { export function f<T>(x: T): T; }`): the module
+    /// and the exported name. It has no body; calls are the module's
+    /// primitive, with the types written here. The function is named
+    /// `native:m#f`.
+    pub native: Option<(String, String)>,
+    /// A method given to a built-in type by `X.prototype.m = function (this:
+    /// T, ...) { ... };` at the top level: `X` and `m`. Parameter 0 is the
+    /// receiver, named `#this` (`this` in the body reads it); calls
+    /// `x.m(...)` on a value of the type `X` denotes call this function,
+    /// named `X#prototype#m`.
+    pub proto: Option<(String, String)>,
     pub span: Span,
 }
 
@@ -179,6 +283,10 @@ pub struct InterfaceDecl {
     /// Base interfaces and their type arguments.
     pub extends: Vec<(Ident, Vec<TypeExpr>)>,
     pub members: Vec<MemberSig>,
+    /// The value type of a string index signature declared with other
+    /// members in a declaration file (`[key: string]: unknown`): the type
+    /// of the properties it does not declare, read by name.
+    pub index: Option<TypeExpr>,
     pub span: Span,
 }
 
@@ -276,6 +384,9 @@ pub struct MethodDecl {
     pub generator: bool,
     /// `async m()`: `ret` is `Promise<T>`.
     pub is_async: bool,
+    /// The decorator expressions (`@d(...)`), in source order. Only the
+    /// prelude's `@operator(...)` is accepted (checked by the checker).
+    pub decorators: Vec<Expr>,
     pub span: Span,
 }
 
@@ -319,6 +430,8 @@ pub enum TypeExpr {
     Named(Ident),
     /// `T[]`
     Array(Box<TypeExpr>, Span),
+    /// `readonly T[]` (the element type)
+    ReadonlyArray(Box<TypeExpr>, Span),
     /// `Name<A, B>`
     Generic {
         name: Ident,
@@ -329,6 +442,8 @@ pub enum TypeExpr {
     Object(Vec<MemberSig>, Span),
     /// `A | B`
     Union(Vec<TypeExpr>, Span),
+    /// `A & B`.
+    Intersection(Vec<TypeExpr>, Span),
     /// `(a: A, b: B) => R` or `<T>(a: T) => R` (optional parameters have type
     /// `T | undefined`; with `rest`, the last parameter is a rest parameter).
     Func {
@@ -353,8 +468,6 @@ pub enum TypeExpr {
     },
     /// `[A, B?, ...C]`
     Tuple(Vec<TupleElem>, Span),
-    /// `A & B`
-    Intersection(Vec<TypeExpr>, Span),
     /// `keyof T`
     KeyOf(Box<TypeExpr>, Span),
     /// `typeof name` (a dotted name).
@@ -446,7 +559,6 @@ impl TypeExpr {
             | TypeExpr::Literal(_, span)
             | TypeExpr::Internal(_, span)
             | TypeExpr::Tuple(_, span)
-            | TypeExpr::Intersection(_, span)
             | TypeExpr::KeyOf(_, span)
             | TypeExpr::Index { span, .. }
             | TypeExpr::Conditional { span, .. }
@@ -455,18 +567,75 @@ impl TypeExpr {
             | TypeExpr::Infer { span, .. } => *span,
             TypeExpr::Predicate(p) => p.span,
             TypeExpr::Array(_, span)
+            | TypeExpr::ReadonlyArray(_, span)
             | TypeExpr::Generic { span, .. }
             | TypeExpr::Object(_, span)
             | TypeExpr::Func { span, .. }
             | TypeExpr::Ctor { span, .. }
-            | TypeExpr::Union(_, span) => *span,
+            | TypeExpr::Union(_, span)
+            | TypeExpr::Intersection(_, span) => *span,
         }
+    }
+}
+
+/// The statements of a block, shared by the clones of what they are in (the
+/// checker clones a generic class or function for each instance): changing
+/// them copies them first.
+#[derive(Clone, PartialEq, Default)]
+pub struct Stmts(std::sync::Arc<Vec<Stmt>>);
+
+impl std::fmt::Debug for Stmts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<Vec<Stmt>> for Stmts {
+    fn from(stmts: Vec<Stmt>) -> Self {
+        Self(stmts.into())
+    }
+}
+
+impl std::ops::Deref for Stmts {
+    type Target = Vec<Stmt>;
+    fn deref(&self) -> &Vec<Stmt> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Stmts {
+    fn deref_mut(&mut self) -> &mut Vec<Stmt> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl IntoIterator for Stmts {
+    type Item = Stmt;
+    type IntoIter = std::vec::IntoIter<Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Stmts {
+    type Item = &'a Stmt;
+    type IntoIter = std::slice::Iter<'a, Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Stmts {
+    type Item = &'a mut Stmt;
+    type IntoIter = std::slice::IterMut<'a, Stmt>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
-    pub stmts: Vec<Stmt>,
+    pub stmts: Stmts,
     pub span: Span,
 }
 
@@ -573,6 +742,12 @@ pub enum StmtKind {
         name: Ident,
         qualified: String,
     },
+    /// A type alias declared inside a block or function: hoisted to a module
+    /// item named `qualified`, visible here as `name`.
+    LocalType {
+        name: Ident,
+        qualified: String,
+    },
     Throw(Expr),
     Try {
         body: Block,
@@ -586,7 +761,8 @@ pub enum StmtKind {
         ty: Option<TypeExpr>,
         init: Expr,
     },
-    /// `using x = init` or `await using x = init` (TS 5.2 explicit resource management).
+    /// `using x = init` or `await using x = init` (TS 5.2 explicit resource
+    /// management).
     Using {
         name: Ident,
         ty: Option<TypeExpr>,
@@ -788,6 +964,15 @@ pub enum ExprKind {
     },
     /// `expr as const`
     ConstAssert(Box<Expr>),
+    /// A JSX element or fragment: the call of the component with its props
+    /// (or the array of a fragment's children), whose value is converted to
+    /// the JSX element type given (`JSX.Element`). (What the default JSX
+    /// transform makes of a [`ExprKind::JsxElement`].)
+    Jsx(Box<Expr>, TypeExpr),
+    /// A JSX element or fragment as written. A [`crate::SyntaxTransform`]
+    /// of the embedder may compile it; the ones left become
+    /// [`ExprKind::Jsx`] (tsc's rules for function components).
+    JsxElement(Box<JsxElement>),
     /// `await promise`
     Await(Box<Expr>),
     /// `123n`: the value in decimal.
@@ -875,6 +1060,13 @@ pub enum ExprKind {
     Object(Vec<(Ident, Expr)>),
     /// `{ [keyExpr]: val, a: 1, ...other }` (object literal with computed keys)
     ObjectComputed(Vec<ObjEntry>),
+    /// `{ [P in keyof x as N]: e }`: a value-level mapped expression.
+    Mapped {
+        param: Ident,
+        source: Box<Expr>,
+        as_name: Option<TypeExpr>,
+        value: Box<Expr>,
+    },
     This,
     /// `super`, as the callee of `super(...)` or the object of
     /// `super.method(...)`.
@@ -906,6 +1098,61 @@ pub enum ExprKind {
     },
     /// An arrow function or function expression.
     Lambda(Box<Lambda>),
+}
+
+/// A JSX element (`<C a={x}>...</C>`) or fragment (`<>...</>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsxElement {
+    /// The tag; `None` for a fragment.
+    pub name: Option<JsxName>,
+    /// `<C<T> ...>`
+    pub type_args: Vec<TypeExpr>,
+    pub attrs: Vec<JsxAttr>,
+    pub children: Vec<JsxChild>,
+    /// The JSX element type (`JSX.Element` of the JSX import source's
+    /// `jsx-runtime` module, else the global `JSX` namespace's).
+    pub elem_ty: TypeExpr,
+    pub span: Span,
+}
+
+/// The tag of a JSX element.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsxName {
+    /// `<C>` or `<div>` (lower-case: an intrinsic element).
+    Ident(Ident),
+    /// `<ns.C>`, `<this.C>`: the expression naming the component.
+    Member(Box<Expr>),
+    /// `<this>`
+    This(Span),
+    /// `<svg:rect>`, as `svg:rect`.
+    Namespaced(Ident),
+}
+
+/// An attribute of a JSX element.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsxAttr {
+    /// `a={x}`, `a="s"` (a string), `a=<E />`, or `a` (`value` is `None`,
+    /// meaning `true`). A namespaced name is written `ns:a`.
+    Named {
+        name: Ident,
+        value: Option<Expr>,
+        span: Span,
+    },
+    /// `{...props}`
+    Spread(Expr),
+}
+
+/// A child of a JSX element or fragment.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsxChild {
+    /// Text as written (entities not decoded, whitespace kept; see
+    /// [`crate::jsx_text`] for its value).
+    Text { raw: String, span: Span },
+    /// `{expr}` (empty ones are left out), or a nested element or
+    /// fragment ([`ExprKind::JsxElement`]).
+    Expr(Expr),
+    /// `{...items}`
+    Spread(Expr),
 }
 
 /// `catch (param: Type) { body }`

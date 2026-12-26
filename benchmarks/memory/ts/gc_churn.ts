@@ -6,14 +6,14 @@ class Node {
   ) {}
 }
 
-function makeTree(depth: i32): Node {
+function makeTree(depth: number): Node {
   if (depth == 0) {
     return new Node(null, null);
   }
   return new Node(makeTree(depth - 1), makeTree(depth - 1));
 }
 
-function countNodes(n: Node): i32 {
+function countNodes(n: Node): number {
   const l = n.left;
   const r = n.right;
   if (l !== null && r !== null) {
@@ -23,9 +23,9 @@ function countNodes(n: Node): i32 {
 }
 
 const longLived = makeTree(14);
-let total: i64 = 0;
-for (let round: i32 = 0; round < 200; round++) {
-  total += i64(countNodes(makeTree(13)));
+let total: number = 0;
+for (let round: number = 0; round < 200; round++) {
+  total += (countNodes(makeTree(13)));
 }
-total += i64(countNodes(longLived));
+total += (countNodes(longLived));
 print(`${total}`);

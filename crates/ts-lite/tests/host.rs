@@ -58,9 +58,9 @@ import {
 } from "host:types";
 export function run(): string {
   let out = "";
-  out += addF64(0.5, 0.25) + " " + addF32(f32(1.5), f32(2)) + " ";
-  out += addI32(i32(2147483647), 1) + " " + addI64(i64(1) << i64(40), i64(1)) + " ";
-  out += incU8(u8(255)) + " " + not(false) + " " + shout("hi") + "\n";
+  out += addF64(0.5, 0.25) + " " + addF32(1.5, 2) + " ";
+  out += addI32(2147483647, 1) + " " + addI64(2 ** 40, 1) + " ";
+  out += incU8(255) + " " + not(false) + " " + shout("hi") + "\n";
   const h = half(10);
   const n = half(3);
   out += (h === null ? "null" : "" + h) + " " + (n === null ? "null" : "" + n) + " ";
@@ -121,7 +121,7 @@ export function safe(s: string): string {
     return e.name + ": " + e.message;
   }
 }
-export function range(x: i32): string {
+export function range(x: number): string {
   try {
     check(x);
     return "fine";
@@ -132,8 +132,8 @@ export function range(x: i32): string {
     return "other";
   }
 }
-export function crash(): i32 { return boom(1) + 1; }
-export function unchecked(s: string): i32 { return parse(s) * 2; }
+export function crash(): number { return boom(1) + 1; }
+export function unchecked(s: string): number { return parse(s) * 2; }
 "#;
     for config in configs() {
         let mut vm = Vm::with_config(config);
@@ -168,7 +168,7 @@ struct Counter(i32);
 fn host_functions_reach_host_data() {
     let src = r#"
 import { bump, label } from "host:state";
-export function twice(): i32 { bump(1); return bump(10); }
+export function twice(): number { bump(1); return bump(10); }
 export function show(): string { return label(); }
 "#;
     for config in configs() {
@@ -237,8 +237,8 @@ fn imports_are_checked() {
 fn imported_functions_are_values() {
     let src = r#"
 import { add } from "host:ops";
-function apply(f: (a: i32, b: i32) => i32): i32 { return f(20, 22); }
-export function run(): i32 { return apply(add); }
+function apply(f: (a: number, b: number) => number): number { return f(20, 22); }
+export function run(): number { return apply(add); }
 "#;
     for config in configs() {
         let mut vm = Vm::with_config(config);
@@ -256,7 +256,7 @@ fn host_namespace_and_default_imports() {
     let src = r#"
 import * as ops from "host:ops";
 import defOps from "host:ops";
-export function run(): i32 {
+export function run(): number {
     const b: ops.Boxed = new ops.Boxed(10);
     const c: defOps.Boxed = new defOps.Boxed(20);
     return ops.add(b.get(), c.get()) + defOps.add(5, 7);

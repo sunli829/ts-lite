@@ -1,0 +1,23 @@
+console.log: undefined undefined true NaN
+console.log: undefined undefined f true true
+console.log: undefined true undefined undefined 
+console.log: undefined true dflt
+console.log: Cannot read properties of undefined (reading 'length')
+console.log: undefined
+console.log: 3
+console.log: null
+console.log: undefined
+console.log: undefined 2
+console.log: 4 undefined [ 1 ]
+console.log: undefined
+console.log: fx is not a function
+console.log: 0 none
+console.log: 1 none
+console.log: 2 5
+console.log: 4 1,,,4 undefined true
+console.log: 2 undefined ,true
+console.log: 1
+console.log: undefined
+console.log: undefined
+console.log: 4
+console.log: [1,null,null,4] [null,true]

@@ -3,38 +3,68 @@
 //! metadata (field names and kinds).
 
 use tsl_bytecode::Program;
-use tsl_mir::{ElemKind, JsonType, PrimKind};
+use tsl_mir::{ClassKind, ElemKind, PrimKind, TypeDesc};
 use tsl_runtime::{
-    array_get, array_len, array_prim, dict_get, num, str_ref, ErrorKind, Heap, Intrinsic, Raw,
-    RuntimeError, StrBuilder, Units, ValueKind, NULL, PRIM_REF,
+    array_get, array_len, array_prim, num, str_ref, ErrorKind, Heap, Intrinsic, Raw, RuntimeError,
+    StrBuilder, Units, ValueKind, NULL, PRIM_REF,
 };
 
 use crate::field;
-
-fn syntax_error(message: String) -> RuntimeError {
-    let mut e = RuntimeError::new(ErrorKind::Error, message);
-    e.name = "SyntaxError".into();
-    e
-}
+use crate::read::{own_fields, Own};
 
 /// A string as a JSON string literal; unpaired surrogates are escaped.
 fn quote(s: Units<'_>, out: &mut String) {
+    if let Units::One(b) = s {
+        if let Some(text) = plain(b) {
+            out.push('"');
+            out.push_str(text);
+            out.push('"');
+            return;
+        }
+    }
     out.push('"');
     for c in char::decode_utf16(s.iter()) {
         match c {
-            Ok('"') => out.push_str("\\\""),
-            Ok('\\') => out.push_str("\\\\"),
-            Ok('\n') => out.push_str("\\n"),
-            Ok('\r') => out.push_str("\\r"),
-            Ok('\t') => out.push_str("\\t"),
-            Ok('\u{8}') => out.push_str("\\b"),
-            Ok('\u{c}') => out.push_str("\\f"),
-            Ok(c) if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            Ok(c) => out.push(c),
+            Ok(c) => escaped(c, out),
             Err(e) => out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate())),
         }
     }
     out.push('"');
+}
+
+/// `quote` of a property name.
+fn quote_str(s: &str, out: &mut String) {
+    out.push('"');
+    match plain(s.as_bytes()) {
+        Some(text) => out.push_str(text),
+        None => s.chars().for_each(|c| escaped(c, out)),
+    }
+    out.push('"');
+}
+
+/// `b` as text, if it is ASCII that needs no escapes.
+fn plain(b: &[u8]) -> Option<&str> {
+    if b.iter()
+        .all(|c| (0x20..0x7f).contains(c) && !matches!(c, b'"' | b'\\'))
+    {
+        std::str::from_utf8(b).ok()
+    } else {
+        None
+    }
+}
+
+fn escaped(c: char, out: &mut String) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+        c => out.push(c),
+    }
 }
 
 fn number(x: f64, out: &mut String) {
@@ -53,12 +83,16 @@ fn prim(k: u8, raw: Raw, out: &mut String) {
         2 => number(raw as u32 as i32 as f64, out),
         3 => number(raw as i64 as f64, out),
         4 => number((raw as u8) as f64, out),
-        _ => out.push_str(if raw & 1 != 0 { "true" } else { "false" }),
+        _ => out.push_str(match raw as u8 {
+            0 => "false",
+            1 => "true",
+            _ => "null",
+        }),
     }
 }
 
 struct Writer<'a> {
-    heap: &'a mut Heap,
+    heap: &'a Heap,
     prog: &'a Program,
     first_class: u32,
     indent: String,
@@ -90,6 +124,21 @@ impl Writer<'_> {
         depth: usize,
         out: &mut String,
     ) -> Result<bool, RuntimeError> {
+        // (`undefined` in a `number` or `boolean` slot: no JSON form, as
+        // the value `undefined`; `null` there is `null`.)
+        match (elem, raw) {
+            (ElemKind::F64, tsl_runtime::UNDEFINED_F64) => return Ok(false),
+            (ElemKind::F64, tsl_runtime::NULL_F64) => {
+                out.push_str("null");
+                return Ok(true);
+            }
+            (ElemKind::Bool, r) if r & 0xff == tsl_runtime::UNDEFINED_BOOL => return Ok(false),
+            (ElemKind::Bool, r) if r & 0xff == tsl_runtime::NULL_BOOL => {
+                out.push_str("null");
+                return Ok(true);
+            }
+            _ => {}
+        }
         let k = match elem {
             ElemKind::F64 => 0,
             ElemKind::F32 => 1,
@@ -122,7 +171,7 @@ impl Writer<'_> {
             match kind {
                 ValueKind::Undefined => return Ok(false),
                 ValueKind::Null => out.push_str("null"),
-                ValueKind::Str => quote(self.heap.units(raw), out),
+                ValueKind::Str => tsl_runtime::with_units(raw, |u| quote(u, out)),
                 ValueKind::Prim(k) => prim(k, field::<u64>(raw, 8), out),
                 ValueKind::Array => {
                     self.enter(raw)?;
@@ -151,135 +200,132 @@ impl Writer<'_> {
                     out.push(']');
                     self.stack.pop();
                 }
-                ValueKind::Object(t) => {
-                    let mut fields: Vec<(String, ElemKind, Raw)> = Vec::new();
-                    let mut tuple = false;
-                    if self.heap.is_dyn(raw) {
-                        let shape = tsl_runtime::dyn_shape(raw);
-                        let slots = tsl_runtime::dyn_slots(raw);
-                        let keys: Vec<String> = self.heap.shapes().keys(shape).to_vec();
-                        for (i, k) in keys.into_iter().enumerate() {
-                            fields.push((
-                                k,
-                                ElemKind::Ref,
-                                array_get(slots, i as i64).unwrap_or(0),
-                            ));
+                ValueKind::Object(_) => {
+                    let start = out.len();
+                    let heap = self.heap;
+                    let (prog, first_class) = (self.prog, self.first_class);
+                    let mut failed = None;
+                    // Written as an object, which is right for nearly all.
+                    self.enter(raw)?;
+                    out.push('{');
+                    let mut n = 0;
+                    let own = if let Some(allowed) = self.allowlist.take() {
+                        let mut fields: Vec<(String, ElemKind, Raw)> = Vec::new();
+                        let own = own_fields(heap, prog, first_class, raw, &mut |k, elem, v| {
+                            fields.push((k.to_owned(), elem, v));
+                        });
+                        let picked: Vec<_> = if own == Own::Tuple {
+                            fields.iter().collect()
+                        } else {
+                            allowed
+                                .iter()
+                                .filter_map(|ak| fields.iter().find(|(k, _, _)| k == ak))
+                                .collect()
+                        };
+                        self.allowlist = Some(allowed);
+                        for (k, elem, v) in picked {
+                            if failed.is_none() {
+                                failed = self
+                                    .member(own == Own::Tuple, &mut n, k, *elem, *v, depth, out)
+                                    .err();
+                            }
                         }
-                    } else if self.heap.is_dict(raw) {
-                        let keys = self.heap.dict_keys(raw);
-                        let vp = tsl_runtime::dict_value_prim(raw);
-                        for i in 0..array_len(keys) as i64 {
-                            let k = array_get(keys, i).unwrap_or(0);
-                            let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
-                            let k = str_ref(k).into_owned();
-                            let elem = match vp {
-                                0 => ElemKind::F64,
-                                1 => ElemKind::F32,
-                                2 => ElemKind::I32,
-                                3 => ElemKind::I64,
-                                4 => ElemKind::U8,
-                                5 => ElemKind::Bool,
-                                _ => ElemKind::Ref,
-                            };
-                            fields.push((k, elem, v));
-                        }
-                    } else if t >= self.first_class
-                        && ((t - self.first_class) as usize) < self.prog.classes.len()
-                    {
-                        let class = &self.prog.classes[(t - self.first_class) as usize];
-                        if class.name.starts_with("#class:") {
+                        own
+                    } else {
+                        let tuple = self.is_tuple(raw);
+                        own_fields(heap, prog, first_class, raw, &mut |k, elem, v| {
+                            if failed.is_none() {
+                                failed = self.member(tuple, &mut n, k, elem, v, depth, out).err();
+                            }
+                        })
+                    };
+                    self.stack.pop();
+                    if let Some(e) = failed {
+                        return Err(e);
+                    }
+                    match own {
+                        Own::Object | Own::Tuple => {}
+                        Own::Other => {
+                            out.truncate(start);
                             return Ok(false);
                         }
-                        // A tuple (type `[A, B]`, fields `0`, `1`, ...).
-                        tuple = class.name.starts_with('[');
-                        // A `RegExp` has no own enumerable properties.
-                        let fields_of = if class.name == "RegExp" {
-                            &[][..]
-                        } else {
-                            &class.fields[..]
-                        };
-                        for (name, off, elem, _) in fields_of {
-                            // ES private fields and hidden method fields.
-                            if tsl_bytecode::is_hidden_field(name) {
-                                continue;
-                            }
-                            let off = *off as u16;
-                            let v = if elem.is_ref() {
-                                tsl_runtime::read_ref_field(raw, off)
-                            } else {
-                                match elem.size() {
-                                    1 => field::<u8>(raw, off) as Raw,
-                                    4 => field::<u32>(raw, off) as Raw,
-                                    _ => field::<u64>(raw, off),
-                                }
-                            };
-                            fields.push((name.clone(), *elem, v));
-                        }
-                    } else {
-                        return Ok(false);
-                    }
-                    self.enter(raw)?;
-                    if tuple {
-                        fields.sort_by_key(|f| f.0.parse::<usize>().unwrap_or(usize::MAX));
-                        out.push('[');
-                        let n = fields.len();
-                        for (i, (_, elem, v)) in fields.into_iter().enumerate() {
-                            if i > 0 {
-                                out.push(',');
-                            }
-                            self.newline(depth + 1, out);
-                            // Values JSON leaves out are `null` in arrays.
-                            if !self.elem(elem, v, depth + 1, out)? {
-                                out.push_str("null");
-                            }
-                        }
-                        if n > 0 {
-                            self.newline(depth, out);
-                        }
-                        out.push(']');
-                        self.stack.pop();
-                        return Ok(true);
-                    }
-                    out.push('{');
-                    let mut first = true;
-                    let ordered: Vec<(String, ElemKind, Raw)> =
-                        if let Some(allowed) = &self.allowlist {
-                            let mut picked = Vec::new();
-                            for ak in allowed {
-                                if let Some(f) = fields.iter().find(|(k, _, _)| k == ak) {
-                                    picked.push(f.clone());
-                                }
-                            }
-                            picked
-                        } else {
-                            fields
-                        };
-                    for (k, elem, v) in ordered {
-                        let mark = out.len();
-                        if !first {
-                            out.push(',');
-                        }
-                        self.newline(depth + 1, out);
-                        quote(StrBuilder::from(k.as_str()).units(), out);
-                        out.push(':');
-                        if !self.indent.is_empty() {
-                            out.push(' ');
-                        }
-                        if self.elem(elem, v, depth + 1, out)? {
-                            first = false;
-                        } else {
-                            out.truncate(mark);
+                        Own::BigInt => {
+                            return Err(RuntimeError::new(
+                                ErrorKind::TypeError,
+                                "Do not know how to serialize a BigInt",
+                            ));
                         }
                     }
-                    if !first {
+                    if n > 0 {
                         self.newline(depth, out);
                     }
-                    out.push('}');
-                    self.stack.pop();
+                    if own == Own::Tuple {
+                        out.replace_range(start..start + 1, "[");
+                        out.push(']');
+                    } else {
+                        out.push('}');
+                    }
                 }
             }
             Ok(true)
         }
+    }
+
+    /// Whether `raw`, an object, is a tuple.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live object of the heap.
+    unsafe fn is_tuple(&self, raw: Raw) -> bool {
+        // SAFETY: guaranteed by the caller.
+        let ValueKind::Object(t) = (unsafe { self.heap.kind_of(raw) }) else {
+            return false;
+        };
+        t.checked_sub(self.first_class)
+            .and_then(|i| self.prog.classes.get(i as usize))
+            .is_some_and(|c| c.kind == ClassKind::Tuple)
+    }
+
+    /// Writes property `k` (an element of a tuple: without its name), after
+    /// the `n` before it. An object leaves out what has no JSON form; an
+    /// array has `null` there.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Writer::elem`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn member(
+        &mut self,
+        tuple: bool,
+        n: &mut usize,
+        k: &str,
+        elem: ElemKind,
+        v: Raw,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), RuntimeError> {
+        let mark = out.len();
+        if *n > 0 {
+            out.push(',');
+        }
+        self.newline(depth + 1, out);
+        if !tuple {
+            quote_str(k, out);
+            out.push(':');
+            if !self.indent.is_empty() {
+                out.push(' ');
+            }
+        }
+        // SAFETY: guaranteed by the caller.
+        if unsafe { self.elem(elem, v, depth + 1, out)? } {
+            *n += 1;
+        } else if tuple {
+            out.push_str("null");
+            *n += 1;
+        } else {
+            out.truncate(mark);
+        }
+        Ok(())
     }
 
     fn enter(&mut self, raw: Raw) -> Result<(), RuntimeError> {
@@ -319,7 +365,7 @@ impl Parser<'_, '_> {
     }
 
     fn fail<T>(&self) -> Result<T, RuntimeError> {
-        Err(syntax_error(match self.peek() {
+        Err(RuntimeError::syntax(match self.peek() {
             Some(c) => format!("Unexpected token '{c}' in JSON at position {}", self.i),
             None => "Unexpected end of JSON input".into(),
         }))
@@ -529,11 +575,11 @@ impl Parser<'_, '_> {
             }
             't' if self.rest_starts_with("true") => {
                 self.i += 4;
-                Ok(self.heap.alloc_prim(5, 1))
+                Ok(self.heap.alloc_prim(PrimKind::Bool.tag(), 1))
             }
             'f' if self.rest_starts_with("false") => {
                 self.i += 5;
-                Ok(self.heap.alloc_prim(5, 0))
+                Ok(self.heap.alloc_prim(PrimKind::Bool.tag(), 0))
             }
             'n' if self.rest_starts_with("null") => {
                 self.i += 4;
@@ -541,7 +587,7 @@ impl Parser<'_, '_> {
             }
             '-' | '0'..='9' => {
                 let x = self.number()?;
-                Ok(self.heap.alloc_prim(0, x.to_bits()))
+                Ok(self.heap.alloc_prim(PrimKind::F64.tag(), x.to_bits()))
             }
             _ => self.fail(),
         }
@@ -573,22 +619,71 @@ fn token_kind(c: Option<char>) -> &'static str {
     }
 }
 
-fn json_type_name(ty: &JsonType) -> String {
+fn type_name(types: &[TypeDesc], ty: &TypeDesc) -> String {
     match ty {
-        JsonType::Any => "any value".into(),
-        JsonType::Prim(PrimKind::Bool) => "a boolean".into(),
-        JsonType::Prim(_) => "a number".into(),
-        JsonType::Str => "a string".into(),
-        JsonType::OrNullish { inner, null, .. } => {
-            let inner = json_type_name(inner);
+        TypeDesc::Unknown => "any value".into(),
+        TypeDesc::Prim(PrimKind::Bool) => "a boolean".into(),
+        TypeDesc::Prim(_) => "a number".into(),
+        TypeDesc::Str => "a string".into(),
+        TypeDesc::StrIn(values) => {
+            let quoted: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
+            quoted.join(" or ")
+        }
+        TypeDesc::OrNullish { inner, null, .. } => {
+            let inner = type_name(types, &types[*inner as usize]);
             if *null {
                 format!("{inner} or null")
             } else {
                 inner
             }
         }
-        JsonType::Array { .. } => "an array".into(),
-        JsonType::Object { .. } | JsonType::Enclosing(_) => "an object".into(),
+        TypeDesc::Array { .. } => "an array".into(),
+        TypeDesc::Object { .. } | TypeDesc::Dict { .. } => "an object".into(),
+        TypeDesc::Union(members) => {
+            let mut names: Vec<String> = members
+                .iter()
+                .map(|m| type_name(types, &types[*m as usize]))
+                .collect();
+            names.dedup();
+            match names.split_last() {
+                Some((last, rest)) if !rest.is_empty() => {
+                    format!("{} or {last}", rest.join(", "))
+                }
+                _ => names.concat(),
+            }
+        }
+        TypeDesc::Other { name, .. } => format!("`{name}`"),
+    }
+}
+
+/// The first type reachable from `types[t]` that values cannot be parsed
+/// into (`TypeDesc::Other`): its name and why.
+fn unparsable(types: &[TypeDesc], t: u32) -> Option<(&str, &str)> {
+    let mut seen = vec![false; types.len()];
+    let mut stack = vec![t];
+    while let Some(t) = stack.pop() {
+        if std::mem::replace(&mut seen[t as usize], true) {
+            continue;
+        }
+        match &types[t as usize] {
+            TypeDesc::Other { name, why } => return Some((name, why)),
+            TypeDesc::OrNullish { inner, .. } => stack.push(*inner),
+            TypeDesc::Array { elem, .. } => stack.push(*elem),
+            TypeDesc::Dict { value, .. } => stack.push(*value),
+            TypeDesc::Union(members) => stack.extend(members),
+            TypeDesc::Object { fields, .. } => stack.extend(fields.iter().map(|f| f.1)),
+            TypeDesc::Unknown | TypeDesc::Prim(_) | TypeDesc::Str | TypeDesc::StrIn(_) => {}
+        }
+    }
+    None
+}
+
+/// Whether the result of intrinsic `op` with arguments `a` is a
+/// reference (a GC root at the safepoint after it).
+pub(crate) fn returns_ref(op: Intrinsic, prog: &Program, a: &[Raw]) -> bool {
+    match op {
+        Intrinsic::JsonParse => prog.types[a[1] as u32 as usize].is_ref(),
+        _ => op.returns_ref(),
     }
 }
 
@@ -597,8 +692,6 @@ fn json_type_name(ty: &JsonType) -> String {
 struct TypedParser<'a, 'h, 'p> {
     p: Parser<'a, 'h>,
     prog: &'p Program,
-    /// The object types being parsed, innermost last.
-    objects: Vec<&'p JsonType>,
     first_class: u32,
     /// After a type error, the property path to the value, innermost
     /// first (built as the error propagates).
@@ -608,12 +701,15 @@ struct TypedParser<'a, 'h, 'p> {
 }
 
 impl<'p> TypedParser<'_, '_, 'p> {
-    fn mismatch<T>(&mut self, ty: &JsonType) -> Result<T, RuntimeError> {
+    fn mismatch<T>(&mut self, ty: &TypeDesc) -> Result<T, RuntimeError> {
         let found = token_kind(self.p.peek());
         if found == "invalid JSON" {
             return self.p.fail();
         }
-        Err(self.type_error(format!("expected {}, got {found}", json_type_name(ty))))
+        Err(self.type_error(format!(
+            "expected {}, got {found}",
+            type_name(&self.prog.types, ty)
+        )))
     }
 
     fn type_error(&mut self, what: String) -> RuntimeError {
@@ -629,23 +725,35 @@ impl<'p> TypedParser<'_, '_, 'p> {
         e
     }
 
+    /// Parses a value of type `types[t]` as a union value (primitives
+    /// boxed).
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::value`].
+    unsafe fn union_member(&mut self, t: u32) -> Result<Raw, RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        let v = unsafe { self.value(t)? };
+        Ok(match &self.prog.types[t as usize] {
+            TypeDesc::Prim(k) => self.p.heap.alloc_prim(k.tag(), v),
+            _ => v,
+        })
+    }
+
     /// Parses a value of type `ty`: a raw primitive for primitive types,
     /// a reference otherwise.
     ///
     /// # Safety
     ///
     /// Class indices in `ty` must be classes of the program.
-    unsafe fn value(&mut self, ty: &'p JsonType) -> Result<Raw, RuntimeError> {
-        if let JsonType::Enclosing(n) = ty {
-            let t = self.objects[self.objects.len() - 1 - *n as usize];
-            // SAFETY: guaranteed by the caller.
-            return unsafe { self.value(t) };
-        }
+    unsafe fn value(&mut self, t: u32) -> Result<Raw, RuntimeError> {
+        let ty: &'p TypeDesc = &self.prog.types[t as usize];
         self.p.ws();
         let c = self.p.peek();
         match ty {
-            JsonType::Any => self.p.value(),
-            JsonType::Prim(PrimKind::Bool) => {
+            TypeDesc::Unknown => self.p.value(),
+            TypeDesc::Other { .. } => unreachable!("checked before parsing"),
+            TypeDesc::Prim(PrimKind::Bool) => {
                 if c == Some('t') && self.p.rest_starts_with("true") {
                     self.p.i += 4;
                     Ok(1)
@@ -656,15 +764,15 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     self.mismatch(ty)
                 }
             }
-            JsonType::Prim(k) => {
+            TypeDesc::Prim(k) => {
                 if matches!(c, Some('-' | '0'..='9')) {
                     let x = self.p.number()?;
-                    Ok(crate::dynamic::from_f64(prim_tag(*k), x))
+                    Ok(crate::dynamic::from_f64(k.tag(), x))
                 } else {
                     self.mismatch(ty)
                 }
             }
-            JsonType::Str => {
+            TypeDesc::Str => {
                 if c == Some('"') {
                     let s = self.p.string()?;
                     Ok(self.p.heap.alloc_built(&s))
@@ -672,20 +780,93 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     self.mismatch(ty)
                 }
             }
-            JsonType::OrNullish { inner, null, .. } => {
+            TypeDesc::StrIn(values) => {
+                if c != Some('"') {
+                    return self.mismatch(ty);
+                }
+                let s = self.p.string()?;
+                let text = s.units().to_string_lossy();
+                if !values.contains(&text) {
+                    return Err(self.type_error(format!(
+                        "expected {}, got {text:?}",
+                        type_name(&self.prog.types, ty)
+                    )));
+                }
+                Ok(self.p.heap.alloc_built(&s))
+            }
+            TypeDesc::OrNullish { inner, null, .. } => {
                 if *null && c == Some('n') && self.p.rest_starts_with("null") {
                     self.p.i += 4;
                     return Ok(NULL);
                 }
                 // SAFETY: guaranteed by the caller.
-                let v = unsafe { self.value(inner)? };
-                Ok(match &**inner {
-                    // Primitives in unions are boxed.
-                    JsonType::Prim(k) => self.p.heap.alloc_prim(prim_tag(*k), v),
-                    _ => v,
-                })
+                unsafe { self.union_member(*inner) }
             }
-            JsonType::Array { elem, kind } => {
+            TypeDesc::Union(members) => {
+                let types = &self.prog.types;
+                let fits = |m: &&u32| match (&types[**m as usize], c) {
+                    (TypeDesc::Prim(PrimKind::Bool), Some('t' | 'f')) => true,
+                    (TypeDesc::Prim(k), Some('-' | '0'..='9')) => *k != PrimKind::Bool,
+                    (TypeDesc::Str | TypeDesc::StrIn(_), Some('"')) => true,
+                    (TypeDesc::Array { .. }, Some('[')) => true,
+                    (TypeDesc::Object { .. } | TypeDesc::Dict { .. }, Some('{')) => true,
+                    (TypeDesc::Unknown, _) => true,
+                    _ => false,
+                };
+                match members.iter().find(fits) {
+                    // SAFETY: guaranteed by the caller.
+                    Some(m) => unsafe { self.union_member(*m) },
+                    None => self.mismatch(ty),
+                }
+            }
+            TypeDesc::Dict { value, kind } => {
+                if c != Some('{') {
+                    return self.mismatch(ty);
+                }
+                self.p.i += 1;
+                let mut keys: Vec<Raw> = Vec::new();
+                let mut values: Vec<Raw> = Vec::new();
+                self.p.ws();
+                if self.p.peek() == Some('}') {
+                    self.p.i += 1;
+                } else {
+                    loop {
+                        self.p.ws();
+                        if self.p.peek() != Some('"') {
+                            return self.p.fail();
+                        }
+                        let key = self.p.string()?;
+                        self.p.eat(':')?;
+                        // SAFETY: guaranteed by the caller.
+                        let v = unsafe { self.value(*value) };
+                        values.push(v.map_err(|e| {
+                            self.at(e, || format!(".{}", key.units().to_string_lossy()))
+                        })?);
+                        keys.push(self.p.heap.alloc_built(&key));
+                        self.p.ws();
+                        match self.p.peek() {
+                            Some(',') => self.p.i += 1,
+                            Some('}') => {
+                                self.p.i += 1;
+                                break;
+                            }
+                            _ => return self.p.fail(),
+                        }
+                    }
+                }
+                let layout = tsl_runtime::ElemLayout {
+                    size: kind.size(),
+                    is_ref: kind.is_ref(),
+                    prim: kind.prim_tag(),
+                };
+                Ok(crate::dynamic::dict_new(
+                    self.p.heap,
+                    layout,
+                    &keys,
+                    &values,
+                ))
+            }
+            TypeDesc::Array { elem, kind } => {
                 if c != Some('[') {
                     return self.mismatch(ty);
                 }
@@ -697,7 +878,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 } else {
                     loop {
                         // SAFETY: guaranteed by the caller.
-                        let v = unsafe { self.value(elem) };
+                        let v = unsafe { self.value(*elem) };
                         let n = items.len();
                         items.push(v.map_err(|e| self.at(e, || format!("[{n}]")))?);
                         self.p.ws();
@@ -723,22 +904,72 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 }
                 Ok(arr)
             }
-            JsonType::Enclosing(_) => unreachable!("resolved above"),
-            JsonType::Object { class, fields } => {
-                if c != Some('{') {
-                    return self.mismatch(ty);
-                }
+            // A tuple stored as an object, from an array: its elements in
+            // order (a missing one `undefined`, extra ones ignored).
+            TypeDesc::Object { class, fields }
+                if c == Some('[')
+                    && self.prog.classes[*class as usize].kind == ClassKind::Tuple =>
+            {
                 self.p.i += 1;
-                self.objects.push(ty);
                 let meta = &self.prog.classes[*class as usize];
                 let obj = self
                     .p
                     .heap
                     .alloc_object(tsl_runtime::GcTypeId(self.first_class + class), meta.size);
-                // Bit `f` of `seen` (or `seen_more[f]` past 64 properties):
-                // property `f` was present.
-                let mut seen = 0u64;
-                let mut seen_more = vec![false; fields.len().saturating_sub(64)];
+                // SAFETY: a new object of the class.
+                unsafe { crate::init_fields(obj, &meta.init) };
+                self.p.ws();
+                if self.p.peek() == Some(']') {
+                    self.p.i += 1;
+                    return Ok(obj);
+                }
+                let mut n = 0usize;
+                loop {
+                    let name = n.to_string();
+                    match fields.iter().find(|(f, _)| *f == name) {
+                        Some((_, fty)) => {
+                            // SAFETY: guaranteed by the caller.
+                            let v = unsafe { self.value(*fty) };
+                            let v = v.map_err(|e| self.at(e, || format!("[{n}]")))?;
+                            let (_, off, ek, _) = meta
+                                .fields
+                                .iter()
+                                .find(|m| m.0 == name)
+                                .expect("tuple field");
+                            // SAFETY: the offset is inside the object.
+                            unsafe { write_field(obj, *off, *ek, v) };
+                        }
+                        None => {
+                            self.p.value()?;
+                        }
+                    }
+                    n += 1;
+                    self.p.ws();
+                    match self.p.peek() {
+                        Some(',') => self.p.i += 1,
+                        Some(']') => {
+                            self.p.i += 1;
+                            break;
+                        }
+                        _ => return self.p.fail(),
+                    }
+                }
+                Ok(obj)
+            }
+            TypeDesc::Object { class, fields } => {
+                if c != Some('{') {
+                    return self.mismatch(ty);
+                }
+                self.p.i += 1;
+                let meta = &self.prog.classes[*class as usize];
+                let obj = self
+                    .p
+                    .heap
+                    .alloc_object(tsl_runtime::GcTypeId(self.first_class + class), meta.size);
+                // SAFETY: a new object of the class. (Its fields start as
+                // `undefined`: a missing property reads as `undefined`, as
+                // in JavaScript.)
+                unsafe { crate::init_fields(obj, &meta.init) };
                 self.p.ws();
                 if self.p.peek() == Some('}') {
                     self.p.i += 1;
@@ -750,7 +981,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                             Some(f) => {
                                 let (name, fty) = &fields[f];
                                 // SAFETY: guaranteed by the caller.
-                                let v = unsafe { self.value(fty) };
+                                let v = unsafe { self.value(*fty) };
                                 let v = v.map_err(|e| self.at(e, || format!(".{name}")))?;
                                 // The shape class has the properties in the
                                 // same order.
@@ -764,11 +995,6 @@ impl<'p> TypedParser<'_, '_, 'p> {
                                 };
                                 // SAFETY: the offset is inside the object.
                                 unsafe { write_field(obj, *off, *ek, v) };
-                                if f < 64 {
-                                    seen |= 1 << f;
-                                } else {
-                                    seen_more[f - 64] = true;
-                                }
                             }
                             // Unknown properties are ignored.
                             None => {
@@ -786,38 +1012,9 @@ impl<'p> TypedParser<'_, '_, 'p> {
                         }
                     }
                 }
-                for (f, (name, fty)) in fields.iter().enumerate() {
-                    let optional = matches!(
-                        fty,
-                        JsonType::OrNullish {
-                            undefined: true,
-                            ..
-                        }
-                    );
-                    let present = if f < 64 {
-                        seen & (1 << f) != 0
-                    } else {
-                        seen_more[f - 64]
-                    };
-                    if !present && !optional {
-                        return Err(self.type_error(format!("missing property '{name}'")));
-                    }
-                }
-                self.objects.pop();
                 Ok(obj)
             }
         }
-    }
-}
-
-fn prim_tag(k: PrimKind) -> u8 {
-    match k {
-        PrimKind::F64 => 0,
-        PrimKind::F32 => 1,
-        PrimKind::I32 => 2,
-        PrimKind::I64 => 3,
-        PrimKind::U8 => 4,
-        PrimKind::Bool => 5,
     }
 }
 
@@ -826,7 +1023,7 @@ fn prim_tag(k: PrimKind) -> u8 {
 /// # Safety
 ///
 /// `obj` must be a live object with such a field at `off`.
-unsafe fn write_field(obj: Raw, off: u32, kind: ElemKind, v: Raw) {
+pub(crate) unsafe fn write_field(obj: Raw, off: u32, kind: ElemKind, v: Raw) {
     // SAFETY: guaranteed by the caller.
     unsafe {
         if kind.is_ref() {
@@ -842,21 +1039,29 @@ unsafe fn write_field(obj: Raw, off: u32, kind: ElemKind, v: Raw) {
     }
 }
 
-/// `JSON.parse<T>(s)`: parses `s` into the representation of `ty`;
-/// `SyntaxError` for invalid JSON, `TypeError` for a value that does not
-/// have the type.
+/// `JSON.parse<T>(s)`: parses `s` into the representation of
+/// `prog.types[ty]`; `SyntaxError` for invalid JSON, `TypeError` for a
+/// value that does not have the type or a type that values cannot be
+/// parsed into.
 ///
 /// # Safety
 ///
-/// `s` must be a live string; class indices in `ty` must be classes of
-/// `prog`, whose GC type ids start at `first_class`.
+/// `s` must be a live string; `ty` an index into `prog.types`, whose
+/// class indices are classes of `prog` with GC type ids from
+/// `first_class`.
 pub(crate) unsafe fn parse_into(
     heap: &mut Heap,
     prog: &Program,
     first_class: u32,
     s: Raw,
-    ty: &JsonType,
+    ty: u32,
 ) -> Result<Raw, RuntimeError> {
+    if let Some((name, why)) = unparsable(&prog.types, ty) {
+        return Err(RuntimeError::new(
+            ErrorKind::TypeError,
+            format!("JSON.parse: cannot parse into `{name}`: {why}"),
+        ));
+    }
     let mut t = TypedParser {
         p: Parser {
             s: heap.units(s),
@@ -864,7 +1069,6 @@ pub(crate) unsafe fn parse_into(
             heap,
         },
         prog,
-        objects: Vec::new(),
         first_class,
         path: Vec::new(),
         type_failed: false,
@@ -937,7 +1141,7 @@ pub(crate) unsafe fn program_intrinsic(
                     Some(list)
                 });
                 let mut w = Writer {
-                    heap: &mut *heap,
+                    heap: &*heap,
                     prog,
                     first_class,
                     indent,
@@ -952,32 +1156,34 @@ pub(crate) unsafe fn program_intrinsic(
                     Err(e) => Err(e),
                 }
             }
-            Intrinsic::JsonParse => {
-                let mut p = Parser {
-                    s: heap.units(a[0]),
-                    i: 0,
-                    heap: &mut *heap,
-                };
-                let v = p.value();
-                v.and_then(|v| {
-                    p.ws();
-                    if p.i < p.s.len() {
-                        p.fail()
-                    } else {
-                        Ok(v)
-                    }
-                })
-            }
+            Intrinsic::JsonParse => parse_into(heap, prog, first_class, a[0], a[1] as u32),
             Intrinsic::Inspect => {
                 let text = crate::inspect::Inspector::new(&mut *heap, prog, first_class).top(a[0]);
                 Ok(heap.alloc_str(text))
+            }
+            Intrinsic::ReflectDeepEqual => {
+                let eq = crate::inspect::Inspector::new(&mut *heap, prog, first_class).deep_equal(
+                    a[0],
+                    a[1],
+                    a[2] & 1 != 0,
+                );
+                Ok(eq as u64)
             }
             Intrinsic::AnyKeys => {
                 let raw = a[0];
                 let mut keys: Vec<String> = Vec::new();
                 if let ValueKind::Object(t) = heap.kind_of(raw) {
+                    // (A dynamic object's enumerable properties: accessors
+                    // by their names, not those marked hidden.)
+                    let enumerable = |heap: &mut Heap, d: Raw| -> Vec<String> {
+                        heap.shapes()
+                            .props(tsl_runtime::dyn_shape(d), false)
+                            .into_iter()
+                            .map(|(k, _)| k)
+                            .collect()
+                    };
                     if heap.is_dyn(raw) {
-                        keys = heap.shapes().keys(tsl_runtime::dyn_shape(raw)).to_vec();
+                        keys = enumerable(heap, raw);
                     } else if heap.is_dict(raw) {
                         let ks = heap.dict_keys(raw);
                         for i in 0..array_len(ks) as i64 {
@@ -985,12 +1191,34 @@ pub(crate) unsafe fn program_intrinsic(
                         }
                     } else if t >= first_class && ((t - first_class) as usize) < prog.classes.len()
                     {
-                        for (name, ..) in &prog.classes[(t - first_class) as usize].fields {
+                        let fields = &prog.classes[(t - first_class) as usize].fields;
+                        for (name, ..) in fields {
                             if !tsl_bytecode::is_hidden_field(name) {
                                 keys.push(name.clone());
+                                continue;
+                            }
+                            // An object literal's accessor property (its
+                            // `get#x#fn` / `set#x#fn` fields), as in JS.
+                            let accessor = name.strip_suffix("#fn").and_then(|n| {
+                                n.strip_prefix("get#").or_else(|| {
+                                    let p = n.strip_prefix("set#")?;
+                                    let getter = format!("get#{p}#fn");
+                                    (!fields.iter().any(|f| f.0 == getter)).then_some(p)
+                                })
+                            });
+                            if let Some(p) = accessor {
+                                keys.push(p.to_string());
                             }
                         }
+                        // (Then the properties of its dynamic area, design
+                        // doc 11.17.)
+                        if let Some(d) = heap.ext_area(raw) {
+                            keys.extend(enumerable(heap, d));
+                        }
                     }
+                } else if heap.kind_of(raw) == ValueKind::Array {
+                    // An array's indices, as `for...in` / `Object.keys`.
+                    keys = (0..array_len(raw)).map(|i| i.to_string()).collect();
                 }
                 let layout = tsl_runtime::ElemLayout {
                     size: 8,
@@ -1019,20 +1247,167 @@ pub(crate) unsafe fn program_intrinsic(
                     {
                         let cls = &prog.classes[(t - first_class) as usize];
                         let fn_field = format!("{key}#fn");
+                        let getter = format!("get#{key}");
                         cls.fields.iter().any(|(name, ..)| {
                             (!tsl_bytecode::is_hidden_field(name) && name.as_str() == key.as_ref())
                                 || name == &fn_field
                         }) || cls
                             .methods
                             .iter()
-                            .any(|(name, _)| name.as_str() == key.as_ref())
+                            .any(|(name, _)| name.as_str() == key.as_ref() || *name == getter)
+                            || heap.ext_area(raw).is_some_and(|d| {
+                                // (A property of its dynamic area, design doc
+                                // 11.17.)
+                                heap.shapes()
+                                    .prop(tsl_runtime::dyn_shape(d), &key)
+                                    .is_some()
+                            })
                     } else {
                         false
                     }
+                } else if heap.kind_of(raw) == ValueKind::Array {
+                    // `length` and an index below it.
+                    key == "length"
+                        || key.parse::<u32>().is_ok_and(|i| {
+                            i.to_string() == key.as_ref() && i < tsl_runtime::array_len(raw)
+                        })
                 } else {
                     false
                 };
                 Ok(found as u64)
+            }
+            Intrinsic::AnyDefine => {
+                let (obj, key) = (a[0], str_ref(a[1]).into_owned());
+                let flags = a[5] as u32;
+                let area = match heap.kind_of(obj) {
+                    ValueKind::Object(_) if heap.is_dyn(obj) => Some(obj),
+                    ValueKind::Object(t)
+                        if t >= first_class
+                            && ((t - first_class) as usize) < prog.classes.len()
+                            && prog.classes[(t - first_class) as usize]
+                                .fields
+                                .iter()
+                                .any(|f| f.0 == key) =>
+                    {
+                        return Some(Err(RuntimeError::new(
+                            ErrorKind::TypeError,
+                            format!("cannot redefine property `{key}` declared by the class"),
+                        )));
+                    }
+                    ValueKind::Object(_) | ValueKind::Array => heap.ext_area_or_new(obj),
+                    _ => None,
+                };
+                let Some(d) = area else {
+                    return Some(Err(RuntimeError::new(
+                        ErrorKind::TypeError,
+                        "properties can only be defined on objects",
+                    )));
+                };
+                heap.dyn_delete(d, &key);
+                let put = |heap: &mut Heap, k: String, v: Raw| heap.dyn_put(d, &k, v);
+                let r = if flags & 1 != 0 {
+                    let mut r = Ok(());
+                    if a[3] != tsl_runtime::UNDEFINED {
+                        r = put(heap, format!("{}{key}", tsl_runtime::GETTER_KEY), a[3]);
+                    }
+                    if r.is_ok() && a[4] != tsl_runtime::UNDEFINED {
+                        r = put(heap, format!("{}{key}", tsl_runtime::SETTER_KEY), a[4]);
+                    }
+                    if r.is_ok() && a[3] == tsl_runtime::UNDEFINED && a[4] == tsl_runtime::UNDEFINED
+                    {
+                        // (An accessor without functions reads `undefined`.)
+                        r = put(heap, format!("{}{key}", tsl_runtime::GETTER_KEY), NULL);
+                    }
+                    r
+                } else {
+                    put(heap, key.clone(), a[2])
+                };
+                let r = match r {
+                    Ok(()) if flags & 2 == 0 => {
+                        put(heap, format!("{}{key}", tsl_runtime::HIDDEN_KEY), NULL)
+                    }
+                    r => r,
+                };
+                r.map(|()| 0)
+            }
+            Intrinsic::OwnKeys => {
+                let raw = a[0];
+                let mut keys: Vec<String> = Vec::new();
+                // The enumerable properties of a dynamic area (accessors by
+                // their names, not those marked hidden).
+                let area_keys = |heap: &mut Heap, d: Raw, keys: &mut Vec<String>| {
+                    let had = keys.len();
+                    for (name, _) in heap.dyn_props(d, false) {
+                        if !keys[..had].contains(&name) {
+                            keys.push(name);
+                        }
+                    }
+                };
+                if let ValueKind::Object(t) = heap.kind_of(raw) {
+                    if heap.is_dyn(raw) {
+                        area_keys(heap, raw, &mut keys);
+                    } else if heap.is_dict(raw) {
+                        let ks = heap.dict_keys(raw);
+                        for i in 0..array_len(ks) as i64 {
+                            keys.push(str_ref(array_get(ks, i).unwrap_or(0)).to_string());
+                        }
+                    } else if t >= first_class && ((t - first_class) as usize) < prog.classes.len()
+                    {
+                        for (name, ..) in &prog.classes[(t - first_class) as usize].fields {
+                            // (An object literal's getter `get#x#fn` and
+                            // method `m#fn`: own properties `x`, `m`.)
+                            let own = match name.strip_suffix("#fn") {
+                                Some(m) if m.starts_with("set#") => None,
+                                Some(m) => Some(m.strip_prefix("get#").unwrap_or(m)),
+                                None if tsl_bytecode::is_hidden_field(name) => None,
+                                None => Some(name.as_str()),
+                            };
+                            if let Some(n) = own.filter(|n| !keys.iter().any(|k| k == n)) {
+                                keys.push(n.to_string());
+                            }
+                        }
+                        if let Some(d) = heap.ext_area(raw) {
+                            area_keys(heap, d, &mut keys);
+                        }
+                    }
+                }
+                let layout = tsl_runtime::ElemLayout {
+                    size: 8,
+                    is_ref: true,
+                    prim: PRIM_REF,
+                };
+                let arr = heap.alloc_array(layout, keys.len() as u32);
+                for (i, k) in keys.into_iter().enumerate() {
+                    let s = heap.alloc_str(k);
+                    tsl_runtime::array_set(arr, i as i64, s);
+                }
+                Ok(arr)
+            }
+            Intrinsic::AnyDelete => {
+                let (obj, key) = (a[0], str_ref(a[1]).into_owned());
+                match heap.kind_of(obj) {
+                    ValueKind::Object(_) if heap.is_dyn(obj) => {
+                        heap.dyn_delete(obj, &key);
+                        Ok(1)
+                    }
+                    ValueKind::Object(t)
+                        if t >= first_class
+                            && ((t - first_class) as usize) < prog.classes.len()
+                            && prog.classes[(t - first_class) as usize]
+                                .fields
+                                .iter()
+                                .any(|f| f.0 == key) =>
+                    {
+                        Ok(0)
+                    }
+                    ValueKind::Object(_) | ValueKind::Array => {
+                        if let Some(d) = heap.ext_area(obj) {
+                            heap.dyn_delete(d, &key);
+                        }
+                        Ok(1)
+                    }
+                    _ => Ok(1),
+                }
             }
             _ => return None,
         })

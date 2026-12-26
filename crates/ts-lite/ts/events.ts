@@ -18,7 +18,23 @@
  */
 
 /** Callback function registered to handle an emitted event. */
-export type EventListener = any;
+import { call0, call1, call2, call3, call4, call5, call6 } from "reflect";
+
+export type EventListener = unknown;
+
+/** @internal Calls a listener with `args` (by reflection: listeners take any arguments). */
+export function _callListener(fn: EventListener, args: unknown[]): void {
+  const a = args;
+  switch (a.length) {
+    case 0: call0(fn); break;
+    case 1: call1(fn, a[0]); break;
+    case 2: call2(fn, a[0], a[1]); break;
+    case 3: call3(fn, a[0], a[1], a[2]); break;
+    case 4: call4(fn, a[0], a[1], a[2], a[3]); break;
+    case 5: call5(fn, a[0], a[1], a[2], a[3], a[4]); break;
+    default: call6(fn, a[0], a[1], a[2], a[3], a[4], a[5]); break;
+  }
+}
 
 class ListenerEntry {
   fn: EventListener;
@@ -352,12 +368,13 @@ export class EventEmitter {
    * const none = ee.emit("other");             // returns false
    * ```
    */
-  emit(eventName: string, ...args: any[]): boolean {
+  emit(eventName: string, ...args: unknown[]): boolean {
     const list = this._events.get(eventName);
     if (list === undefined || list.length === 0) {
       if (eventName === "error") {
-        if (args.length > 0 && args[0] instanceof Error) {
-          throw args[0];
+        const first = args.length > 0 ? args[0] : undefined;
+        if (first instanceof Error) {
+          throw first;
         }
         const msg =
           args.length > 0
@@ -377,21 +394,7 @@ export class EventEmitter {
       if (entry.once) {
         this.removeListener(eventName, entry.fn);
       }
-      if (args.length === 0) {
-        entry.fn();
-      } else if (args.length === 1) {
-        entry.fn(args[0]);
-      } else if (args.length === 2) {
-        entry.fn(args[0], args[1]);
-      } else if (args.length === 3) {
-        entry.fn(args[0], args[1], args[2]);
-      } else if (args.length === 4) {
-        entry.fn(args[0], args[1], args[2], args[3]);
-      } else if (args.length === 5) {
-        entry.fn(args[0], args[1], args[2], args[3], args[4]);
-      } else {
-        entry.fn(args[0], args[1], args[2], args[3], args[4], args[5]);
-      }
+      _callListener(entry.fn, args);
     }
     return true;
   }
@@ -521,14 +524,14 @@ export function listenerCount(
 export function once(
   emitter: EventEmitter,
   eventName: string
-): Promise<any[]> {
-  return new Promise<any[]>((resolve, reject) => {
+): Promise<unknown[]> {
+  return new Promise<unknown[]>((resolve, reject) => {
     let onEvent: EventListener = () => {};
-    const onError = (err: any) => {
+    const onError = (err: Error) => {
       emitter.removeListener(eventName, onEvent);
       reject(err);
     };
-    onEvent = (...args: any[]) => {
+    onEvent = (...args: unknown[]) => {
       if (eventName !== "error") {
         emitter.removeListener("error", onError);
       }

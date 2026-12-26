@@ -1,0 +1,37 @@
+error[TSL3002]: the elements of `readonly number[]` are only read
+ --> readonly_arrays.ts:4:1
+  |
+4 | ro[0] = 5;
+  | ^^^^^
+  |
+  = help: copy it into an array first: `const b = [...a];`
+
+error[TSL2001]: `push` would change `readonly number[]`, which is only read
+ --> readonly_arrays.ts:5:4
+  |
+5 | ro.push(3);
+  |    ^^^^
+  |
+  = help: copy it into an array first: `[...a].push(...)`
+
+error[TSL2001]: `sort` would change `readonly number[]`, which is only read
+ --> readonly_arrays.ts:6:4
+  |
+6 | ro.sort();
+  |    ^^^^
+  |
+  = help: copy it into an array first: `[...a].sort(...)`
+
+error[TSL3001]: cannot assign to `length` because it is read-only
+ --> readonly_arrays.ts:7:4
+  |
+7 | ro.length = 0;
+  |    ^^^^^^
+
+error[TSL2001]: expected `number[]`, found `readonly number[]`
+ --> readonly_arrays.ts:8:21
+  |
+8 | const m: number[] = ro;
+  |                     ^^
+  |
+  = help: a `readonly` array cannot be changed; copy it with `[...a]`

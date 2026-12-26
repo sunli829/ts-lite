@@ -1,0 +1,11 @@
+error[TSL2001]: expected `number`, found `string`
+  --> fn_with_properties.ts:16:23
+   |
+16 |   const bad: number = W(1);
+   |                       ^^^^
+
+error[TSL2001]: expected `number`, found `string`
+  --> fn_with_properties.ts:17:5
+   |
+17 |   W("x");
+   |     ^^^

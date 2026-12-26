@@ -1,0 +1,8 @@
+console.log: 0.7 undefined undefined | 0.5 undefined red
+console.log: 0.7 undefined undefined,undefined 2 undefined,none
+console.log: 0.7 4 undefined {"opacity":0.7,"margin":4}
+console.log: undefined 4 undefined {"margin":4}
+console.log: true small undefined | undefined undefined 1 | undefined undefined undefined
+console.log: undefined undefined undefined
+console.log: undefined undefined 3 3
+console.log: {"y":"a"}

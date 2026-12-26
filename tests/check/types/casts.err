@@ -1,19 +1,30 @@
-error[TSL2001]: cannot convert `number` to `i32` with `as`
- --> casts.ts:4:11
-  |
-4 | const i = x as i32;
-  |           ^^^^^^^^
-  |
-  = help: convert numbers explicitly, e.g. `i32(x)`
-
 error[TSL2001]: cannot convert `string` to `A` with `as`
- --> casts.ts:5:11
+ --> casts.ts:7:11
   |
-5 | const s = "s" as A;
+7 | const s = "s" as A;
   |           ^^^^^^^^
+  |
+  = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
 
 error[TSL2001]: expected `string`, found `number`
- --> casts.ts:6:11
+ --> casts.ts:8:11
   |
-6 | const t = 1 satisfies string;
+8 | const t = 1 satisfies string;
   |           ^
+
+error[TSL2001]: cannot convert `number` to `unknown` with `as`
+  --> casts.ts:10:15
+   |
+10 | const boxed = x as unknown;
+   |               ^^^^^^^^^^^^
+   |
+   = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
+   = help: the conversion changes the value's representation; write it out instead of `as` (e.g. `unknown(x)` for numbers), or assign to a `unknown` variable
+
+error[TSL2001]: cannot convert `number[]` to `[number, number]` with `as`
+  --> casts.ts:12:13
+   |
+12 | const tup = arr as [number, number];
+   |             ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`

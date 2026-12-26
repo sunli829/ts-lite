@@ -55,7 +55,7 @@ d = "down";
 print(d + " " + flag);
 
 // Tuples.
-function divmod(a: i32, b: i32): [i32, i32] {
+function divmod(a: number, b: number): [number, number] {
   return [a / b, a % b];
 }
 const qr = divmod(17, 5);
@@ -75,7 +75,7 @@ type Keys = keyof User;
 type Preview = Pick<User, "id" | "name">;
 type NoEmail = Omit<User, "email">;
 type Draft = Partial<User>;
-type Named = { name: string } & { age: number };
+type Named = { name: string; age: number };
 type Mapped = { [K in keyof Preview]: string };
 type IsStr<T> = T extends string ? "yes" : "no";
 type Flags = Record<"a" | "b", boolean>;

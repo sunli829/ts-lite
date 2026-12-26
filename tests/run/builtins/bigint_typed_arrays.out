@@ -1,0 +1,12 @@
+console.log: 3 1 -2 9223372036854775807 1,-2,9223372036854775807
+console.log: -1,3,-9223372036854775808 true 0
+console.log: 18446744073709551615,3,9223372036854775808 3,9223372036854775808,18446744073709551615 1,5
+console.log: -3 18446744073709551613 18446744073709551614 255 254
+console.log: 3,6 7 -9223372036854775806
+console.log: BigInt64Array(3) [ 3n, -9223372036854775808n, -1n ] BigUint64Array(2) [ 9223372036854775808n, 18446744073709551615n ]
+console.log: TypeError: Do not know how to serialize a BigInt
+console.log: TypeError: Do not know how to serialize a BigInt
+console.log: BigUint64Array(8) [
+  0n, 0n, 0n, 0n,
+  0n, 0n, 0n, 0n
+]

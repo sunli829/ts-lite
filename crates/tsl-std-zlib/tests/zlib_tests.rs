@@ -97,7 +97,7 @@ let streamGzOut = Buffer.alloc(0);
 const gzTx = createGzip();
 const gunzTx = createGunzip();
 gzTx.pipe(gunzTx);
-gunzTx.on("data", (c: any) => {
+gunzTx.on("data", (c: unknown) => {
   streamGzOut = Buffer.concat([streamGzOut, c instanceof Buffer ? c : Buffer.from(String(c), "utf8")]);
 });
 gzTx.write("stream part 1 - ");
@@ -107,7 +107,7 @@ let streamBrOut = Buffer.alloc(0);
 const brTx = createBrotliCompress();
 const unbrTx = createBrotliDecompress();
 brTx.pipe(unbrTx);
-unbrTx.on("data", (c: any) => {
+unbrTx.on("data", (c: unknown) => {
   streamBrOut = Buffer.concat([streamBrOut, c instanceof Buffer ? c : Buffer.from(String(c), "utf8")]);
 });
 brTx.end("brotli stream payload!");

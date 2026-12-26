@@ -1,0 +1,2 @@
+console.log: {"name":"name","node":{"group":"inline"},"n":"n"}
+console.log: {"a":1,"b":[true,null]}

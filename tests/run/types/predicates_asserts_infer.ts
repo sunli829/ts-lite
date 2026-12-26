@@ -131,9 +131,9 @@ console.log(negatedIn({ radius: 4 }), negatedIn({ side: 6 }));
 // 4. Conditional type `infer`.
 type UnwrapArray<T> = T extends (infer U)[] ? U : T;
 type AwaitedVal<T> = T extends Promise<infer V> ? V : T;
-type MyReturn<T> = T extends (...args: any[]) => infer R ? R : never;
-type First<T> = T extends [infer H, ...any[]] ? H : never;
-type Tail<T> = T extends [any, ...infer R] ? R : never;
+type MyReturn<T> = T extends (...args: never[]) => infer R ? R : never;
+type First<T> = T extends [infer H, ...unknown[]] ? H : never;
+type Tail<T> = T extends [unknown, ...infer R] ? R : never;
 type PropVal<T> = T extends { value: infer V } ? V : never;
 type OnlyStrElem<T> = T extends (infer S extends string)[] ? S : number;
 

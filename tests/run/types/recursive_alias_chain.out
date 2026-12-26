@@ -1,0 +1,2 @@
+console.log: [{"type":"p","text":"AB","content":[{"type":"t","text":"C"}]}]
+console.log: [{"type":"q","text":"a"}] undefined

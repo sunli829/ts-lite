@@ -1,0 +1,21 @@
+console.log: null TypeError Cannot read properties of null (reading 'x')
+console.log: undefined TypeError Cannot read properties of undefined (reading 'x')
+console.log: any null TypeError Cannot read properties of null (reading 'x')
+console.log: any null call TypeError Cannot read properties of null (reading 'f')
+console.log: null
+console.log: has not has not
+console.log: a
+console.log: c
+console.log: 42 caught 1
+console.log: a,b 0,1,4,9
+console.log: rows of null TypeError Cannot read properties of null (reading 'length')
+console.log: 1.5 true s undefined null 3 number undefined
+console.log: 101 3 3 undefined
+console.log: x3 none
+console.log: 7 8
+console.log: 1undefined 1x 1x
+console.log: true
+console.log: 5 5
+console.log: a2undefined
+console.log: point 5 point 6
+console.log: -0s t-1 9s-

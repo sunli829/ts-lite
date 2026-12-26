@@ -31,7 +31,7 @@ fn unreachable_objects_are_freed_and_slots_reused() {
         heap.alloc(leaf, 24, 0);
     }
     assert_eq!(heap.stats().bytes_in_use, 1001 * 24);
-    heap.collect(|m| m.mark(raw(keep)));
+    heap.collect(|m| unsafe { m.mark(raw(keep)) });
     assert_eq!(heap.stats().bytes_in_use, 24);
     // SAFETY: `keep` survived the collection.
     assert_eq!(unsafe { keep.as_ptr().read() }.aux, 7);
@@ -56,7 +56,7 @@ fn pointers_inside_objects_are_traced() {
     set_field(b, 8, raw(s));
     let garbage = heap.alloc(node, 16, 0);
     set_field(garbage, 8, raw(a));
-    heap.collect(|m| m.mark(raw(a)));
+    heap.collect(|m| unsafe { m.mark(raw(a)) });
     assert_eq!(heap.stats().bytes_in_use, 16 + 16 + 48);
 }
 
@@ -80,7 +80,7 @@ fn slot_arrays_are_traced() {
     for (i, item) in items.iter().enumerate() {
         set_field(arr, 8 + i * 8, raw(*item));
     }
-    heap.collect(|m| m.mark(raw(arr)));
+    heap.collect(|m| unsafe { m.mark(raw(arr)) });
     assert_eq!(heap.stats().bytes_in_use, 32 + 3 * 16);
 }
 
@@ -91,8 +91,8 @@ fn large_and_huge_objects() {
     let huge = heap.alloc(leaf, 3 << 20, 2);
     assert!(heap.stats().arena_bytes >= 4 << 20);
     heap.collect(|m| {
-        m.mark(raw(large));
-        m.mark(raw(huge));
+        unsafe { m.mark(raw(large)) };
+        unsafe { m.mark(raw(huge)) };
     });
     // SAFETY: both survived.
     unsafe {
@@ -120,7 +120,7 @@ fn threshold_follows_gc_percent() {
     assert!(heap.should_collect());
     heap.collect(|m| {
         for k in &keep {
-            m.mark(raw(*k));
+            unsafe { m.mark(raw(*k)) };
         }
     });
     assert!(!heap.should_collect());
@@ -145,7 +145,7 @@ fn many_collections_keep_reachable_data_intact() {
             }
             heap.alloc(leaf, 16 + (i as usize % 200), 0);
         }
-        heap.collect(|m| m.mark(root));
+        heap.collect(|m| unsafe { m.mark(root) });
     }
     // Walk the chain: every node kept is intact.
     let mut count = 0;
@@ -182,12 +182,12 @@ fn finalizers_run_for_unreachable_objects_and_on_drop() {
     let kept = heap.alloc(ty, 24, 1);
     heap.alloc(ty, 24, 2);
     heap.alloc(ty, 5000, 3);
-    heap.collect(|m| m.mark(raw(kept)));
+    heap.collect(|m| unsafe { m.mark(raw(kept)) });
     let mut done = FINALIZED.with(|f| f.borrow().clone());
     done.sort();
     assert_eq!(done, [2, 3]);
     // Collecting again does not finalize twice.
-    heap.collect(|m| m.mark(raw(kept)));
+    heap.collect(|m| unsafe { m.mark(raw(kept)) });
     assert_eq!(FINALIZED.with(|f| f.borrow().len()), 2);
     drop(heap);
     assert_eq!(FINALIZED.with(|f| f.borrow().clone()).last(), Some(&1));
@@ -223,10 +223,10 @@ fn large_slot_array_is_scanned_in_chunks_across_incremental_steps() {
         }
     }
     // Start incremental marking cycle.
-    heap.step(|m| m.mark(raw(arr)));
+    heap.step(|m| unsafe { m.mark(raw(arr)) });
     assert!(heap.is_marking());
     // First marking step should pause mid-array with remaining chunks pending.
-    heap.step(|m| m.mark(raw(arr)));
+    heap.step(|m| unsafe { m.mark(raw(arr)) });
     assert!(
         heap.is_marking() && !heap.mark_chunks.is_empty(),
         "expected large slot array to yield pending mark_chunks after first step"
@@ -234,7 +234,7 @@ fn large_slot_array_is_scanned_in_chunks_across_incremental_steps() {
     // Finish remaining steps cleanly.
     let mut steps = 0;
     while heap.is_marking() {
-        heap.step(|m| m.mark(raw(arr)));
+        heap.step(|m| unsafe { m.mark(raw(arr)) });
         steps += 1;
         assert!(steps < 64, "incremental cycle did not terminate");
     }
@@ -263,11 +263,12 @@ fn pacer_scales_budget_and_scavenges_free_pages() {
     // arena has >= 16 contiguous free pages that get scavenged.
     let kept = heap.alloc(leaf, 16, 7);
     let _big = heap.alloc(leaf, 128 << 10, 99);
-    heap.collect(|m| m.mark(raw(kept)));
+    heap.collect(|m| unsafe { m.mark(raw(kept)) });
     // First cycle records free pages as idle without immediately scavenging
-    // hot churn pages; a second cycle with those pages still free scavenges them.
-    heap.collect(|m| m.mark(raw(kept)));
-    heap.step(|m| m.mark(raw(kept)));
+    // hot churn pages; a second cycle with those pages still free scavenges
+    // them.
+    heap.collect(|m| unsafe { m.mark(raw(kept)) });
+    heap.step(|m| unsafe { m.mark(raw(kept)) });
     let scavenged: u32 = heap
         .arenas
         .iter()
@@ -286,7 +287,7 @@ fn pacer_scales_budget_and_scavenges_free_pages() {
         "expected pacer budget to increase under allocation burst ({base} -> {paced})"
     );
     while heap.is_marking() {
-        heap.step(|m| m.mark(raw(kept)));
+        heap.step(|m| unsafe { m.mark(raw(kept)) });
     }
     // Re-allocating in scavenged pages works cleanly.
     let fresh = heap.alloc(leaf, 64 << 10, 42);
@@ -328,20 +329,21 @@ fn sticky_mark_minor_gc_and_remembered_set() {
 
     // Create an old container node and promote it via a major collection.
     let old_root = heap.alloc(node, 16, 1);
-    heap.collect(|m| m.mark(raw(old_root)));
+    heap.collect(|m| unsafe { m.mark(raw(old_root)) });
     assert_eq!(heap.stats().bytes_in_use, 16);
 
-    // Allocate a young child + young garbage, attach child to old_root with write_barrier.
+    // Allocate a young child + young garbage, attach child to old_root with
+    // write_barrier.
     let young_child = heap.alloc(leaf, 32, 42);
     set_field(old_root, 8, raw(young_child));
-    heap.write_barrier(raw(old_root), raw(young_child));
+    unsafe { heap.write_barrier(raw(old_root), raw(young_child)) };
     for _ in 0..200 {
         heap.alloc(leaf, 32, 999);
     }
 
     // Minor GC via `step`: old_root is already marked, so young_child is only
     // reachable through the dirty-page remembered set!
-    heap.step(|m| m.mark(raw(old_root)));
+    heap.step(|m| unsafe { m.mark(raw(old_root)) });
     assert!(!heap.is_marking(), "minor GC completes in one pause");
     assert_eq!(heap.stats().bytes_in_use, 16 + 32);
     unsafe {
@@ -349,9 +351,10 @@ fn sticky_mark_minor_gc_and_remembered_set() {
         assert_eq!(young_child.as_ptr().read().aux, 42);
     }
 
-    // Detach young_child and run explicit major collect -> young_child is reclaimed.
+    // Detach young_child and run explicit major collect -> young_child is
+    // reclaimed.
     set_field(old_root, 8, 0);
-    heap.collect(|m| m.mark(raw(old_root)));
+    heap.collect(|m| unsafe { m.mark(raw(old_root)) });
     assert_eq!(heap.stats().bytes_in_use, 16);
 }
 
@@ -362,18 +365,21 @@ fn inner_os_page_alignment_preserves_neighbors() {
         crate::align_inner_page_range(0x10_2000, 8192, 4096),
         Some((0x10_2000, 8192))
     );
-    // 16 KiB OS pages (Apple Silicon): a single 8 KiB GC page fits no whole OS page.
+    // 16 KiB OS pages (Apple Silicon): a single 8 KiB GC page fits no whole OS
+    // page.
     assert_eq!(crate::align_inner_page_range(0x10_0000, 8192, 16384), None);
     assert_eq!(crate::align_inner_page_range(0x10_2000, 8192, 16384), None);
-    // 16 KiB OS pages: two 8 KiB GC pages starting at an odd 8 KiB boundary straddle
-    // one boundary and still contain no complete 16 KiB OS page.
+    // 16 KiB OS pages: two 8 KiB GC pages starting at an odd 8 KiB boundary
+    // straddle one boundary and still contain no complete 16 KiB OS page.
     assert_eq!(crate::align_inner_page_range(0x10_2000, 16384, 16384), None);
-    // 16 KiB OS pages: three 8 KiB GC pages from an odd 8 KiB boundary contain [0x10_4000, 0x10_8000).
+    // 16 KiB OS pages: three 8 KiB GC pages from an odd 8 KiB boundary contain
+    // [0x10_4000, 0x10_8000).
     assert_eq!(
         crate::align_inner_page_range(0x10_2000, 24576, 16384),
         Some((0x10_4000, 16384))
     );
-    // 64 KiB OS pages (ARM64 Linux): 128 KiB run starting at +8 KiB yields one inner 64 KiB page.
+    // 64 KiB OS pages (ARM64 Linux): 128 KiB run starting at +8 KiB yields one
+    // inner 64 KiB page.
     assert_eq!(
         crate::align_inner_page_range(0x10_2000, 131072, 65536),
         Some((0x11_0000, 65536))

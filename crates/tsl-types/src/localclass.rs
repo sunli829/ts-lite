@@ -39,39 +39,10 @@ pub(crate) fn capture_set_field(name: &str) -> String {
     format!("{name}#capset")
 }
 
-/// Names visible everywhere that are never captured.
-fn is_global_name(name: &str) -> bool {
-    matches!(
-        name,
-        "undefined"
-            | "NaN"
-            | "Infinity"
-            | "Math"
-            | "Number"
-            | "String"
-            | "Boolean"
-            | "console"
-            | "JSON"
-            | "Object"
-            | "Array"
-            | "Promise"
-            | "performance"
-            | "globalThis"
-            | "isNaN"
-            | "isFinite"
-            | "parseInt"
-            | "parseFloat"
-            | "i32"
-            | "i64"
-            | "u8"
-            | "f32"
-            | "f64"
-    )
-}
-
 impl Checker<'_> {
     /// The hidden fields of class `idx` (see the module documentation):
-    /// those of `captures` that are neither module names nor inherited.
+    /// those of `captures` (variables of enclosing functions, found by the
+    /// parser) that are not inherited.
     pub(crate) fn capture_fields(
         &self,
         captures: &[String],
@@ -79,7 +50,6 @@ impl Checker<'_> {
     ) -> Vec<String> {
         captures
             .iter()
-            .filter(|n| !is_global_name(n) && self.module_get(n).is_none())
             .map(|n| capture_field(n))
             .filter(|f| !inherited.iter().any(|g| &g.name == f))
             .collect()
@@ -89,7 +59,7 @@ impl Checker<'_> {
     /// hidden fields to the function's variables and checks its field
     /// initializers (which may use them).
     pub(crate) fn bind_class_captures(&mut self, ctx: &mut FnCtx, class: usize) {
-        let decl = self.class_decl(class).clone();
+        let decl = self.class_decl(class);
         if decl.captures.is_empty() {
             return;
         }
@@ -187,7 +157,7 @@ impl Checker<'_> {
                 (None, None)
             };
             bound.push(ClassCapture {
-                name: name.clone(),
+                name: name.to_owned(),
                 field: fi as u32,
                 global,
                 set_field,
@@ -219,6 +189,20 @@ impl Checker<'_> {
         c.fields
             .iter()
             .any(|f| f.owner == class && f.name.ends_with("#cap"))
+    }
+
+    /// Whether `name` is a variable of the function enclosing the local
+    /// class whose code is being checked (it hides module names).
+    pub(crate) fn is_class_capture(&self, ctx: &FnCtx, name: &str) -> bool {
+        let Some(class) = ctx.this_class else {
+            return false;
+        };
+        let Some((fi, f)) = self.classes[class].field(&capture_field(name)) else {
+            return false;
+        };
+        self.class_captures
+            .get(&f.owner)
+            .is_some_and(|caps| caps.iter().any(|c| c.field as usize == fi))
     }
 
     /// Inside a local class: `name` as the hidden field of `this` holding
@@ -295,7 +279,8 @@ impl Checker<'_> {
         while let Some(k) = c {
             for cap in self.class_captures.get(&k).cloned().unwrap_or_default() {
                 if let Some(sg) = cap.set_global {
-                    // Boxed/reassigned variable: stage `() => x` and `(v: T) => { x = v; }`.
+                    // Boxed/reassigned variable: stage `() => x` and `(v: T) =>
+                    // { x = v; }`.
                     let get_ty = self.globals[cap.global.0 as usize].ty.unwrap_or(Ty::Error);
                     let set_ty = self.globals[sg.0 as usize].ty.unwrap_or(Ty::Error);
                     let get_lam = ast::Expr {
@@ -368,7 +353,8 @@ impl Checker<'_> {
                                         span,
                                     }),
                                     span,
-                                }],
+                                }]
+                                .into(),
                                 span,
                             }),
                             is_arrow: true,

@@ -1,12 +1,12 @@
-function f(c: boolean): i32 {
-  let x: i32;
+function f(c: boolean): number {
+  let x: number;
   if (c) {
     x = 1;
   }
   return x;
 }
-function g(): i32 {
-  let y: i32;
+function g(): number {
+  let y: number;
   while (false) {
     y = 2;
   }

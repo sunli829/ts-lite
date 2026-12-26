@@ -77,6 +77,103 @@ type IteratorResult<T, TReturn = undefined> =
   | IteratorReturnResult<TReturn>;
 
 /**
+ * Something that can be iterated with `for...of` / spread: arrays, strings,
+ * tuples, `Map`, `Set`, generators and classes with `[Symbol.iterator]`.
+ *
+ * @remarks
+ * Use it as a constraint of a generic function (`<I extends Iterable<T>>`):
+ * each call is compiled for the actual iterable type, without a run-time
+ * interface. `I extends Iterable<infer T> ? T : never` gives the element
+ * type.
+ *
+ * @template T - The element type.
+ */
+interface Iterable<T> {
+  [Symbol.iterator](): Generator<T>;
+}
+
+/**
+ * An object that produces values with `next()`: generators, and classes
+ * with a `next()` method returning an {@link IteratorResult}.
+ *
+ * @remarks
+ * A class may declare `next()` without the parameter (as in TypeScript).
+ * The defaults of `TReturn` and `TNext` are those of {@link Generator}
+ * (TypeScript uses `any`, which ts-lite does not have).
+ *
+ * @template T - Type of the produced values.
+ * @template TReturn - Type of the final return value.
+ * @template TNext - Type of the value `next()` accepts.
+ *
+ * @example
+ * ```ts
+ * class Countdown implements Iterator<number> {
+ *   constructor(private n: number) {}
+ *   next(): IteratorResult<number, void> {
+ *     return this.n > 0 ? { value: this.n--, done: false } : { value: undefined, done: true };
+ *   }
+ * }
+ * const it: Iterator<number> = new Countdown(2);
+ * console.log(it.next().value, it.next().value); // 2 1
+ * ```
+ */
+interface Iterator<T, TReturn = void, TNext = undefined> {
+  next(v?: TNext): IteratorResult<T, TReturn>;
+}
+
+/**
+ * An {@link Iterator} that is also {@link Iterable} (returns itself or a
+ * generator from `[Symbol.iterator]()`), such as every generator.
+ *
+ * @template T - Type of the produced values.
+ * @template TReturn - Type of the final return value.
+ * @template TNext - Type of the value `next()` accepts.
+ */
+interface IterableIterator<T, TReturn = void, TNext = undefined> {
+  next(v?: TNext): IteratorResult<T, TReturn>;
+  [Symbol.iterator](): Generator<T, TReturn, TNext>;
+}
+
+/**
+ * Something that can be iterated with `for await...of`: async generators
+ * and classes with `[Symbol.asyncIterator]`.
+ *
+ * @remarks
+ * Use it as a constraint of a generic function, like {@link Iterable}.
+ *
+ * @template T - The element type.
+ */
+interface AsyncIterable<T> {
+  [Symbol.asyncIterator](): AsyncGenerator<T>;
+}
+
+/**
+ * An object that produces values asynchronously with `next()`: async
+ * generators, and classes with a `next()` returning a promise of an
+ * {@link IteratorResult}.
+ *
+ * @template T - Type of the produced values.
+ * @template TReturn - Type of the final return value.
+ * @template TNext - Type of the value `next()` accepts.
+ */
+interface AsyncIterator<T, TReturn = void, TNext = undefined> {
+  next(v?: TNext): Promise<IteratorResult<T, TReturn>>;
+}
+
+/**
+ * An {@link AsyncIterator} that is also {@link AsyncIterable}, such as every
+ * async generator.
+ *
+ * @template T - Type of the produced values.
+ * @template TReturn - Type of the final return value.
+ * @template TNext - Type of the value `next()` accepts.
+ */
+interface AsyncIterableIterator<T, TReturn = void, TNext = undefined> {
+  next(v?: TNext): Promise<IteratorResult<T, TReturn>>;
+  [Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
+}
+
+/**
  * A synchronous generator object returned by calling a `function*` generator
  * function.
  *
@@ -89,7 +186,7 @@ type IteratorResult<T, TReturn = undefined> =
  * runs up to the first `yield` (any argument passed to the very first `next()`
  * is ignored because no `yield` expression is suspended yet). Once a generator
  * completes or throws an uncaught error, {@link done} becomes `true` and
- * subsequent calls to {@link next} return `{ value: this.ret, done: true }`
+ * subsequent calls to {@link next} return `{ value: undefined, done: true }`
  * without re-entering the body.
  *
  * @template T - Type of values yielded by the generator.
@@ -118,6 +215,9 @@ class Generator<T, TReturn = void, TNext = undefined> {
   value!: T;
   /** Final return value once the generator has completed. */
   ret!: TReturn;
+  /** Never assigned: `undefined`, the value of the results after the one
+   * that completes the generator (as in JavaScript). */
+  private readonly none!: TReturn;
   /** Value passed into the generator by the most recent {@link next} call. */
   sent: TNext | undefined = undefined;
   /** `true` once the generator has finished executing or been closed. */
@@ -161,7 +261,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    * On the first invocation, execution begins at the top of the generator body
    * and `v` is ignored. On subsequent invocations, `v` becomes the result of
    * the paused `yield` expression. If the generator has already finished,
-   * returns `{ value: this.ret, done: true }` without resuming.
+   * returns `{ value: undefined, done: true }` without resuming.
    *
    * @param v - Optional value delivered as the result of the suspended `yield` expression.
    * @returns An {@link IteratorResult} containing the yielded or returned value and `done` flag.
@@ -181,7 +281,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    */
   next(v?: TNext): IteratorResult<T, TReturn> {
     if (this.done) {
-      return { value: this.ret, done: true };
+      return { value: this.none, done: true };
     }
     this.mode = 0;
     this.sent = v;
@@ -196,7 +296,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    *
    * @remarks
    * If the generator has not started yet or is already finished, it is marked
-   * {@link done} immediately and `{ value: this.ret, done: true }` is returned
+   * {@link done} immediately and `{ value: v, done: true }` is returned
    * without entering the body. If an active `finally` block itself executes a
    * `yield`, `return()` returns `{ value, done: false }` and the generator
    * stays open until the `finally` block completes.
@@ -221,9 +321,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    * ```
    */
   return(v?: TReturn): IteratorResult<T, TReturn> {
-    if (v !== undefined) {
-      this.ret = v;
-    }
+    this.ret = v!;
     if (this.done || !this.started) {
       this.done = true;
       return { value: this.ret, done: true };
@@ -336,6 +434,9 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
   /** Value passed into the generator by the active {@link next} request. */
   sent: TNext | undefined = undefined;
   private ret!: TReturn;
+  /** Never assigned: `undefined`, the value of the results after the one
+   * that completes the generator (as in JavaScript). */
+  private readonly none!: TReturn;
   private done: boolean = false;
   private running: boolean = false;
   private current: Promise<IteratorResult<T, TReturn>> | null = null;
@@ -378,7 +479,7 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
   next(v?: TNext): Promise<IteratorResult<T, TReturn>> {
     const p = new Promise<IteratorResult<T, TReturn>>();
     if (this.done && !this.running) {
-      p.fulfill({ value: this.ret, done: true });
+      p.fulfill({ value: this.none, done: true });
       return p;
     }
     this.queue.push(new __AsyncGenReq<T, TReturn, TNext>(p, v));
@@ -398,7 +499,7 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
     const req = this.queue[this.qHead];
     this.qHead++;
     if (this.done) {
-      req.promise.fulfill({ value: this.ret, done: true });
+      req.promise.fulfill({ value: this.none, done: true });
       this.pump();
       return;
     }

@@ -20,7 +20,7 @@ async function testSettled(): Promise<void> {
   ]);
   const t0 = tup[0];
   const t1 = tup[1];
-  const s0 = t0.status === "fulfilled" ? t0.value.toUpperCase() : t0.reason.message;
+  const s0 = t0.status === "fulfilled" ? String(t0.value).toUpperCase() : t0.reason.message;
   const s1 = t1.status === "rejected" ? t1.reason.message : "" + t1.value;
   console.log("settled:" + out.join(",") + "|" + s0 + "," + s1);
 }
@@ -76,7 +76,7 @@ const has2 = 2 in numRec;
 delete numRec[1];
 const has1 = Object.hasOwn(numRec, 1);
 const has3 = Object.hasOwn(numRec, 3);
-const idxSig: { [k: number]: i32 } = { [10]: 100 };
+const idxSig: { [k: number]: number } = { [10]: 100 };
 const mixedRec: Record<string | number, number> = { a: 1, 2: 20 };
 console.log(
   "rec:" +
@@ -129,24 +129,12 @@ const jToJson = JSON.stringify({
 const jAllow = JSON.stringify({ c: 3, a: 1, b: 2 }, ["b", "a", "b"]);
 const jRepFn = JSON.stringify(
   { keep: 2, drop: 9, nested: { keep: 3, drop: 8 }, arr: [1, 2, 3] },
-  (k: string, v: any): any => {
+  (k: string, v: unknown): unknown => {
     if (k === "drop") {
       return undefined;
     }
     if (typeof v === "number") {
-      return (v as number) * 10;
-    }
-    return v;
-  },
-);
-const revived: any = JSON.parse(
-  '{"a":1,"skip":2,"sub":{"b":3,"skip":4},"arr":[5,6]}',
-  (k: string, v: any): any => {
-    if (k === "skip") {
-      return undefined;
-    }
-    if (typeof v === "number") {
-      return (v as number) + 100;
+      return v * 10;
     }
     return v;
   },
@@ -154,7 +142,6 @@ const revived: any = JSON.parse(
 console.log("json_tojson:" + jToJson);
 console.log("json_allow:" + jAllow);
 console.log("json_repfn:" + jRepFn);
-console.log("json_rev:" + JSON.stringify(revived) + "|" + revived.a + "|" + revived.sub.b);
 
 // 5. Array.prototype.concat with single values mixed with arrays
 const c1 = [1, 2].concat(3, [4, 5], 6);

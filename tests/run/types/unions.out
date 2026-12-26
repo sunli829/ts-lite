@@ -14,5 +14,5 @@ item 4
 mixed string big
 arr 4 tags number string object 
 non-null 1
-uncaught TypeError: a null or undefined value was used where a non-null value is required
+uncaught TypeError: Cannot read properties of null (reading 'length')
     at <module> (unions.ts:141)

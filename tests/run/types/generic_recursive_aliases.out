@@ -1,0 +1,6 @@
+console.log: 2 red 2
+console.log: true q
+console.log: 15
+console.log: ["a",["b"]]
+console.log: 2 0 1
+console.log: [1,[2,[3]]]

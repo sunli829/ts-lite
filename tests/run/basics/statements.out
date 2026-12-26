@@ -13,5 +13,5 @@ yesno 3
 truetruefalse
 deleted
 ready
-TypeError: a null or undefined value was used where a non-null value is required
+TypeError: Cannot read properties of undefined (reading 'x')
 7

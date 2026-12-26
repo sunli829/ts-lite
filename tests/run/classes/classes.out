@@ -6,4 +6,4 @@ instanceof: true true false false
 counter 12 log 4: n=5 n=12
 list sum 500500
 identity true false
-true 44 -7 1099511627776 0.5 mixed
+true 300 -7 256 0.5 mixed

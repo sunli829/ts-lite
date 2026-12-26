@@ -1,0 +1,8 @@
+console.log: Go
+console.log:   Prev
+console.log:   ---
+console.log:   A
+console.log:     x
+console.log:     y *
+console.log:   B
+console.log:     z

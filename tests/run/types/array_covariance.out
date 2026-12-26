@@ -1,0 +1,11 @@
+console.log: 2 a
+console.log: c woof
+console.log: TypeError: cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)
+console.log: TypeError: cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)
+console.log: 2 a woof
+console.log: TypeError: cannot store a `Dog` in a `[Dog, Cat]` at index 1 (used as `Animal[]`)
+console.log: f woof e meow
+console.log: 3
+console.log: TypeError: cannot store an object in a `Dog[]` (used as `Named[]`)
+console.log: z woof
+console.log: 2

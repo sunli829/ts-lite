@@ -333,9 +333,9 @@ export class FileHandle {
     const len =
       length !== undefined ? Math.trunc(length) : Math.max(0, buffer.length - off);
     const pos = position !== undefined && position !== null ? position : -1;
-    const data = await _fs.readAsync(i32(Math.trunc(this.fd)), i32(len), pos);
-    for (let i: i32 = 0; i < data.length && off + f64(i) < buffer.length; i++) {
-      buffer._bytes[i32(off) + i] = data[i];
+    const data = await _fs.readAsync(f64(Math.trunc(this.fd)), f64(len), pos);
+    for (let i: number = 0; i < data.length && off + f64(i) < buffer.length; i++) {
+      buffer[f64(off) + i] = f64(data[i]);
     }
     return { bytesRead: f64(data.length), buffer };
   }
@@ -375,7 +375,7 @@ export class FileHandle {
     if (typeof data === "string") {
       const buf = Buffer.from(data, "utf8");
       const pos = offset !== undefined ? offset : -1;
-      const n = await _fs.writeAsync(i32(Math.trunc(this.fd)), buf._bytes, pos);
+      const n = await _fs.writeAsync(f64(Math.trunc(this.fd)), buf._raw(), pos);
       return { bytesWritten: f64(n), buffer: buf };
     }
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -383,7 +383,7 @@ export class FileHandle {
       length !== undefined ? Math.trunc(length) : Math.max(0, data.length - off);
     const pos = position !== undefined && position !== null ? position : -1;
     const slice = data.subarray(off, off + len);
-    const n = await _fs.writeAsync(i32(Math.trunc(this.fd)), slice._bytes, pos);
+    const n = await _fs.writeAsync(f64(Math.trunc(this.fd)), slice._raw(), pos);
     return { bytesWritten: f64(n), buffer: data };
   }
 
@@ -393,7 +393,7 @@ export class FileHandle {
    * @returns A promise resolving to a {@link Stats} instance.
    */
   async stat(): Promise<Stats> {
-    return new Stats(await _fs.fstatAsync(i32(Math.trunc(this.fd))));
+    return new Stats(await _fs.fstatAsync(f64(Math.trunc(this.fd))));
   }
 
   /**
@@ -430,7 +430,7 @@ export class FileHandle {
   async close(): Promise<void> {
     if (this._closed) return;
     this._closed = true;
-    await _fs.closeAsync(i32(Math.trunc(this.fd)));
+    await _fs.closeAsync(f64(Math.trunc(this.fd)));
   }
 }
 
@@ -442,7 +442,7 @@ export class FileHandle {
  * release OS watcher resources.
  */
 export class FSWatcher extends EventEmitter {
-  _id: i32;
+  _id: number;
   _closed: boolean = false;
 
   /**
@@ -479,7 +479,7 @@ export class FSWatcher extends EventEmitter {
     if (this._closed) return;
     this._closed = true;
     const id = this._id;
-    this._id = i32(-1);
+    this._id = -1;
     if (id > 0) {
       _fs.watchClose(id);
     }
@@ -499,8 +499,8 @@ export class ReadStream extends Readable {
   path: string;
   /** Total number of bytes read so far. */
   bytesRead: number = 0;
-  _fd: i32 = i32(-1);
-  _chunkSize: i32;
+  _fd: number = -1;
+  _chunkSize: number;
   _pos: number;
   _end: number;
   _started: boolean = false;
@@ -514,7 +514,7 @@ export class ReadStream extends Readable {
   constructor(path: string, options?: ReadStreamOptions) {
     super();
     this.path = path;
-    this._chunkSize = i32(
+    this._chunkSize = f64(
       options !== undefined && options.highWaterMark !== undefined
         ? Math.trunc(options.highWaterMark)
         : 65536
@@ -541,14 +541,14 @@ export class ReadStream extends Readable {
           if (rem <= 0) break;
           if (rem < toRead) toRead = rem;
         }
-        const chunk = await _fs.readAsync(this._fd, i32(Math.trunc(toRead)), this._pos);
+        const chunk = await _fs.readAsync(this._fd, f64(Math.trunc(toRead)), this._pos);
         if (chunk.length === 0) break;
         this._pos += f64(chunk.length);
         this.bytesRead += f64(chunk.length);
         this.push(new Buffer(chunk));
       }
       const fd = this._fd;
-      this._fd = i32(-1);
+      this._fd = -1;
       if (fd >= 0) {
         await _fs.closeAsync(fd);
       }
@@ -557,7 +557,7 @@ export class ReadStream extends Readable {
     } catch (e) {
       if (this._fd >= 0) {
         const fd = this._fd;
-        this._fd = i32(-1);
+        this._fd = -1;
         try {
           await _fs.closeAsync(fd);
         } catch (_e2) {}
@@ -578,7 +578,7 @@ export class WriteStream extends Writable {
   path: string;
   /** Total number of bytes written so far. */
   bytesWritten: number = 0;
-  _fd: i32;
+  _fd: number;
   _closed: boolean = false;
 
   /**
@@ -597,14 +597,14 @@ export class WriteStream extends Writable {
     });
   }
 
-  _write(chunk: any, encoding: string, callback: (err?: Error | null) => void): void {
+  _write(chunk: unknown, encoding: string, callback: (err?: Error | null) => void): void {
     const bytes =
       chunk instanceof Buffer
-        ? chunk._bytes
-        : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._bytes;
+        ? chunk._raw()
+        : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._raw();
     _fs
       .writeAsync(this._fd, bytes, -1)
-      .then((n: i32) => {
+      .then((n: number) => {
         this.bytesWritten += f64(n);
         callback(null);
       })
@@ -620,7 +620,7 @@ export class WriteStream extends Writable {
     }
     this._closed = true;
     const fd = this._fd;
-    this._fd = i32(-1);
+    this._fd = -1;
     _fs
       .closeAsync(fd)
       .then(() => {
@@ -633,8 +633,8 @@ export class WriteStream extends Writable {
   }
 }
 
-function resolveEncoding(options?: string | EncodingOptions): string | null {
-  if (options === undefined) return null;
+function resolveEncoding(options?: string | EncodingOptions | null): string | null {
+  if (options === undefined || options === null) return null;
   if (typeof options === "string") return options;
   if (options.encoding !== undefined && options.encoding !== null) {
     return options.encoding;
@@ -644,9 +644,9 @@ function resolveEncoding(options?: string | EncodingOptions): string | null {
 
 function toBytes(data: string | Buffer, encoding?: string): u8[] {
   if (data instanceof Buffer) {
-    return data._bytes;
+    return data._raw();
   }
-  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._bytes;
+  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._raw();
 }
 
 function timeToSec(t: number | Date): number {
@@ -675,10 +675,13 @@ function timeToSec(t: number | Date): number {
  * const text = readFileSync("readme.md", "utf8");
  * ```
  */
+export function readFileSync(path: string, options?: { encoding?: null } | null): Buffer;
+export function readFileSync(path: string, options: string | { encoding: string }): string;
+export function readFileSync(path: string, options?: string | EncodingOptions | null): string | Buffer;
 export function readFileSync(
   path: string,
-  options?: string | EncodingOptions
-): any {
+  options?: string | EncodingOptions | null
+): string | Buffer {
   const bytes = _fs.readFileSync(path);
   const buf = new Buffer(bytes);
   const enc = resolveEncoding(options);
@@ -951,7 +954,10 @@ export function cpSync(src: string, dest: string, options?: CpOptions): void {
  * }
  * ```
  */
-export function readdirSync(path: string, options?: ReaddirOptions): any {
+export function readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
+export function readdirSync(path: string, options?: { withFileTypes?: false }): string[];
+export function readdirSync(path: string, options?: ReaddirOptions): string[] | Dirent[];
+export function readdirSync(path: string, options?: ReaddirOptions): string[] | Dirent[] {
   const flat = _fs.readdirSync(path);
   if (options !== undefined && options.withFileTypes === true) {
     const out: Dirent[] = [];
@@ -1016,7 +1022,7 @@ export function mkdtempSync(prefix: string): string {
  * ```
  */
 export function accessSync(path: string, mode?: number): void {
-  _fs.accessSync(path, i32(mode !== undefined ? Math.trunc(mode) : 0));
+  _fs.accessSync(path, f64(mode !== undefined ? Math.trunc(mode) : 0));
 }
 
 /**
@@ -1091,7 +1097,7 @@ export function linkSync(existingPath: string, newPath: string): void {
  * ```
  */
 export function chmodSync(path: string, mode: number): void {
-  _fs.chmodSync(path, i32(Math.trunc(mode)));
+  _fs.chmodSync(path, f64(Math.trunc(mode)));
 }
 
 /**
@@ -1156,9 +1162,9 @@ export function readSync(
   const len =
     length !== undefined ? Math.trunc(length) : Math.max(0, buffer.length - off);
   const pos = position !== undefined && position !== null ? position : -1;
-  const data = _fs.readSync(i32(Math.trunc(fd)), i32(len), pos);
-  for (let i: i32 = 0; i < data.length && off + f64(i) < buffer.length; i++) {
-    buffer._bytes[i32(off) + i] = data[i];
+  const data = _fs.readSync(f64(Math.trunc(fd)), f64(len), pos);
+  for (let i: number = 0; i < data.length && off + f64(i) < buffer.length; i++) {
+    buffer[f64(off) + i] = f64(data[i]);
   }
   return f64(data.length);
 }
@@ -1182,15 +1188,15 @@ export function writeSync(
 ): number {
   if (typeof data === "string") {
     const pos = offset !== undefined ? offset : -1;
-    const bytes = Buffer.from(data, "utf8")._bytes;
-    return f64(_fs.writeSync(i32(Math.trunc(fd)), bytes, pos));
+    const bytes = Buffer.from(data, "utf8")._raw();
+    return f64(_fs.writeSync(f64(Math.trunc(fd)), bytes, pos));
   }
   const off = offset !== undefined ? Math.trunc(offset) : 0;
   const len =
     length !== undefined ? Math.trunc(length) : Math.max(0, data.length - off);
   const pos = position !== undefined && position !== null ? position : -1;
-  const slice = data.subarray(off, off + len)._bytes;
-  return f64(_fs.writeSync(i32(Math.trunc(fd)), slice, pos));
+  const slice = data.subarray(off, off + len)._raw();
+  return f64(_fs.writeSync(f64(Math.trunc(fd)), slice, pos));
 }
 
 /**
@@ -1200,7 +1206,7 @@ export function writeSync(
  * @returns A {@link Stats} object.
  */
 export function fstatSync(fd: number): Stats {
-  return new Stats(_fs.fstatSync(i32(Math.trunc(fd))));
+  return new Stats(_fs.fstatSync(f64(Math.trunc(fd))));
 }
 
 /**
@@ -1209,7 +1215,7 @@ export function fstatSync(fd: number): Stats {
  * @param fd - Numeric file descriptor to close.
  */
 export function closeSync(fd: number): void {
-  _fs.closeSync(i32(Math.trunc(fd)));
+  _fs.closeSync(f64(Math.trunc(fd)));
 }
 
 /**
@@ -1290,14 +1296,20 @@ export function watch(
 // ======================== Async Promise APIs ========================
 
 /** @internal Backing async helper for {@link FsPromises.readFile}. */
-export async function _readFileAsync(
+export function _readFileAsync(
   path: string,
-  options?: string | EncodingOptions
-): Promise<any> {
-  const bytes = await _fs.readFileAsync(path);
-  const buf = new Buffer(bytes);
+  options?: string | EncodingOptions | null
+): Promise<string> | Promise<Buffer> {
   const enc = resolveEncoding(options);
-  return enc !== null ? buf.toString(enc) : buf;
+  return enc !== null ? _readTextAsync(path, enc) : _readBufferAsync(path);
+}
+
+async function _readBufferAsync(path: string): Promise<Buffer> {
+  return new Buffer(await _fs.readFileAsync(path));
+}
+
+async function _readTextAsync(path: string, enc: string): Promise<string> {
+  return new Buffer(await _fs.readFileAsync(path)).toString(enc);
 }
 
 /** @internal Backing async helper for {@link FsPromises.writeFile}. */
@@ -1373,15 +1385,26 @@ export async function _cpAsync(src: string, dest: string, options?: CpOptions): 
 }
 
 /** @internal Backing async helper for {@link FsPromises.readdir}. */
-export async function _readdirAsync(path: string, options?: ReaddirOptions): Promise<any> {
+export function _readdirAsync(
+  path: string,
+  options?: ReaddirOptions
+): Promise<string[]> | Promise<Dirent[]> {
+  return options !== undefined && options.withFileTypes === true
+    ? _readdirDirentsAsync(path)
+    : _readdirNamesAsync(path);
+}
+
+async function _readdirDirentsAsync(path: string): Promise<Dirent[]> {
   const flat = await _fs.readdirAsync(path);
-  if (options !== undefined && options.withFileTypes === true) {
-    const out: Dirent[] = [];
-    for (let i = 0; i + 1 < flat.length; i += 2) {
-      out.push(new Dirent(flat[i], Number(flat[i + 1])));
-    }
-    return out;
+  const out: Dirent[] = [];
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    out.push(new Dirent(flat[i], Number(flat[i + 1])));
   }
+  return out;
+}
+
+async function _readdirNamesAsync(path: string): Promise<string[]> {
+  const flat = await _fs.readdirAsync(path);
   const names: string[] = [];
   for (let i = 0; i + 1 < flat.length; i += 2) {
     names.push(flat[i]);
@@ -1401,7 +1424,7 @@ export async function _mkdtempAsync(prefix: string): Promise<string> {
 
 /** @internal Backing async helper for {@link FsPromises.access}. */
 export async function _accessAsync(path: string, mode?: number): Promise<void> {
-  await _fs.accessAsync(path, i32(mode !== undefined ? Math.trunc(mode) : 0));
+  await _fs.accessAsync(path, f64(mode !== undefined ? Math.trunc(mode) : 0));
 }
 
 /** @internal Backing async helper for {@link FsPromises.truncate}. */
@@ -1426,7 +1449,7 @@ export async function _linkAsync(existingPath: string, newPath: string): Promise
 
 /** @internal Backing async helper for {@link FsPromises.chmod}. */
 export async function _chmodAsync(path: string, mode: number): Promise<void> {
-  await _fs.chmodAsync(path, i32(Math.trunc(mode)));
+  await _fs.chmodAsync(path, f64(Math.trunc(mode)));
 }
 
 /** @internal Backing async helper for {@link FsPromises.utimes}. */
@@ -1469,7 +1492,10 @@ export class FsPromises {
    * const json = await fs.readFile("package.json", "utf8");
    * ```
    */
-  readFile(path: string, options?: string | EncodingOptions): Promise<any> {
+  readFile(path: string, options?: { encoding?: null } | null): Promise<Buffer>;
+  readFile(path: string, options: string | { encoding: string }): Promise<string>;
+  readFile(path: string, options?: string | EncodingOptions | null): Promise<string> | Promise<Buffer>;
+  readFile(path: string, options?: string | EncodingOptions | null): Promise<string> | Promise<Buffer> {
     return _readFileAsync(path, options);
   }
   /**
@@ -1593,7 +1619,10 @@ export class FsPromises {
    * const entries = await fs.readdir("src", { withFileTypes: true });
    * ```
    */
-  readdir(path: string, options?: ReaddirOptions): Promise<any> {
+  readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
+  readdir(path: string, options?: { withFileTypes?: false }): Promise<string[]>;
+  readdir(path: string, options?: ReaddirOptions): Promise<string[]> | Promise<Dirent[]>;
+  readdir(path: string, options?: ReaddirOptions): Promise<string[]> | Promise<Dirent[]> {
     return _readdirAsync(path, options);
   }
   /**
@@ -1713,7 +1742,10 @@ class FsDefault {
   WriteStream = WriteStream;
   promises: FsPromises = promises;
 
-  readFileSync(path: string, options?: string | EncodingOptions): any {
+  readFileSync(path: string, options?: { encoding?: null } | null): Buffer;
+  readFileSync(path: string, options: string | { encoding: string }): string;
+  readFileSync(path: string, options?: string | EncodingOptions | null): string | Buffer;
+  readFileSync(path: string, options?: string | EncodingOptions | null): string | Buffer {
     return readFileSync(path, options);
   }
   readTextFileSync(path: string, encoding?: string): string {
@@ -1758,7 +1790,10 @@ class FsDefault {
   cpSync(src: string, dest: string, options?: CpOptions): void {
     cpSync(src, dest, options);
   }
-  readdirSync(path: string, options?: ReaddirOptions): any {
+  readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
+  readdirSync(path: string, options?: { withFileTypes?: false }): string[];
+  readdirSync(path: string, options?: ReaddirOptions): string[] | Dirent[];
+  readdirSync(path: string, options?: ReaddirOptions): string[] | Dirent[] {
     return readdirSync(path, options);
   }
   realpathSync(path: string): string {

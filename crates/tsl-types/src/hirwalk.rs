@@ -42,8 +42,7 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         E::Binary { lhs, rhs, .. }
         | E::Compare { lhs, rhs, .. }
         | E::Logical { lhs, rhs, .. }
-        | E::ValueEq { lhs, rhs, .. }
-        | E::DynAdd(lhs, rhs) => vec![&mut **lhs, &mut **rhs],
+        | E::ValueEq { lhs, rhs, .. } => vec![&mut **lhs, &mut **rhs],
         E::Unary { expr: x, .. }
         | E::Convert(x)
         | E::StrLen(x)
@@ -53,14 +52,11 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         | E::BoxValue(x)
         | E::UnboxValue(x)
         | E::CheckedCast(x)
-        | E::JsonParse { text: x, .. }
-        | E::DynGet { object: x, .. }
-        | E::DynDelete { object: x, .. }
-        | E::ToError(x)
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
-        | E::NonNull(x) => vec![&mut **x],
+        | E::NonNull(x)
+        | E::Deref { expr: x, .. } => vec![&mut **x],
         E::Concat(xs)
         | E::Call { args: xs, .. }
         | E::CallHost { args: xs, .. }
@@ -70,7 +66,8 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         | E::CallIface { args: xs, .. }
         | E::Closure { captures: xs, .. }
         | E::Math { args: xs, .. }
-        | E::Intrinsic { args: xs, .. } => xs.iter_mut().collect(),
+        | E::Intrinsic { args: xs, .. }
+        | E::InstPrim { args: xs, .. } => xs.iter_mut().collect(),
         E::Assign { place, value } | E::CompoundAssign { place, value, .. } => {
             let mut v = place_exprs_mut(place);
             v.push(&mut **value);
@@ -78,7 +75,7 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         }
         E::Update { place, .. } => place_exprs_mut(place),
         E::Cond { cond, then, else_ } => vec![&mut **cond, &mut **then, &mut **else_],
-        E::StrCharAt { string, index }
+        E::StrCodePointStr { string, index }
         | E::StrCharLen { string, index }
         | E::StrIndex { string, index } => vec![&mut **string, &mut **index],
         E::ArrayPush { array, values } => {
@@ -86,23 +83,16 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
             v.extend(values.iter_mut());
             v
         }
-        E::CallClosure { callee, args } | E::DynCall { callee, args, .. } => {
+        E::CallClosure { callee, args } => {
             let mut v = vec![&mut **callee];
             v.extend(args.iter_mut());
             v
         }
-        E::DynSet { object, value, .. } => vec![&mut **object, &mut **value],
-        E::DynObject(fields) | E::DictNew(fields) => fields.iter_mut().map(|f| &mut f.1).collect(),
+        E::DictNew(fields) => fields.iter_mut().map(|f| &mut f.1).collect(),
         E::DictGet { dict, key } | E::DictDelete { dict, key } | E::DictHas { dict, key } => {
             vec![&mut **dict, &mut **key]
         }
         E::DictSet { dict, key, value } => vec![&mut **dict, &mut **key, &mut **value],
-        E::DynIndex { object, index } => vec![&mut **object, &mut **index],
-        E::DynSetIndex {
-            object,
-            index,
-            value,
-        } => vec![&mut **object, &mut **index, &mut **value],
         E::Seq { value, .. } => vec![&mut **value],
         E::CellLet { value, .. } => vec![&mut **value],
         E::ObjectLit { fields, .. } => fields.iter_mut().map(|f| &mut f.1).collect(),
@@ -137,8 +127,7 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         E::Binary { lhs, rhs, .. }
         | E::Compare { lhs, rhs, .. }
         | E::Logical { lhs, rhs, .. }
-        | E::ValueEq { lhs, rhs, .. }
-        | E::DynAdd(lhs, rhs) => vec![&**lhs, &**rhs],
+        | E::ValueEq { lhs, rhs, .. } => vec![&**lhs, &**rhs],
         E::Unary { expr: x, .. }
         | E::Convert(x)
         | E::StrLen(x)
@@ -148,14 +137,11 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         | E::BoxValue(x)
         | E::UnboxValue(x)
         | E::CheckedCast(x)
-        | E::JsonParse { text: x, .. }
-        | E::DynGet { object: x, .. }
-        | E::DynDelete { object: x, .. }
-        | E::ToError(x)
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
-        | E::NonNull(x) => vec![&**x],
+        | E::NonNull(x)
+        | E::Deref { expr: x, .. } => vec![&**x],
         E::Concat(xs)
         | E::Call { args: xs, .. }
         | E::CallHost { args: xs, .. }
@@ -165,7 +151,8 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         | E::CallIface { args: xs, .. }
         | E::Closure { captures: xs, .. }
         | E::Math { args: xs, .. }
-        | E::Intrinsic { args: xs, .. } => xs.iter().collect(),
+        | E::Intrinsic { args: xs, .. }
+        | E::InstPrim { args: xs, .. } => xs.iter().collect(),
         E::Assign { place, value } | E::CompoundAssign { place, value, .. } => {
             let mut v = place_exprs(place);
             v.push(&**value);
@@ -173,7 +160,7 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         }
         E::Update { place, .. } => place_exprs(place),
         E::Cond { cond, then, else_ } => vec![&**cond, &**then, &**else_],
-        E::StrCharAt { string, index }
+        E::StrCodePointStr { string, index }
         | E::StrCharLen { string, index }
         | E::StrIndex { string, index } => vec![&**string, &**index],
         E::ArrayPush { array, values } => {
@@ -181,23 +168,16 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
             v.extend(values.iter());
             v
         }
-        E::CallClosure { callee, args } | E::DynCall { callee, args, .. } => {
+        E::CallClosure { callee, args } => {
             let mut v = vec![&**callee];
             v.extend(args.iter());
             v
         }
-        E::DynSet { object, value, .. } => vec![&**object, &**value],
-        E::DynObject(fields) | E::DictNew(fields) => fields.iter().map(|f| &f.1).collect(),
+        E::DictNew(fields) => fields.iter().map(|f| &f.1).collect(),
         E::DictGet { dict, key } | E::DictDelete { dict, key } | E::DictHas { dict, key } => {
             vec![&**dict, &**key]
         }
         E::DictSet { dict, key, value } => vec![&**dict, &**key, &**value],
-        E::DynIndex { object, index } => vec![&**object, &**index],
-        E::DynSetIndex {
-            object,
-            index,
-            value,
-        } => vec![&**object, &**index, &**value],
         E::Seq { value, .. } => vec![&**value],
         E::CellLet { value, .. } => vec![&**value],
         E::ObjectLit { fields, .. } => fields.iter().map(|f| &f.1).collect(),
@@ -248,7 +228,7 @@ pub(crate) fn stmt_parts_mut(s: &mut hir::Stmt) -> (Vec<&mut hir::Stmt>, Vec<&mu
                 .collect(),
         ),
         S::Labeled { body, .. } | S::Block(body) => (body.iter_mut().collect(), Vec::new()),
-        S::Break(_) | S::Continue(_) => (Vec::new(), Vec::new()),
+        S::Break(_) | S::Continue(_) | S::Exhausted => (Vec::new(), Vec::new()),
         S::Try {
             body,
             catch,
@@ -286,7 +266,7 @@ pub(crate) fn stmt_parts(s: &hir::Stmt) -> (Vec<&hir::Stmt>, Vec<&hir::Expr>) {
                 .collect(),
         ),
         S::Labeled { body, .. } | S::Block(body) => (body.iter().collect(), Vec::new()),
-        S::Break(_) | S::Continue(_) => (Vec::new(), Vec::new()),
+        S::Break(_) | S::Continue(_) | S::Exhausted => (Vec::new(), Vec::new()),
         S::Try {
             body,
             catch,
@@ -324,6 +304,38 @@ pub(crate) fn expr_suspends(e: &hir::Expr) -> bool {
         || children(e).into_iter().any(expr_suspends)
 }
 
+/// Whether `e` may run other code or write state: a call, an assignment, a
+/// mutation of an array or dictionary, an intrinsic, `await` or `yield`
+/// (see `FnCtx::fresh`).
+pub(crate) fn expr_has_effect(e: &hir::Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Assign { .. }
+            | ExprKind::CompoundAssign { .. }
+            | ExprKind::Update { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::CallHost { .. }
+            | ExprKind::New { .. }
+            | ExprKind::CallVirtual { .. }
+            | ExprKind::CallIface { .. }
+            | ExprKind::CallClosure { .. }
+            | ExprKind::Intrinsic { .. }
+            | ExprKind::InstPrim { .. }
+            | ExprKind::DictSet { .. }
+            | ExprKind::DictDelete { .. }
+            | ExprKind::ArrayPush { .. }
+            | ExprKind::ArrayPop { .. }
+            | ExprKind::Await { .. }
+            | ExprKind::Yield { .. }
+    ) || seq_stmts(e).iter().any(stmt_has_effect)
+        || children(e).into_iter().any(expr_has_effect)
+}
+
+fn stmt_has_effect(s: &hir::Stmt) -> bool {
+    let (stmts, exprs) = stmt_parts(s);
+    stmts.into_iter().any(stmt_has_effect) || exprs.into_iter().any(expr_has_effect)
+}
+
 /// Whether `s` contains an `await` or `yield` (in this function).
 pub(crate) fn stmt_suspends(s: &hir::Stmt) -> bool {
     let (stmts, exprs) = stmt_parts(s);
@@ -350,5 +362,27 @@ pub(crate) fn visit_stmt_mut(s: &mut hir::Stmt, f: &mut dyn FnMut(&mut hir::Expr
     }
     for st in stmts {
         visit_stmt_mut(st, f);
+    }
+}
+
+/// Calls `f` on every expression of `s` (pre-order, with those of nested
+/// statements).
+pub(crate) fn visit_stmt(s: &hir::Stmt, f: &mut dyn FnMut(&hir::Expr)) {
+    let (stmts, exprs) = stmt_parts(s);
+    for x in exprs {
+        visit_expr(x, f);
+    }
+    for st in stmts {
+        visit_stmt(st, f);
+    }
+}
+
+fn visit_expr(e: &hir::Expr, f: &mut dyn FnMut(&hir::Expr)) {
+    f(e);
+    for s in seq_stmts(e) {
+        visit_stmt(s, f);
+    }
+    for c in children(e) {
+        visit_expr(c, f);
     }
 }

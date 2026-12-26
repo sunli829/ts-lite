@@ -213,6 +213,15 @@ impl HostError {
             message: message.into(),
         }
     }
+
+    /// Ends the program with exit code `code` (`process.exit`; cannot be
+    /// caught by TypeScript code).
+    pub fn exit(code: i32) -> Self {
+        Self {
+            kind: error_kind::EXIT,
+            message: code.to_string(),
+        }
+    }
 }
 
 impl<E: std::error::Error> From<E> for HostError {
@@ -232,6 +241,31 @@ pub trait TsValue: Sized {
     fn ts_type() -> String;
     fn to_raw(self, cx: &mut HostCx<'_>) -> Raw;
     fn from_raw(cx: &mut HostCx<'_>, raw: Raw) -> Self;
+}
+
+/// `ToInt32`: truncates toward zero and wraps modulo 2^32; NaN and
+/// infinities give 0.
+fn to_int32(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let t = v.trunc();
+    if t >= i32::MIN as f64 && t <= i32::MAX as f64 {
+        return t as i32;
+    }
+    t.rem_euclid(4_294_967_296.0) as u32 as i32
+}
+
+/// Truncates toward zero and wraps modulo 2^64; NaN and infinities give 0.
+fn to_int64(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let t = v.trunc();
+    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&t) {
+        return t as i64;
+    }
+    t.rem_euclid(18_446_744_073_709_551_616.0) as u64 as i64
 }
 
 macro_rules! prim {
@@ -257,16 +291,22 @@ macro_rules! prim {
 }
 
 prim!(f64, "number", 0, 8, |v| v.to_bits(), |r| f64::from_bits(r));
+// Rust numeric types other than `u8` cross as TypeScript `number`.
 prim!(
     f32,
-    "f32",
-    1,
-    4,
-    |v| v.to_bits() as Raw,
-    |r| f32::from_bits(r as u32)
+    "number",
+    0,
+    8,
+    |v| (v as f64).to_bits(),
+    |r| f64::from_bits(r) as f32
 );
-prim!(i32, "i32", 2, 4, |v| v as u32 as Raw, |r| r as u32 as i32);
-prim!(i64, "i64", 3, 8, |v| v as Raw, |r| r as i64);
+prim!(i32, "number", 0, 8, |v| (v as f64).to_bits(), |r| to_int32(
+    f64::from_bits(r)
+));
+prim!(i64, "number", 0, 8, |v| (v as f64).to_bits(), |r| to_int64(
+    f64::from_bits(r)
+));
+// `u8` stays a byte so that byte arrays keep their compact layout.
 prim!(u8, "u8", 4, 1, |v| v as Raw, |r| r as u8);
 prim!(bool, "boolean", 5, 1, |v| v as Raw, |r| r != 0);
 
@@ -489,9 +529,6 @@ impl<T: HostResult, E: Into<HostError>> HostResult for Result<T, E> {
 pub trait ArrayElem: TsValue + Copy {}
 
 impl ArrayElem for u8 {}
-impl ArrayElem for i32 {}
-impl ArrayElem for i64 {}
-impl ArrayElem for f32 {}
 impl ArrayElem for f64 {}
 impl ArrayElem for bool {}
 
@@ -530,7 +567,8 @@ fn class_name<T: 'static>() -> String {
 
 unsafe extern "C" fn drop_host_box<T>(ptr: *mut c_void) {
     if !ptr.is_null() {
-        // SAFETY: allocated with `Box::into_raw(Box::new(value))` in `HostClass::constructor`.
+        // SAFETY: allocated with `Box::into_raw(Box::new(value))` in
+        // `HostClass::constructor`.
         unsafe { drop(Box::from_raw(ptr as *mut T)) };
     }
 }
@@ -585,7 +623,8 @@ impl<T: 'static> HostClass<T> {
         self
     }
 
-    /// Adds an instance method; the closure receives `&mut T` as its first parameter.
+    /// Adds an instance method; the closure receives `&mut T` as its first
+    /// parameter.
     pub fn method<M>(mut self, name: &str, f: impl IntoHostMethod<T, M>) -> Self {
         self.last_ctor = false;
         self.def.methods.push(FnDef {
@@ -600,7 +639,8 @@ impl<T: 'static> HostClass<T> {
         self
     }
 
-    /// Names the parameters of the last added constructor or method (for `.d.ts`).
+    /// Names the parameters of the last added constructor or method (for
+    /// `.d.ts`).
     pub fn with_param_names(mut self, names: &[&str]) -> Self {
         if let Some(f) = self.last() {
             f.param_names = names.iter().map(|n| n.to_string()).collect();
@@ -658,7 +698,8 @@ impl<T: 'static> TsValue for HostRef<T> {
     }
 
     fn from_raw(cx: &mut HostCx<'_>, raw: Raw) -> Self {
-        // SAFETY: `raw` is a live host object of class `T` created via `host_obj_new`.
+        // SAFETY: `raw` is a live host object of class `T` created via
+        // `host_obj_new`.
         let ptr = unsafe { (cx.api.host_obj_ptr)(cx.cx, raw) } as *mut T;
         assert!(
             !ptr.is_null(),
@@ -760,7 +801,8 @@ into_host_members!(A, B, C, D);
 into_host_members!(A, B, C, D, E);
 into_host_members!(A, B, C, D, E, G);
 
-/// A native host module: functions and host classes that TypeScript code imports.
+/// A native host module: functions and host classes that TypeScript code
+/// imports.
 pub struct HostModule {
     name: String,
     funcs: Vec<FnDef>,

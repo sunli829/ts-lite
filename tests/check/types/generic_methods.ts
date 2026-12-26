@@ -2,7 +2,7 @@ class A {
   id<T>(x: T): T {
     return x;
   }
-  plain(x: i32): i32 {
+  plain(x: number): number {
     return x;
   }
   bounded<T extends string>(x: T): T {
@@ -10,12 +10,12 @@ class A {
   }
 }
 class B extends A {
-  plain<T>(x: T): i32 {
+  plain<T>(x: T): number {
     return 1;
   }
 }
 const a = new A();
-a.id<i32, string>(1);
-a.plain<i32>(1);
-a.bounded<i32>(1);
+a.id<number, string>(1);
+a.plain<number>(1);
+a.bounded<number>(1);
 const n: string = a.id(5);

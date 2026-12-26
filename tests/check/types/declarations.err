@@ -4,7 +4,7 @@ error[TSL1008]: parameter `x` needs a type annotation
 1 | function untyped(x) {
   |                  ^
   |
-  = help: implicit `any` is not supported; write the type, or `any` explicitly
+  = help: implicit `any` is not supported; write the type
 
 error[TSL3003]: `dup` is declared more than once
  --> declarations.ts:8:10

@@ -1,9 +1,3 @@
-error[TSL0900]: using namespace `N` itself as a value is not supported; use its members
- --> namespaces.ts:9:11
-  |
-9 | const a = N;
-  |           ^
-
 error[TSL2003]: cannot find function `N.g` in this scope
   --> namespaces.ts:10:11
    |

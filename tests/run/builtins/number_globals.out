@@ -1,0 +1,10 @@
+42 1 0 NaN 3
+9007199254740991 2.220446049250313e-16 NaN Infinity
+true false true false
+false false true
+true false 255 12 350
+31 0.5 35 12
+false true 2
+number true
+1,2.5
+6 3.5

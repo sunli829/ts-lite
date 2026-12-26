@@ -1,3 +1,5 @@
+import { call2 } from "reflect";
+
 // Method overloads (instance, static, virtual, super) and generic overloads.
 
 // 1. Instance & static method overloads, inheritance, virtual dispatch, super.
@@ -57,7 +59,7 @@ console.log(w1.length, w1[0], w2[0], w2[1], w3[0]);
 
 function sumOrJoin(mode: "sum", ...xs: number[]): number;
 function sumOrJoin(mode: "join", ...xs: string[]): string;
-function sumOrJoin(mode: string, ...xs: any[]): number | string {
+function sumOrJoin(mode: string, ...xs: (number | string)[]): number | string {
   if (mode === "sum") {
     let total = 0;
     for (let i = 0; i < xs.length; i++) total += Number(xs[i]);
@@ -81,8 +83,10 @@ class Box<T> {
   // Non-generic overload + generic overload on a generic class!
   fold(f: (acc: T, x: T) => T): T;
   fold<U>(f: (acc: U, x: T) => U, init: U): U;
-  fold(f: any, init?: any): any {
-    let acc: any;
+  // The implementation sees the callback as `unknown` and calls it through
+  // reflection; each overload's result is checked against its return type.
+  fold(f: unknown, init?: unknown): unknown {
+    let acc: unknown;
     let start = 0;
     if (init !== undefined) {
       acc = init;
@@ -91,7 +95,7 @@ class Box<T> {
       start = 1;
     }
     for (let i = start; i < this.items.length; i++) {
-      acc = f(acc, this.items[i]);
+      acc = call2(f, acc, this.items[i]);
     }
     return acc;
   }
