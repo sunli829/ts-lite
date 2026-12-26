@@ -25,9 +25,9 @@
 
 ### 非目标
 
-- **不支持 JavaScript**：不接受 `.js` 输入，也不把 TS 编译成 JS 再执行；运行时语义不需要与 JS/Node 保持一致，凡是 JS 语义拖累性能或类型安全的地方，一律按“强类型语言”的方式重新定义（见 1.5）。
+- **不支持 JavaScript**：不接受 `.js` 输入，也不把 TS 编译成 JS 再执行；运行时语义不需要与 JS/Node 保持一致，凡是 JS 语义拖累性能或类型安全的地方，一律按“强类型语言”的方式重新定义（见 1.5）。（多平台方案中的 Web 目标把 JS 作为输出格式、实现的仍是 ts-lite 的语义，见 `platforms.md`。）
 - 不追求运行任意 npm 包，不实现 ECMAScript 语义。
-- 不支持代价会扩散到无关代码、或很少有人使用的动态特性：`eval`、`new Function`、运行时修改原型、`Proxy`、`with` 等（完整列表与替代写法见 1.2.3）。常用的动态写法（如 `any`）支持，但会给出性能警告。
+- 不支持代价会扩散到无关代码、或很少有人使用的动态特性：`eval`、`new Function`、运行时修改原型、`Proxy`、`with` 等（完整列表与替代写法见 1.2.3）。常用的动态写法（如 `any`）支持，但会给出性能警告。**第一版改为不支持任何动态特性（反射除外），`any` 与动态层整体移除，见 11.14。**
 - 不做 Node.js / 浏览器 API 兼容层（宿主需要什么就通过 Rust 注册什么）。
 
 ### 核心思路
@@ -40,6 +40,8 @@ ts-lite 反其道而行：**把 TypeScript 的类型当作真实的、可信的�
 - 同一份类型化 IR 既能翻译成机器码，也能翻译成高效的寄存器字节码。
 
 这本质上是把 TS 当作一门“长得像 TS 的 Go/Swift”来编译。
+
+> 本节以下关于动态层的“按使用付费”设计已由 11.14 取代：第一版移除 `any` 与动态层，类型未知的值只有 `unknown`，经显式收窄使用。
 
 对于类型无法静态确定、但很常用的写法（`any`、动态对象等），ts-lite **按使用付费**：
 
@@ -59,9 +61,23 @@ ts-lite 反其道而行：**把 TypeScript 的类型当作真实的、可信的�
 - **类型如实描述值，约束放在类型系统中**：每个特性都要能用 TypeScript 的类型系统描述，并且静态类型就是运行时可能取到的值的集合。`string` 就是 `string`，不可能是 `undefined`，所以不会出现“判断一个 `string` 是不是 `undefined`”的代码路径。官方声明本身不严密时（例如正则匹配结果 `RegExpMatchArray` 声明为 `Array<string>`，未参与匹配的分组实际却是 `undefined`），ts-lite 采用如实的类型（`Array<string | undefined>`），由类型检查要求使用者处理缺失的情况（`m[1] ?? ""`、`m[1]!`），而不是沿用官方类型再靠运行时检查兜底。
 - 每一处与官方不一致的地方都记录在 `docs/ts-differences.md`。
 
+### 编译器不为具体 API 开口子
+
+编译器（语法层、类型检查、HIR / MIR、解释器与 JIT 后端）只实现**语言本身**，不按名字识别某个标准库或宿主 API（如 `Math.sqrt`、`JSON.parse`、`Object.assign`、`"abc".slice`）来改变它的类型规则、生成专门的代码或改写调用。标准库和宿主 API 与用户写的库处于同等地位：**标准库能做到的，用户脚本也必须能做到**。用户自己写一个与 `Promise.all`、`JSON.parse<T>` 签名和行为相同的函数，应当得到同样的类型推断和同样的运行结果。
+
+- **前导库没有特权**：前导库只能使用对用户代码同样开放的机制，包括 TS 声明与实现、类型系统、宿主函数 / 宿主模块绑定、类型反射（8.4）。如果标准库需要某种能力，就把它做成语言或公开模块的一部分，让用户也能用。
+
+- **类型由前导库的 TS 声明描述**：标准库 API 的签名一律写在前导库（`crates/tsl-driver/prelude/*.ts`）中，类型检查器对它们与对用户代码一视同仁。能用 TS 实现的就用 TS 实现。
+- **运行时能力走通用的绑定机制**：需要 Rust 实现的 API，由前导库中的声明通过统一的语法绑定到运行时原语（与宿主函数是同一类机制）。编译器只认识“原语”这一通用概念，不认识 API 的名字；原语可以对应一条机器指令（如 `sqrt`、`floor`），由后端按原语而不是按 API 名字生成代码，因此不损失性能。
+- **类型写不出来时补通用能力**：某个 API 的类型用 TS 写不出来（如元组参数、按目标类型解析），要么补**通用的**语言或类型系统能力，使所有代码都能受益；要么不支持，并记入 `ts-differences.md`。不得为这个 API 在编译器里单独处理。
+- **优化只作用于通用机制**：内联、逃逸分析、去虚拟化等对所有代码一视同仁，不针对某个 API 的名字。
+- **补的通用能力本身也必须能被类型系统描述**：新增的语言或类型能力要能按 TS 的类型规则解释——泛型代码对照它的签名就能检查通过（参数化泛型），不能依赖单态化之后“按实例检查”才成立（那是模板，不是 TS 的泛型）；原语的结果必须就是它声明的类型的值，不能有“先占位、之后再填”的值（如对任意 `T` 返回零值的 `zero<T>()`，类实例没有合法的零值）。TS 自己也只能描述签名、写不出实现的 API（如 `Promise.all` 的元组重载），实现走能被描述的写法：按 TS 的规则把元组元素当作联合处理，结果经运行时检查的类型断言得到，而不是为它发明逐元素精确类型的展开。
+
+现有实现中违反这条原则的地方（截至 2026-12）列在 11.12，作为下一阶段要清除的技术债。
+
 ### 核心与标准库扩展的划界
 
-- **语言层**放在核心（语法层、检查器、HIR / MIR、运行时）：ECMAScript 规范定义的语法与内建对象，例如正则字面量与 `RegExp`、`JSON`、`Map` / `Set`、`Date`、`Promise`。它们可以使用运行时内建运算（`Intrinsic`）与前导库（prelude）。
+- **语言层**放在核心（语法层、检查器、HIR / MIR、运行时）：ECMAScript 规范定义的语法与内建对象，例如正则字面量与 `RegExp`、`JSON`、`Map` / `Set`、`Date`、`Promise`。它们写在前导库（prelude）中，需要运行时能力时通过通用的原语绑定机制使用运行时内建运算（见上一条原则）。
 - **宿主 API** 不进核心：网络、文件系统（fs）、加密（crypto）等不属于 ECMAScript 的能力，各自做成独立的 crate，通过宿主扩展机制（宿主函数 / 宿主模块）注册到 VM。
 
 ---
@@ -73,7 +89,7 @@ ts-lite 反其道而行：**把 TypeScript 的类型当作真实的、可信的�
 | 类别 | 支持内容 | 备注 |
 |------|----------|------|
 | 基础类型 | `boolean`、`number`、`string`、`null`、`undefined`、`void`、`never` | `null` 与 `undefined` 是两个不同的值与类型（同 TS 的 `--strict`；C3 之前合并为同一个空值） |
-| 扩展数值类型 | `i32`、`i64`、`u8`、`f32`、`f64`（编译器内建类型） | 见 1.3 |
+| 数值类型 | 只有 `number`（同 TS） | 2026-12-22 起去掉用户可见的 `i32` 等整数类型，见 1.3 |
 | 变量 | `let`、`const`、`var` | `var` 按函数作用域提升，无额外开销 |
 | 函数 | 函数声明、箭头函数、闭包、默认参数、剩余参数 | 闭包捕获按引用（盒子化被修改的变量） |
 | 类 | 字段、方法、构造函数、`extends` 单继承、`implements`、`static`、`private`/`protected`/`readonly`、抽象类 | 类是**封闭的**：字段集合在编译期固定 |
@@ -114,7 +130,6 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 |------|----------|------|
 | `var`、`namespace`、`declare global`、getter/setter | 语法层面消解 | P0 |
 | 条件类型、映射类型、模板字面量类型 | 泛型全部单态化，类型检查器把它们求值成具体类型后擦除 | P0 |
-| 交叉类型构造值（`{...a, ...b}` 得到 `A & B`） | 生成合并后的匿名结构体 | P0 |
 | 可选属性上的 `delete obj.x` | 等价于置空 | P0 |
 | 字面量路径的动态 `import()` | 编译期解析，运行时延迟加载 | P0 |
 | `keyof T` 与 `obj[k]`（`k: keyof T`） | `k` 编译为小整数枚举，`obj[k]` 编译为按字段的跳转表 | P1 |
@@ -122,7 +137,7 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 | `bigint` | 堆上任意精度整数（小值内联） | P1 |
 | 抛出非 `Error` 值 | 装箱为通用 `Value`；`catch (e)` 的 `e` 本来就是 `unknown` | P1 |
 | `this` 参数、`call`/`apply`/`bind` | `this` 作为隐式首参；`bind` 生成闭包 | P1 |
-| `Object.keys/values/entries/assign`（随标准库实现，见 8.2） | 类实例使用编译期生成的字段元数据（P1）；动态对象按形状遍历（P2） | P1 / P2 |
+| `Object.keys/values/entries`（随标准库实现，见 8.2） | 类实例使用编译期生成的字段元数据（P1）；动态对象按形状遍历（P2） | P1 / P2 |
 | **显式的 `any`** | 通用 `Value` 表示，一切操作走动态运行时（见 3.9）；赋给静态类型变量时插入检查型转换 | P2 |
 | 不安全转换 `x as unknown as T` | 变为运行时检查转换：目标是类时比较 `TypeDesc`；目标是接口/对象类型时做结构检查并生成 itable；失败抛 `TypeError` | P2 |
 | 动态对象上增删属性 | 赋给 `any` 的对象字面量是动态对象，可以增删属性（隐藏类迁移，`delete` 后转为字典模式） | P2 |
@@ -131,7 +146,7 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 
 | 特性 | 不支持的原因 | 替代写法 |
 |------|--------------|----------|
-| `eval`、`new Function` | 需要运行时内嵌编译器；直接 `eval` 还会让所在函数的局部变量全部搬到堆上 | 写成普通函数；需要运行时加载脚本时，由 Rust 宿主调用 `vm.load_file` 加载新模块 |
+| `eval`、`new Function` | 需要运行时内嵌编译器；直接 `eval` 还会让所在函数的局部变量全部搬到堆上 | 写成普通函数；需要运行时加载脚本时，由 Rust 宿主用新的 VM 加载新模块（`vm.load(name, source)`） |
 | 非字面量路径的动态 `import()` | 需要运行时编译 | 用字面量路径，或由宿主加载 |
 | 运行时修改原型（`C.prototype.m = …`、`Object.setPrototypeOf`、`__proto__`） | 代价扩散：整个类及其子类的方法调用都要变成动态分派 | 继承、组合，或把可替换的行为声明为函数类型的字段 |
 | 给类实例或静态类型对象添加未声明的属性 | 代价扩散：所有对象都得能挂额外属性表 | 声明可选字段，或使用 `Map`；经由 `any` 尝试时运行时抛 `TypeError` |
@@ -140,6 +155,8 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 | 装饰器 | 嵌入场景很少使用；改变形状的装饰器会让类布局不确定 | 显式调用包装函数（如有需求，后续可考虑支持不改形状的方法装饰器） |
 | `arguments` | 现代 TS 已用剩余参数取代 | `...args: T[]` |
 | 稀疏数组（越过 `length` 写入、不可空元素类型的 `new Array(n)`） | 每次读取都要检查空洞 | `new Array(n).fill(x)`、`Array.from({ length: n }, f)`；稀疏数据用 `Map<number, T>` |
+| 交叉类型 `A & B`（TSL1012） | 值的形状必须是一个确定的布局，交叉类型只是“同时满足多个类型”的约束，没有对应的值表示 | `interface AB extends A, B {}`，或写出合并后的对象类型；合并值用展开 `{ ...a, ...b }` |
+| `Object.assign` | 结果类型是交叉类型，且原地修改目标的形状 | 展开 `{ ...a, ...b }`，或逐字段赋值 / `for...in` |
 | 以 `symbol` 为键的属性 | 很少使用（内置的 `Symbol.iterator` 等由编译器直接识别，仍然支持） | 字符串键或 `Map` |
 | 隐式 `any`（函数参数未标注类型） | 会在不知不觉中产生大量动态代码 | 标注类型；确实需要动态值时显式写 `any` |
 | `with` | 严格模式下本来就不合法 | — |
@@ -180,7 +197,7 @@ warning[TSL-P2001]: property access on 'any' uses dynamic lookup
   ```
 
 - **就地放行**：`// @tsl-allow TSL-P2001` 作用于下一行，`// @tsl-allow-file TSL-P2001` 作用于整个文件。放行注释必须写明警告码，防止一行注释把所有警告都压掉。
-- **严格模式**：`--deny-dynamic` 把所有 P2 当作错误，得到“纯静态子集”，适合性能关键的模块。可以按目录配置，例如 `src/core/**` 严格、`scripts/**` 宽松。
+- **严格模式**：（已删除，见 11.14 D2）v1 没有动态层，`--deny-dynamic` 无事可做。
 - **性能报告**：`tsl check --perf-report` 按函数汇总动态用法，并标出位于循环内的动态用法（这些最值得先改）。
 - **运行时统计**（调试构建）：可开启内联缓存统计，列出未命中最多的动态访问点，与编译期报告对照。
 
@@ -196,27 +213,25 @@ warning[TSL-P2001]: property access on 'any' uses dynamic lookup
 | `TSL-P2005` | P2 | 运行时检查的 `as` |
 | `TSL-P2006` | P2 | `any` 上的运算符 |
 
-驱动层统一处理放行注释（`@tsl-allow` 作用于下一行，`@tsl-allow-file` 作用于全文件，都要写明警告码）。`tsl check` 默认显示 P2；`--perf-verbose` 同时显示 P1；`--deny-dynamic` 把 P2 变成错误；`--perf-report` 按顶层函数 / 方法汇总 P1、P2 的数量。嵌入方通过 `VmConfig::deny_dynamic` 开启严格模式，`Vm::warnings()` 取得警告（不含 P1）。`tslite.json` 项目配置与按目录设置严格模式尚未实现（目前只有单文件）；运行时统计推迟到 M5。
+驱动层统一处理放行注释（`@tsl-allow` 作用于下一行，`@tsl-allow-file` 作用于全文件，都要写明警告码）。`tsl check` 默认显示 P2；`--perf-verbose` 同时显示 P1；`--perf-report` 按顶层函数 / 方法汇总 P1、P2 的数量。嵌入方通过 `Vm::warnings()` 取得警告（不含 P1）。`--deny-dynamic` / `VmConfig::deny_dynamic` 已随动态层删除（11.14 D2）。运行时统计推迟到 M5。
 
 ### 1.3 数值类型
 
-TS 只有 `number`（f64）。要达到 Go 的性能必须有真正的整数。由于不依赖 tsc，ts-lite 直接把它们作为**编译器内建类型**，不需要任何声明文件或品牌类型技巧：
+**只有 `number`（2026-12-22 起，同 tsc）**：用户代码中的数值类型只有 `number`（IEEE 754 双精度），`/`、`%`、溢出、除零、位运算与转换均同 JS。早先作为用户可见内建类型的 `i32` / `i64` / `u8` / `f32` / `f64` 及同名转换函数已从用户代码中去掉（写出来是 TSL2002 “找不到类型” / TSL2003 “找不到函数”）。原因：nsh 等现有 TSX 代码按 JS 语义写（如 `xs.length / 2` 期望得到小数），整数类型会悄悄改变结果；而与 tsc 一致是首要目标（0 节）。
 
-| 类型 | 表示 |
-|------|------|
-| `number` / `f64` | 64 位浮点（`f64` 是 `number` 的别名） |
-| `f32` | 32 位浮点 |
-| `i32` / `i64` | 32 / 64 位有符号整数 |
-| `u8` | 8 位无符号整数（主要用于字节数组） |
+内部表示仍保留整数：
 
-规则：
-
-- 整数溢出按二进制补码回绕（与 Go 一致）；整数的 `/` 是截断除法，除零抛 `RangeError`；`%` 对整数是取余。
-- **字面量按上下文定型**：`let i: i32 = 0`、`f(1)`（参数为 `i64`）都无需转换；没有上下文时，整数字面量与小数字面量都是 `number`。
-- **只允许无损的隐式拓宽**：`u8 → i32 → i64`、`i32 → f64`、`f32 → f64`。其余转换（如 `number → i32`、`i64 → i32`）必须显式写 `i32(x)` 等内建转换函数，编译器给出明确的错误和修改建议。这与 Go、Swift 一样，避免了“看似整数运算，实际走浮点”的隐蔽性能问题。
-- 未标注的 `number` 永远是 f64（IEEE 754）。
-- **显式转换的语义**（已实现）：浮点转整数时先向零截断，再按 2^32 / 2^64 取模回绕，`NaN` 与无穷变为 0（与 JS 的 `ToInt32` 一致，因此 `i32(x)` 与 `x | 0` 结果相同）；转 `u8` 保留低 8 位。转换函数的参数单独定型，`i32(4294967297)` 先得到 `number` 再转换，而不要求字面量本身放得进 `i32`。其他内建转换：`f64(x)` / `Number(x)`（字符串按数字字面量解析，失败为 `NaN`）、`String(x)`、`Boolean(x)`（真值规则）。
-- **优化（后续阶段）**：对 `number` 类型的循环变量做整数范围推断，证明安全时降级为 i32/i64。
+- **前导库与扩展模块**（`in_prelude`：`prelude/` 与虚拟扩展模块）仍可使用 `i32` / `i64` / `u8` / `f32` / `f64` 及转换函数，用于字节数组（`u8[]` 是 `Buffer` 的存储）、宿主原语的签名与性能敏感的实现。用户代码读到这些内部类型的值时，编译器自动插入到 `number` 的转换；把 `number` 传给内部类型的参数时自动插入截断转换（`ToInt32` 语义：向零截断，按 2^32 / 2^64 取模回绕，`NaN` 与无穷为 0；转 `u8` 取低 8 位）。
+- **嵌入 API**：Rust 侧的 `i32` / `i64` / `f32` 在边界上即 `number`（`TsValue` 按上面的规则转换，`get_func::<(i32,), i32>` 可调用参数为 `number` 的函数），因此宿主声明中只出现 `number`；`u8` 保持为字节类型，`Vec<u8>` / `&[u8]` 对应 `u8[]`（用户代码可直接传数值数组字面量）。可借用的切片元素只有 `u8`、`f64`、`bool`。
+- **内部整数优化（2026-12-22）**：对可证明为整数的值在 MIR 中改用整数表示，结果与 f64 语义一致（JIT、解释器与 node 对照一致）：
+  - **循环计数器**：`i++` 先经复制传播成 `i = i + 1`，再由 `narrow_int_loops` 收窄能静态证明的循环。证明不了时由 `version_int_loops` 做**循环版本化**：进入循环前检查初值是 `i32` 整数（可能为 `-0` 时再检查不是 `-0`）、步长方向正确、上界加一步不越出 `i32`，并把上界取整成 `i32`（`i < n` 即 `i < ceil(n)`，`i <= n` 即 `i <= floor(n)`）；检查通过走整数版循环，否则走原样复制的 f64 循环；出口处把计数器转回 f64。
+  - **整数区间分析**（`integer_arithmetic`）：按到达定义求每个 f64 值的整数区间（±2^53 内），位运算、下标等需要整数的地方改用 `i64` 影子值，不再做 f64 → 整数转换。
+  - **常量折叠**：`ToInt32(I32ToF64(x))` → `x`，`x | 0` → `x`，除以 2 的幂改为乘以其倒数。
+  - **函数级版本化**（`version_int_params`）：参数经复制、加减流到循环里的整数用处（下标、`ToInt32`），且该循环未被循环版本化处理时，函数入口检查这些参数是 `i32` 整数且不是 `-0`，通过则进入整数副本（参数改由其 `i32` 值重新赋值，区间分析由此得知其范围），否则进入原样副本（变量另起，两份的分析互不干扰）。同时生成一个参数为 `i32` 的**整数版函数**（同名，调用栈不变）；实参可证明为 `i32` 整数的调用（如递归调用）直接调用它，不经入口检查。只看数据流，不看函数名；函数规模有上限。
+  - **区间分析的补充**：数组访问成功后，其下标来源的范围收窄到合法下标（`0..=i32::MAX-1`）；`ToIndex` 与两侧都可追踪的比较改用影子值；参与整数计算、且每处读取都可追踪的变量全部改读影子值（需要 `number` 处再转回），其 f64 计算链随之删除。
+  - **JIT**：下标由整数转换而来时直接用原整数（`ToIndex`、typed array 下标），其余用“转 `i32` 再转回比较”的短序列；`ToInt32` 的快速路径是一次饱和转换，饱和时才走慢路径。
+  - **前导库**：`Math.imul` 改为一次 `i32` 乘法（可内联）。
+  - **效果**：与改动前（用户代码写 `i32`）成对交替测量的中位数比值（本机测量期间波动大，约 ±10%）：fib、methods、mandelbrot、binary_trees、spectral_norm、strings、json_parse 在 0.95~1.1 之间，nbody 1.1~1.16、dispatch 1.1~1.3、escape_sra 1.2（热循环与改动前相同），sieve 1.27~1.36（基准改用 `Uint8Array`，同 node 版本；原为 `u8[]`）。quicksort 整体 1.5：排序部分与旧版（`i32[]`）相差约 1.1~1.2 倍，其余来自数据准备（全局变量 `seed` 现为 f64）。函数级版本化的开 / 关对比：二分查找 276 → 147 ms，递归分治（每层只做几次循环，不触发）不变。
 
 `bigint` 支持，代价见 1.2。
 
@@ -225,7 +240,7 @@ TS 只有 `number`（f64）。要达到 Go 的性能必须有真正的整数。�
 ts-lite 不使用官方 TypeScript 编译器（tsc）或 Node.js 做任何事情——既不参与执行，也不参与类型检查或测试：
 
 - **语法**沿用 TypeScript，由 oxc 解析（2.2），因此现有的语法高亮、格式化工具仍然可用。
-- **类型规则以本文档为准**。大方向与 TS 一致（结构化类型、类型收窄、泛型），但不追求与 tsc 逐条一致：tsc 的历史包袱与边角规则可以不实现，ts-lite 自己的需要（内建整数类型、1.5 中的语义）可以直接加入。
+- **类型规则以本文档为准**。大方向与 TS 一致（结构化类型、类型收窄、泛型），但不追求与 tsc 逐条一致：tsc 的历史包袱与边角规则可以不实现，ts-lite 自己的需要（1.5 中的语义）可以直接加入。
 - **内建声明**：语言内建（8.1）的类型声明放在 `prelude/` 中，用 TS 声明语法书写，由 ts-lite 自己的编译器读取，不是给 tsc 用的。
 - **编辑器支持**：不提供语言服务器（LSP）。命令行 `tsl check`（配合 `--decl` 读取宿主声明）给出与编译时相同的诊断；编辑器可借助官方 TS 工具做语法高亮等基础功能，但类型检查以 `tsl check` 为准。
 - **没有兼容性承诺**：ts-lite 接受的程序不保证 tsc 也接受，反之亦然。不支持的特性（1.2.3）报明确的错误并给出替代写法；ts-lite 额外的检查只给警告。
@@ -238,7 +253,6 @@ ts-lite 不使用官方 TypeScript 编译器（tsc）或 Node.js 做任何事情
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| 整数类型溢出 | 无整数类型 | 二进制补码回绕（同 Go） |
 | 数组越界读 | 返回 `undefined` | 在期望 `undefined` 的位置（`??`、`=== undefined`、`?.`、条件、`T \| undefined` 类型的值，见 3.8）得到 `undefined`；作为 `T` 使用时抛 `RangeError` |
 | `==` | 带隐式类型转换 | 等同于 `===`（包括 `any` 值之间的比较：比较 tag 与内容，不做转换），只有 `null == undefined` 为真 |
 | 隐式转换 | 规则复杂 | 只保留以下几种，且规则固定：`str + x` 把 `x` 格式化为字符串；一元 `+str` 解析为数字（失败为 `NaN`）；条件判断中 `false`、空值、`0`、`NaN`、`""` 为假，其余为真。都是 P0。**当前实现（M0）**：`&&` / `||` 的结果总是 `boolean`（操作数按真值规则判断），尚不返回操作数本身的值 |
@@ -401,8 +415,8 @@ GC 只有单线程增量标记一种实现，没有对应的 feature（后台并
 
 | TS 类型 | 运行时表示 | 大小 |
 |---------|-----------|------|
-| `boolean` | `u8`（0/1） | 1 |
-| `number` / `f64` | `f64` | 8 |
+| `boolean` | `u8`（0/1；`undefined` / `null` 为 2 / 4，见 11.19） | 1 |
+| `number` / `f64` | `f64`（`undefined` / `null` 为两个 signaling NaN，见 11.19） | 8 |
 | `i32` / `i64` / `u8` / `f32` | 对应机器类型 | 4/8/1/4 |
 | `string` | `GcRef<Str>`（不可变） | 8 |
 | `class C` 实例 | `GcRef<C>`，指向定长结构体 | 8 |
@@ -412,7 +426,7 @@ GC 只有单线程增量标记一种实现，没有对应的 feature（后台并
 | 一般联合 / `unknown` | 见 3.3 | 16 |
 | 函数类型 | `GcRef<Closure>`（函数指针 + 捕获环境） | 8 |
 | 接口类型 | 胖指针：`(data: GcRef, itable: *const ITable)` | 16 |
-| 元组 `[A, B]` | 不可逃逸时拆成标量；否则堆上定长结构体 | — |
+| 元组 `[A, B]` | 元素表示相同（全是引用，或全是同一数值/布尔类型）时是数组（当作数组不复制，见 11.18）；否则堆上定长结构体；不可逃逸时都拆成标量 | — |
 | 对象字面量类型 `{x: number}` | 匿名结构体（等价于编译器生成的类） | 8 |
 
 ### 3.2 对象布局
@@ -478,6 +492,7 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 **当前实现（M1.3b）**，与上面设计的差异：
 
 - **接口值是普通的对象指针（8 字节），不是胖指针。** 经接口访问成员时，从对象头的 `type_id` 得到类号，再查一张稠密表 `itable_index[类 × 接口]` 得到 itable（字段的偏移/大小/是否引用，方法的实现函数）。代价是每次访问多两次读取；好处是接口值与类引用一样大小、可以直接存入数组和字段，不需要转换。
+- 字符串与数组也是接口值（D6）：按前导库给原型的方法结构匹配，`length` 经合成的读写函数接入（给数组赋小于原长的值截断，更大或非法为 `RangeError`，给字符串赋值 `TypeError`）。每种数组类型有自己的 GC 类型号（`ArrayNew` 带类型号；运行时或宿主造出的数组在进入类型化代码时由 `ArrayTag` 补上），itable 表中类之后依次是字符串行、按元素表示的后备行、每种数组类型一行，所以 `Dog[]` 与 `Cat[]` 可各用各的实现满足同一接口；`readonly T[]` 与 `T[]` 共用一行；检查器记录数组上转（`Dog[]` 当作 `readonly Animal[]`，嵌套数组逐层），为子类型的数组生成父类型实现的行。没有自己的行的数组（经 `any` 转来）退回元素表示的后备行。
 - itable 在编译期为“程序中被动态访问的每个接口类型 × 每个按结构满足它的具体类”全部生成，因此接口到接口的转换、类到接口的转换在运行时都不需要任何操作。
 - **整程序值流分析**（`tsl-mir/src/flow.rs`，`resolve_flows`，在去虚拟化之前运行一次）：对整个程序求每个变量可能装着什么——哪些类的对象、哪些函数的闭包、哪种类型的数组（按“由什么产生”区分，不区分单个对象，也不区分调用处）。某处所有可能的值给出同一个结果时，动态操作改为静态操作：
   - 接口与 `any` 的字段读写 → 固定偏移的字段访问；接口方法、虚方法、函数值调用 → 直接调用；只读一个字段的取值函数直接当字段读；没有 itable、要按名字读的对象，字段的静态类型已保证转换原样通过时，也当字段读。
@@ -922,7 +937,7 @@ pub enum ExecMode {
 use ts_lite::{Vm, VmConfig, TypedFunc};
 
 fn main() -> ts_lite::Result<()> {
-    let mut vm = Vm::new(VmConfig::default());
+    let mut vm = Vm::with_config(VmConfig::default());
 
     // 静态链接的宿主模块（见 6.2）
     vm.register_module(host::math_ext())?;
@@ -930,11 +945,12 @@ fn main() -> ts_lite::Result<()> {
     // 动态链接的原生模块（见 6.8）
     vm.load_native("plugins/libimage_ext.so")?;
 
-    // 编译并加载
-    let module = vm.load_file("scripts/main.ts")?;
+    // 编译并加载（运行顶层代码）
+    let source = std::fs::read_to_string("scripts/main.ts")?;
+    vm.load("main.ts", &source)?;
 
-    // 强类型获取 TS 导出函数：签名在加载时与 TS 声明对照校验
-    let add: TypedFunc<(i32, i32), i32> = module.get_func(&vm, "add")?;
+    // 强类型获取 TS 导出函数：签名在获取时与 TS 声明对照校验
+    let add: TypedFunc<(i32, i32), i32> = vm.get_func("add")?;
     let r = add.call(&mut vm, (1, 2))?;
     assert_eq!(r, 3);
     Ok(())
@@ -965,7 +981,7 @@ mod math_ext {
 ```ts
 // main.ts
 import { clamp, readConfig } from "host:math";
-export function add(a: i32, b: i32): i32 { return a + b; }
+export function add(a: number, b: number): number { return a + b; }
 ```
 
 - 宏在编译期生成：参数 / 返回值的转换胶水代码 + 函数签名描述。模块注册到 VM 后，编译器直接用这份签名检查 `import` 它的 TS 代码，不需要任何声明文件。
@@ -977,8 +993,8 @@ export function add(a: i32, b: i32): i32 { return a + b; }
 | Rust | TS | 传递方式 |
 |------|----|---------|
 | `bool` | `boolean` | 值 |
-| `i32` / `i64` / `u8` / `f32` | `i32` / `i64` / `u8` / `f32` | 值 |
-| `f64` | `number` | 值 |
+| `f64` / `i32` / `i64` / `f32` | `number` | 值（整数按 `ToInt32` 等截断回绕，见 1.3） |
+| `u8` | `u8`（内部字节类型，用户代码传数值） | 值 |
 | `&str` | `string` | 借用，零拷贝（调用期间有效） |
 | `String` | `string` | 返回时拷贝进 GC 堆 |
 | `Option<T>` | `T \| null` | |
@@ -1008,7 +1024,7 @@ vm.load("main.ts", r#"import { clamp, parse as toInt } from "host:math"; ..."#)?
 ```
 
 - TS 侧只支持具名导入 `import { a, b as c } from "模块名"`；模块不存在报 `TSL2020`，没有该导出报 `TSL2021`，导入名与其他声明重复报 `TSL3003`。模块中的函数只有导入后可见；`Vm::register_fn` 注册的全局宿主函数仍然直接可见，且可被同名声明遮蔽。导入的函数也可以当作值传递。
-- `HostModule::func` 接受 Rust 闭包（`Fn`：宿主函数可能在运行中被再次调用，见 M3.3b；需要状态时用宿主数据或 `Cell` / `RefCell`），参数与返回值的 TS 类型由 Rust 类型推出（`TsValue` trait，与 `TypedFunc` 共用）：`bool`、`i32`、`i64`、`u8`、`f32`、`f64`、`String`、`Option<T>`（`T | null`，原始类型自动装箱 / 拆箱）、`Vec<T>`（`T[]`，复制）；返回值另可为 `()` 与 `Result<T, E: Into<HostError>>`。闭包可以把 `&mut HostCx` 作为第一个参数，用 `cx.data::<T>()` 取宿主数据（`Vm::set_data` 设置、`Vm::data` 读取，加载前后都可设置）。`raw_func` 保留原始值接口。TS 名字按给定字符串原样使用（`snake_case` 到 `camelCase` 的转换由 M3.2 的宏完成）。
+- `HostModule::func` 接受 Rust 闭包（`Fn`：宿主函数可能在运行中被再次调用，见 M3.3b；需要状态时用宿主数据或 `Cell` / `RefCell`），参数与返回值的 TS 类型由 Rust 类型推出（`TsValue` trait，与 `TypedFunc` 共用）：`bool`、`f64` / `i32` / `i64` / `f32`（均为 `number`）、`u8`、`String`、`Option<T>`（`T | null`，原始类型自动装箱 / 拆箱）、`Vec<T>`（`T[]`，复制）；返回值另可为 `()` 与 `Result<T, E: Into<HostError>>`。闭包可以把 `&mut HostCx` 作为第一个参数，用 `cx.data::<T>()` 取宿主数据（`Vm::set_data` 设置、`Vm::data` 读取，加载前后都可设置）。`raw_func` 保留原始值接口。TS 名字按给定字符串原样使用（`snake_case` 到 `camelCase` 的转换由 M3.2 的宏完成）。
 - `HostError`：`HostError::msg` 为 `Error`（`name` 为 `HostError`），`type_error` / `range_error` 为对应的错误类；任何 `std::error::Error` 可经 `?` 或 `HostError::from` 转换（`RuntimeError` 保留其种类）。宿主错误在 TS 中可被 `catch`。
 - 宿主函数中的 panic 在调用边界（解释器与原生代码的辅助函数各一处）被 `catch_unwind` 捕获，变成“host function `x` panicked: …”错误，不会展开穿过 JIT 栈帧。
 - 宿主对象见 6.4；宏生成的函数可接受 `&[T]` / `&mut [T]` 借用数组（M3.3c）。
@@ -1016,7 +1032,7 @@ vm.load("main.ts", r#"import { clamp, parse as toInt } from "host:math"; ..."#)?
 **当前实现（M3.2 + 宏生态完善）**：
 - `tsl-macros` 提供 `#[ts_module(name = "...")]`、`#[ts_fn]` / `#[ts_fn(name = "...")]`、`#[ts_class]` / `#[ts_constructor]` 以及 **`#[derive(TsValue)]`**（已实现，由 `ts_lite` 重新导出）。
 - `#[derive(TsValue)]` 支持具名字段 Rust 结构体（默认按 `camelCase` 映射字段名，支持 `#[ts(rename = "...")]`），在 Rust 结构体与 TS `Record<string, any>` 之间按值无损往返转换，天然支持嵌套结构体、`Option<T>` 与 `Vec<T>`，并可直接用于 `TypedFunc` 与宿主函数签名。
-- `&str`、`&[T]` / `&mut [T]`（`u8`/`i32`/`i64`/`f32`/`f64`/`bool`）零拷贝直接借用 GC 堆内存。
+- `&str`、`&[T]` / `&mut [T]`（`u8`/`f64`/`bool`；2026-12-22 起整数与 `f32` 即 `number`，不能借用）零拷贝直接借用 GC 堆内存。
 
 ### 6.4 宿主对象与句柄
 
@@ -1098,6 +1114,8 @@ HostModule::new("host:bank").class(
 - 跨线程移动的 VM 已通过独立包装类型 `SendVm` 提供（见 6.6），同时保留默认 `Vm` 对非 `Send` 宿主的友好性。
 
 ### 6.8 静态链接与动态链接
+
+> **计划变更**：多平台方案（`platforms.md` 3.5）改为一律静态链接（预编译运行器，或带用户 Rust 包时重编运行器），动态链接方式（`Vm::load_native`、`native-dylib`、`tsl --ext`）将被移除，本节的动态链接部分届时作废。
 
 Rust 代码可以用两种方式提供给 TS 使用。两者共用同一套宏和同一种模块描述符格式。只使用 6.3 中可映射类型的模块，**同一份 Rust 源码不用修改就能以任一方式构建**（由 crate 的 feature 选择依赖 `ts-lite` 还是 `tsl-native`）。
 
@@ -1231,6 +1249,39 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 - **TSDoc / JSDoc 文档规范**：所有面向用户的 `.ts` 文件（包括 `crates/tsl-driver/prelude/*.ts`、`crates/ts-lite/ts/*.ts`、`crates/tsl-std-*/ts/*.ts` 以及用户项目）统一采用标准 TypeScript 文档注释语法（`/** ... */` + `@module` / `@param` / `@template` / `@returns` / `@throws` / `@example` / `@deprecated` / `@remarks` / `@default` / `@see`）；内部辅助声明以 `__` 前缀或 `@internal` 标记。
 - **文档生成范围（`tsl doc`）**：`tsl doc` 仅解析 TypeScript 源码与内嵌 `.ts` 虚拟模块，不为 Rust 内部宿主函数生成文档。内建全局符号合并为一个置顶的特殊 **`Globals`** 模块，主壳采用常驻左侧导航栏 + 右侧 `<iframe>` 内容页（配 URL Hash 路由与 `postMessage` 主题/搜索联动），默认同时生成用户项目、标准库与内建全局 API 文档，支持 `--no-std` / `--no-prelude` / `--exclude`。
 
+
+### 8.4 类型反射（`reflect` 模块，部分完成）
+
+按第 0 节“编译器不为具体 API 开口子”，`JSON.parse<T>`、`structuredClone` 这类需要“按类型做事”的 API 不能由编译器特判，而要建立在一项**通用的**语言能力之上：类型反射。TS 没有类型反射（类型在编译后擦除；`reflect-metadata` 只覆盖带装饰器的成员且很浅），所以这是 ts-lite 的显式扩展：放在内置的裸名模块 `reflect` 中（与 `buffer`、`path` 等公开模块的命名一致），不做成全局函数，也不改变任何已有写法的含义。
+
+```ts
+import { typeInfo, getField, setField, construct, type TypeInfo } from "reflect";
+const info = typeInfo<User>();
+```
+
+- **`typeInfo<T>()`**：返回描述 `T` 的值。由于泛型全部单态化，`T` 在编译期总是具体类型，结果是编译期常量；递归类型（如 `Node { next: Node | null }`）用引用表示，不无限展开。
+- **`TypeInfo` 用可辨识联合如实描述**：
+
+  ```ts
+  type TypeInfo =
+    | { kind: "number" | "i32" | "i64" | "u8" | "f32" | "string" | "boolean" | "bigint" | "symbol" }
+    | { kind: "null" } | { kind: "undefined" } | { kind: "any" } | { kind: "unknown" }
+    | { kind: "array"; element: TypeInfo }
+    | { kind: "tuple"; elements: TypeInfo[] }
+    | { kind: "object"; fields: FieldInfo[] }               // 接口、对象类型（结构体）
+    | { kind: "class"; name: string; fields: FieldInfo[] }  // 类实例
+    | { kind: "dict"; key: TypeInfo; value: TypeInfo }      // Record / 索引签名
+    | { kind: "union"; members: TypeInfo[] }
+    | { kind: "function" };
+  interface FieldInfo { name: string; type: TypeInfo; optional: boolean; readonly: boolean }
+  ```
+
+- **读写与构造**：`getField(obj, field)` 返回 `unknown`；`setField(obj, field, value)` 与 `construct<T>(info, values)` 在运行时检查每个值是否符合字段类型，不符抛 `TypeError`（与 `any` 转静态类型的检查型转换是同一套机制），因此结果的静态类型始终如实。这些操作要统一处理结构体、类、字典、联合几种内存表示，由运行时按 GC 记录的类型元数据实现。
+- **标准库改为普通 TS**：`JSON.parse<T>` / `JSON.stringify`、`structuredClone`、`Object.assign`、`Object.groupBy`（字面量键的情况）等，在前导库中基于上述操作用 TS 实现，编译器不再认识它们的名字。`structuredClone` 借此把 `T` 限制为纯数据类型（类实例与函数在 TS 中会被错误地声明为 `T`，见“类型如实描述值”）。
+- **性能靠通用优化**：单态化后 `typeInfo<T>()` 是常量，`switch (info.kind)` 与字段循环可由常量折叠、循环展开消掉，目标是接近现在编译器专门生成的代码。实现时先做原型，用 `JSON.parse<T>` 的基准与 `at $.path` 报错信息把住不退步；折叠效果不够时，补的是通用的编译期求值能力，而不是回到特判。
+- 属于第 2c 步（见 11.12），与字面量类型真正检查、可变元组推断一起实现。
+- **现状**：运行时类型表（`Program::types`）与原语 `typeOf<T>()` 已实现，`JSON.parse<T>` 已改为读这张表（见 11.12）；`typeOf` 暂时只在前导库内部（`native:reflect`）可用。公开的 `typeInfo<T>()`、`setField`、`construct` 待做：届时 `typeInfo` 读同一张表，不另设元数据。
+
 ---
 
 ## 9. 错误与诊断
@@ -1306,7 +1357,7 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 | M6 扩展 | **已完成**（M6.1~M6.3、M6.4a~b、M6.4d~e、分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`、嵌入生态与无 JIT 解释器优化全部完成；仅 M6.4c 后台并发标记线程与磁盘代码缓存按需求暂不做；M6.4e 的指针压缩实现后已移除，见 4.4） | M6.1a~M6.3：生成器跨 `yield` `try/catch`、`async/await`、异步宿主 `Future`、`bigint` 与 `Symbol` 六模式全通；M6.4a~e：增量三色标记 + 动态 pacer + 分片扫描 + 归还 OS 页 + 分代粘滞标记 minor GC + `WeakRef`/`WeakMap`/`WeakSet` ephemeron 回收 + `gc_verify` / `HeapDump` 全部通过 `gc.rs` 与 `fuzz_diff.rs`；嵌入生态：`ExecMode` / `jit_available()`、`SendVm`、`Arc<CompiledModule>` 共享、`#[derive(TsValue)]`、`tsl bindgen`、`tslite.json`、`tsl doc` 与自研 `tsl-regex` 全部通过集成与单元测试；15 项速度基准 JIT 相对 Node.js 几何平均 **0.75x**、相对 Go **0.81x**，6 项峰值内存基准相对 Node.js **0.48x**（6/6 胜出），8 字节紧凑解释器几何平均提速 **1.53x** |
 | M7 语言补全 | **已完成**（M7.1~M7.9，见 11.9） | M7.1a：语言测试 `generic_methods.ts`（推断与显式类型实参、泛型类中的泛型方法链式调用、子类覆盖后经基类引用虚调用、`super` 调用、静态泛型方法、实例化之后才声明的子类的覆盖、带约束的类型参数），六种模式一致；诊断测试 `generic_methods.ts`（泛型方法覆盖非泛型方法、类型实参个数、给非泛型方法传类型实参、违反约束、推断出的返回类型不符）。M7.1b：语言测试 `generics_more.ts`（类、接口、别名、函数的类型参数默认值，默认值引用前面的参数，推断不出时取默认值，可选参数）、`generic_ifaces.ts`（`extends A<T>` 与 `extends A<string>`、`implements Container<T>`、经接口调用泛型方法且两个实现类各自分派、泛型接口的泛型方法）、`generic_statics.ts`（静态字段在各实例间共享、私有静态成员在实例方法中可访问、静态泛型方法）、`generic_values.ts`（按期望的函数类型推断、实例化表达式、作为另一个泛型调用的实参），六种模式一致；诊断测试 `generics_more.ts`（带默认值时类型实参个数、无法推断的泛型函数值、缺少泛型方法的 `implements`、实例化表达式的实参个数）。M7.2：语言测试 `params.ts`（默认值引用前面的参数、按默认值推断参数类型、可选与默认混用、剩余参数的 0 / 1 / 多个实参与展开数组、泛型剩余参数、构造函数与参数属性的默认值、方法默认值引用 `this`、子类覆盖时经基类引用调用使用子类自己的默认值、`super` 调用省略实参、静态方法、`this` 参数），六种模式一致；诊断测试 `params.ts`（默认值之后的必选参数、实参个数、非数组的剩余参数、剩余参数元素类型、展开到非剩余参数、箭头函数的默认参数、无法从默认值推断类型）。M7.3：语言测试 `statements.ts`（`switch` 的贯穿、`default` 在中间、字符串 `case`、`switch` 内的 `return` / `continue` / `break outer`、`for...in` 遍历字典与类实例、`var` 的函数作用域与重复声明、各分支都赋值后使用、逗号与 `void`、`in` 与 `delete`、`!` 字段、模块变量赋值前被读取时抛出 `TypeError`），六种模式一致；诊断测试 `statements.ts`（部分分支未赋值、循环体内赋值、没有类型也没有值的 `let`、`for...in` 数值、循环外的 `break`）。M7.4：语言测试 `destructuring.ts`（数组的默认值、空位与剩余元素，对象的改名、默认值与剩余属性，嵌套模式，交换变量与对象模式赋值，函数 / 箭头函数 / 构造函数参数、`for...of`、`catch` 中的模式，数组与对象展开，`??=` 与 `&&=`），六种模式一致；诊断测试 `destructuring.ts`（解构非数组、字典的剩余属性、展开非数组、不存在的属性、元素类型不符）。M7.5：语言测试 `accessors.ts`（华氏 / 摄氏换算的 getter 与 setter、`+=` 与前后缀 `++` 的调用顺序与结果、子类覆盖 getter 后经基类引用读取、有副作用的接收者只求值一次、静态 getter / setter 与静态块按声明顺序执行、`accessor` 字段、把被覆盖的方法当作值（虚调用）并作为回调传递、静态方法当作值、接口的 `get` / `set` 签名），六种模式一致；诊断测试 `accessors.ts`（给只有 getter 的属性赋值与 `++`、读只有 setter 的属性、accessor 与字段同名、泛型方法当作值、getter 类型不符）。M7.6：语言测试 `enums.ts`（自动编号与显式值、位运算与引用其他成员的常量表达式、字符串枚举、`switch` 中的枚举成员、枚举值作字典键、对象字面量实现接口方法与普通对象方法、带引号的属性名、导出列表与 `export default function`）、`namespaces.ts`（导出的变量、接口、类、函数、枚举、别名，命名空间内未导出的变量与函数，嵌套命名空间与 `A.B` 形式，`new N.C`、`instanceof N.C`、`N.T` 类型，命名空间内的顶层语句按顺序执行）、`local_classes.ts`（函数内互相引用的类与静态方法、两个函数内同名的类、块内类的静态字段、`const X = class` 的顶层与函数内形式），六种模式一致；诊断测试 `enums.ts`、`namespaces.ts`、`local_classes.ts`。另修正 M7.3 的遗漏：带 `default` 的 `switch` 各分支都 `return` 时不再误报缺少返回值。M7.7：语言测试 `type_ops.ts`（接口与对象类型别名组成的可辨识联合经 `===` / `!==` / `switch` 收窄，`default` 分支读取公共字段，类的字面量判别字段，字面量类型变量与 `as const`，返回元组、元组下标与解构，`User["id"]`、`keyof`、`Pick`、`Omit`、`Partial`、交叉类型、映射类型、条件类型、`Record` 字面量键、`typeof` 变量与函数、`ReturnType`），六种模式一致；诊断测试 `type_ops.ts`（`Pick` 不存在的键、交叉类型属性冲突、不存在的索引属性、`typeof` 局部变量、元组越界下标与过长的模式、非字面量键的映射类型、收窄后读取另一成员的字段）。M7.8：语言测试 `imports.ts`（经 `modules/` 下的两个文件：默认导入与具名导入同时使用、`type` 修饰的导入名、命名空间导入的函数与常量、同一文件的改名导入、被导入文件再导入另一文件、导入的类实现导入的接口、导入的枚举，模块按依赖顺序只初始化一次），六种模式一致；诊断测试 `imports.ts`（不存在的导出、没有默认导出、找不到的模块、导入函数的返回类型不符）；命令行从磁盘读取相对路径导入的文件。M7.9：语言测试 `generators.ts`（`for` 中的 `continue`、无限生成器与泛型 `take`、`yield*` 数组与生成器、跨嵌套循环的 `continue outer` / `break outer`、`for...of` 解构、不含 `yield` 的语句保持原样（其中的 `break`）、闭包修改被提升的变量、`next()` 协议与结束后的 `done`、两个生成器互不影响），六种模式一致；诊断测试 `generators.ts`（`yield` 作为表达式、产出值类型不符、`try` 中的 `yield`、重新声明参数、生成器内的函数声明、`yield*` 元素类型不符） |
 
-M0~M7 完成后进入的**标准库**阶段（8.2）也已完成，实现记录见 11.11。目前没有排定新的阶段；暂不做的扩展项见 11.11 末尾，尚未实现的语言特性见 [`ts-differences.md`](ts-differences.md) 第 2 节。
+M0~M7 完成后进入的**标准库**阶段（8.2）也已完成，实现记录见 11.11。下一阶段是清除编译器中针对具体 API 的特殊处理（见第 0 节“编译器不为具体 API 开口子”与 11.12）；暂不做的扩展项见 11.11 末尾，尚未实现的语言特性见 [`ts-differences.md`](ts-differences.md) 第 2 节。
 
 ### 11.3 M0 实现记录
 
@@ -1432,7 +1483,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **枚举、命名空间与局部类（M7.6）**：枚举成员在声明时求值（数字字面量、字符串、对本枚举或其他枚举成员的引用，以及一元、算术、移位、按位运算，按 JS 语义计算），`E.A` 直接替换为常量，枚举类型就是 `number` 或 `string`，运行时不存在枚举对象，`const enum` 与普通枚举相同。命名空间由语法层展开：内部的声明成为名为 `N.x` 的模块项，内部的顶层语句按原位置执行；检查器记录当前代码所在的命名空间（由声明名推出，语句另有记录），按名字查找时从最内层命名空间向外逐层尝试，`N.x`、`A.B.f(...)` 这样以命名空间开头的成员访问在检查前改写为限定名，`new N.C`、`N.T` 在语法层就写成限定名。块内、函数内的类与 `const X = class { ... }` 提升为模块项，放在该函数体专属的命名空间 `#localK` 中（因此能互相引用和引用自身），在声明处把短名字登记到当前函数的局部类型表；提升的类放在模块开头（来自函数声明）或所在顶层语句之前，静态成员只初始化一次。对象字面量实现接口方法时，函数值存放在隐藏字段 `m#fn` 中，形状类生成同名方法调用它，于是可以照常进入接口的 itable。`o["key"]` 在语法层就是 `o.key`。全部是编译期处理，没有运行时开销。
 
-**类型运算（M7.7）**：所有类型运算都在解析类型时完成（泛型已单态化，操作数都是已知类型）。字面量类型擦除为基础类型（`"a" | "b"` 就是 `string`），但对象类型、接口与类中以字面量类型声明的属性会记下其字面量值，作为判别值；`x.kind === 字面量或枚举成员`（及 `!==`）把联合类型的 `x` 收窄为判别值可能相等（或不等）的成员，`switch (x.kind)` 的每个子句收窄为能进入它的 `case` 对应的成员（前一子句不会贯穿时只算自己的 `case`）；所有成员都是对象时可以读取它们共有的同类型字段（经由公共字段组成的对象类型的 itable）。因为接口值与联合值都是普通对象指针，收窄只改变静态类型，没有运行时操作。元组 `[A, B]` 是字段名为 `"0"`、`"1"` 的对象类型：期望元组类型的数组字面量构造对象，`t[0]` 读字段，数组模式按下标解构。`keyof T` 是 `string`；`T["k"]`、`T[keyof T]`、`T[number]` 取字段 / 元素类型；映射类型按 `keyof T` 或字面量键逐个展开（`T[K]` 中的 `K` 绑定为当前键）；条件类型按可赋值关系选择分支，检查类型是类型参数时对联合分配；交叉类型合并对象类型的字段；常用工具类型内置实现（可被同名声明覆盖）。
+**类型运算（M7.7）**：所有类型运算都在解析类型时完成（泛型已单态化，操作数都是已知类型）。字面量类型最初擦除为基础类型，2c-1 起真正检查（见 11.13）；对象类型、接口与类中以字面量类型声明的属性会记下其字面量值，作为判别值；`x.kind === 字面量或枚举成员`（及 `!==`）把联合类型的 `x` 收窄为判别值可能相等（或不等）的成员，`switch (x.kind)` 的每个子句收窄为能进入它的 `case` 对应的成员（前一子句不会贯穿时只算自己的 `case`）；所有成员都是对象时可以读取它们共有的同类型字段（经由公共字段组成的对象类型的 itable）。因为接口值与联合值都是普通对象指针，收窄只改变静态类型，没有运行时操作。元组 `[A, B]` 是字段名为 `"0"`、`"1"` 的对象类型：期望元组类型的数组字面量构造对象，`t[0]` 读字段，数组模式按下标解构。`keyof T` 是 `string`；`T["k"]`、`T[keyof T]`、`T[number]` 取字段 / 元素类型；映射类型按 `keyof T` 或字面量键逐个展开（`T[K]` 中的 `K` 绑定为当前键）；条件类型按可赋值关系选择分支，检查类型是类型参数时对联合分配；交叉类型合并对象类型的字段；常用工具类型内置实现（可被同名声明覆盖）。
 
 **模块（M7.8）**：编译仍然产出一个程序。驱动在解析入口文件后，按相对路径（相对于导入方的文件名，缺省补 `.ts`）找到被导入的文件：先在已登记的源码中找（`Vm::add_source`），否则从磁盘读取；每个文件只加载一次，其声明放进专属命名空间 `#mK`（复用 M7.6 的命名空间机制，因此文件内部按原名互相引用），被导入文件按依赖的拓扑顺序排在导入方之前，顶层语句也就按这个顺序执行一次。检查器在声明完类型（第一遍）与函数、变量（第二遍）之后把导入的名字登记为别名：具名导入指向 `#mK.x`，默认导入指向记录下来的 `export default` 名字，`import * as M` 绑定到命名空间 `#mK`。`import type` 与普通导入相同。宿主模块（`host:x`）的导入不变。
 
@@ -1595,19 +1646,271 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 每个阶段的流程不变：实现 → `cargo +nightly fmt --all`、`cargo clippy -q --all-targets -- -D warnings`、`cargo test -q`（诊断与运行测试的期望输出用 `TSL_BLESS=1 cargo test -q -p ts-lite --test lang` 更新，运行测试的输出须先与 tsc 6.0.3 `--strict` + node 对照一致）→ 审计探针与基准（`python benchmarks/run.py`）→ 更新本节阶段表与说明、`ts-differences.md` → 在 `implementation` 工作树提交后快进合并到 `main`。
 
+
+### 11.12 待清除：编译器中针对具体 API 的特殊处理
+
+按第 0 节“编译器不为具体 API 开口子”，以下现有实现需要改成“前导库 TS 声明 + 通用原语绑定 / 通用类型能力”（截至 2026-12 的清单，主要在 `crates/tsl-types/src/stdlib.rs` 与 `prelude.rs`）：
+
+| 现状 | 改法方向 |
+|------|----------|
+| ~~`Math.f(...)` 在检查器中直接变成 HIR `Math` 节点~~ | **已完成（2a-4）**：前导库 `prelude/math.ts` 的 `namespace Math`，函数包装私有 `native:math` 的原语（`Prim::Math`）。`Math.min` / `max` / `hypot` 的临时特例（`variadic_math`）已由通用的剩余参数调用点特化取代（2a-5） |
+| ~~前导库内部的 `__jsonParse` / `__hash` / `__dateNow` / `__regex*` / `__weakRef*` 等按名字映射到 `Intrinsic`（`IntrinsicFn::from_name`）~~ | **基本完成**：`__dateNow`、`__regex*`、`__hash`（2a-7），`__weakRef*` / `__ephemeron*`、`__arrayReserve`、`__toExecArray` / `__toMatchArray` / `__toIndicesArray`（2a-8，前导库用 `declare module "native:*"` 写出泛型签名）均改为 `native:*` 原语绑定。`__jsonStringify` 已改为 `native:json` 原语（11.14 D4），`__jsonParse` 已删除（见下面 `JSON.parse<T>` 一行） |
+| ~~字符串方法（`charAt`、`indexOf`、`slice`、`split`、`replace` 等约 25 个）在检查器中按方法名映射到 `Intrinsic`，类型写在编译器里~~ | **基本完成（2b-1）**：前导库 `string.ts` 以 `String.prototype.m = function (this: string, ...) { ... }` 定义，绑定 `native:string` 原语；数字的 `toString` / `toFixed` / `valueOf`、布尔的 `toString` / `valueOf` 同样（`number.ts`）。剩余接受正则的 `match` / `matchAll` / `search` / `replace` / `replaceAll` / `split`（`string_pattern_call`，待重载 / 联合参数在前导库中表达） |
+| ~~`Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理~~ | **已完成**：`Number`、`Boolean`、全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat`、`performance.now`（2a-4c）；`String()`、`String.raw` / `fromCharCode` / `fromCodePoint`、`console`（2a-6，前导库 `string.ts` / `console.ts`，原语模块 `native:string` / `native:console`） |
+| ~~`Object.assign`、`Array.from` / `of` / `isArray` 按名字特殊处理~~ | **已完成（11.14 D4 之后）**：`Object.assign` 与交叉类型一并删除（用展开代替）；`Array.of` / `isArray` / `from` 写在前导库的 `namespace Array`，`isArray` 是类型谓词 `x is __ArrayPart<T>`，`from` 接受 `Iterable<T>` 或 `{ length }`；删除检查器中的 `builtin_object` / `array_static` |
+| ~~`JSON.parse<T>` 由编译器按目标类型生成代码~~ | **已完成（11.14 D4 之后）**：编译产物带一张运行时类型表（`Program::types`，`TypeDesc`：原始类型、字符串、可空、数组、对象（指向形状类，字段为表中下标，递归类型自然成环）、`unknown`，其余为 `Other` 并附原因）。通用原语 `typeOf<T>()`（`hir::Prim::TypeOf`，前导库在 `native:reflect` 中声明）在每个实例中是 `T` 在表中的下标常量。前导库 `JSON.parse<T>(text)` 写作 `parse<T>(text, typeOf<T>())`，`parse` 是 `native:json` 的普通内建原语，解析与报错在运行时库中按类型表完成，解释器与 JIT 走同一条通用内建调用路径。删除 `hir::JsonType`、HIR `JsonParse` 节点、MIR `Inst::JsonParse`、字节码 `ExtOp::JsonParse`、JIT `Helper::JsonParse` 与检查器中的 `json_parse` / `__jsonParse`。不能解析的目标类型改为调用时抛 `TypeError`（原为编译错误，同 Go 的 `json.Unmarshal`） |
+| ~~`Promise.all` 等为数组字面量参数单独推断元组类型~~ | **已完成（11.14 D0 / D4）**：前导库按 TS 的声明写签名，结果用映射表达式构造 |
+| ~~数组方法：检查器把 `xs.f(args)` 改写为前导库的 `__array_f(xs, args)`~~ | **基本完成（2b-3）**：前导库 `array.ts` 以 `Array.prototype.m = function <T>(this: T[], ...)` 定义；`concat` 也已移入前导库（11.14 D4，剩余参数元组加映射表达式） |
+| ~~`bigint` 的运算符由检查器按名字改写为 `__bigint` 的方法调用~~ | **已完成（11.14 D6-1、D6-2）**：通用的运算符重载机制（仅前导库）：方法上的装饰器 `@operator("+")`，`operator` 声明在私有模块 `native:operator`、绑定原语 `hir::Prim::Operator`（编译器不看名字，只认原语；其他装饰器仍报 `TSL1006`，与将来支持的 TS 装饰器不冲突）。类记录自己实现的运算符（继承父类，子类可替换），使用处变为普通方法调用（被覆盖时经 vtable）。`bigint` 的运算符改为在 `prelude/bigint.ts` 中用装饰器声明，删除 `bigint_binary` 与 `++` / `--` / 一元 / 复合赋值中的 bigint 分支 |
+| ~~`p.then(cb)` 按方法名探测回调返回 `Promise` 时改调 `__thenAsync`（`expr.rs` `method_call_on`）~~ | **已完成（11.15 第 3 批）**：未用重载（类方法重载在实现签名上解析，且函数类型的返回值不协变），改为 TS 的写法 `then<R>(f: (value: T) => R): Promise<Awaited<R>>`，前导库在泛型静态方法 `settle` 中按 `instanceof Promise` 展开（每个实例在编译期确定）；`void` 结果可存入含 `undefined` 的联合 |
+| `new Set(x)` / `new Map(x)` 按类名把非数组可迭代对象改写为 `[...x]` | 构造参数按 TS 声明为 `Iterable<T>` / `Iterable<readonly [K, V]>`。**前提未满足**：`Iterable<T>` 目前只能作泛型约束（每次调用按实际类型编译），不能作运行时参数类型，也不能从它推断类型参数；需先让 `Iterable<T>` 成为可传递的值类型 |
+| `push` / `pop` 由检查器生成 `ArrayPush` / `ArrayPop`，因此不参与接口匹配 | 前导库 `Array.prototype.push = function <T>(this: T[], ...items: T[])` 绑定 `native:array` 原语，靠剩余参数特化与内联保持性能；`pop()!` 的优化改为 MIR 折叠 |
+| ~~`Symbol.iterator` 等、`Symbol.for` / `keyFor`、`BigInt.asIntN` / `asUintN` 按名字路由（`stdlib.rs`）~~ | **已完成（11.15 第 3 批）**：前导库 `namespace Symbol` / `namespace BigInt` 与同名函数合并，删除 `std_member` / `std_call`。只剩 `Symbol.for`（`for` 是关键字，不能作命名空间成员）：限定名 `Symbol.for` 按前导库 `Symbol` 的身份映射到 `__symbol.for`（`symbol_for_call`） |
+| `new Array(n).fill(v)` 按名字改调 `newFilled`；`new Array` 按类名分流（已看用户遮蔽） | 构造函数重载表达，融合移到 MIR。难点：数组无空洞，`new Array<T>(n)` 只对有零值的元素类型成立，需要能在签名中表达“`T` 有零值” |
+| ~~`Promise` / `Generator` 等的 `void` 类型参数按类名替换为 `undefined`~~ | **已完成（11.15 第 3 批）**：实例化类与接口时 `void` 类型参数一律按 `undefined` 存（`void_as_undefined`） |
+| `Array<T>` / `Record<K, V>` 按名字解析；`Partial` 等工具类型写在检查器里 | **部分完成（11.15 第 3 批）**：各处统一经 `is_builtin_type`，用户声明的同名类型 / 类型参数优先；编译器合成的 `#prelude.Record`（索引签名）不受遮蔽。剩余：移到前导库需要映射类型的键为类型参数（`[P in K]`）、`keyof any` 与 `any`，目前不支持 |
+| ~~`TemplateStringsArray` 按类名字符串识别~~ | **已完成（11.15 第 3 批）**：按前导库类的身份比较；也可隐式赋给 `readonly string[]` |
+| ~~合成的 AST 以裸名 `Promise` / `Error` 引用前导库类（用户遮蔽时出错）~~ | **已完成（11.15 第 3 批）**：语法层与检查器合成的代码一律写 `#prelude.<名字>`（`ast::Ident::prelude`），`module_get` 只在前导库声明中查找（不回落到用户同名声明）：async 函数与生成器、标签模板、正则字面量、索引签名（`Record`）、类检查的 `TypeError` |
+| 运行时按类名判断：`typeof` / `instanceof` / JSON / inspect 看 `"#class:"`、`"__bigint"`、`"__symbol"`、`"Buffer"`、泛型基类名 | **基本完成（11.15 第 3 批）**：类布局带 `ClassKind`（类值、元组、对象字面量、`bigint`、`symbol`、`RegExp`、`Map`、`Set`、`ArrayBuffer`、`DataView`、各类型化数组 `TypedArrayKind`），检查器按合成方式与前导库类的身份设置，`typeof` / JSON / inspect / 动态属性与逃逸分析只读它；`Error` 判断按 `ErrorInfo` 中的类。剩余：inspect 的 `<Buffer …>`（模块 `buffer` 的类，检查器拿不到模块身份）与 `native.rs` 中 `toJSON` 的特例 |
+| 语法层按名字处理 `Symbol.*`、`Promise`（async 返回类型）、`Reflect`、`eval`、`.prototype.x =`，且不看作用域；生成器返回类型 `Iterable<T>` / `Iterator<T>` 被改名为 `Generator<T>` | 语法层只保留语法，判断移到检查器（解析出绑定之后）；生成器返回类型按可赋值关系检查并保留声明的类型。（11.15 第 3 批：改名的目标已是 `#prelude.Generator`，不受用户遮蔽） |
+
+完成后，类型检查器中不应再出现按 API 名字匹配的分支。
+
+
+### 11.13 对照官方测试补齐（分支 `conformance-gaps`）
+
+以 TypeScript 6.0.3 仓库 `tests/cases/conformance` 的特性分类为参考（不搬运用例，参照着手写），逐类检查 ts-lite 自己的测试是否覆盖，并用 tsc `--strict` 编译后由 node 运行的结果作参照。阶段安排：
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| 0 | 全量 nightly rustfmt 格式化，CI 的格式检查改用 nightly | 已完成 |
+| 1 | 补测试：已支持但未覆盖的特性（二进制 / 八进制字面量与数字分隔符、`**=`、hashbang、`unique symbol` 键、模板字面量类型、`this is T`、`<T>x`、交叉类型、映射类型修饰符）及其诊断 | 已完成 |
+| 2a-1 | 用户的顶层声明可遮蔽前导库的同名全局（`class Map`、`function isNaN`、`const Math`）：被遮蔽的前导库绑定移到 `#prelude.<名字>`，前导库代码以 `#prelude` 为查找命名空间且看不到用户声明，编译器内部对前导库的引用一律经 `prelude_get` | 已完成 |
+| 2a-2 | 声明合并：namespace 与同名函数 / 类 / 枚举（含跨模块导入）；命名空间须在函数或类之后（TS2434），成员不得与静态成员、枚举成员同名（TS2300） | 已完成 |
+| 2a-3 | 原语绑定：`HostSig` 增加可选的 `prim` 标记，声明该原生函数等价于后端的某个原语（`Inst::Math` / `Inst::Intrinsic`），MIR 降低时直接展开为该指令而非宿主调用；标记写在原生注册处，编译器不看 API 名字；前导库以导入者名 `<prelude>`（`PRELUDE_IMPORTER`）导入私有 `native:*` 模块，导入的名字限定为 `#prelude.<名字>`，用户代码不可见 | 已完成 |
+| 2a-4 | 迁移 `Math`、`Number`、`String()` / `Boolean()`、`console`、`performance.now` 与全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat` 到前导库（见 11.12），删除检查器中对应的分支 | 计划中 |
+| 2a-4a | `Math` 迁移完成（见 11.12）；顺带修复：前导库命名空间算前导库代码、命名空间函数作回调时按少参数适配、带剩余参数的函数作值保留剩余参数。基准：JIT / 解释器下 `sqrt`、`floor`、`sin`、`pow`、`max` 等耗时不变；空程序编译约多 0.5 ms | 已完成 |
+| 2a-4b | 命名空间作为值（`const m = N`、`const m = Math`）：每次用到时生成由导出的函数、变量、类与嵌套命名空间组成的对象，传给期望对象类型时只含该类型的成员；只含类型的命名空间报错（TS2708） | 已完成 |
+| 2a-4c | `Number`（`Number(x)` 即 `f64(x)`，与命名空间合并）、`Boolean`、全局数值函数、`performance.now` 迁入前导库 `number.ts`（`native:number` 原语）。所需通用改进：`typeof` 收窄到无成员时为 `never`、运算符接受 `never` 操作数、常量字符串相等与常量左操作数的 `&&` / `\|\|` 在检查时折叠、泛型函数作回调时按少参数适配。JIT 耗时不变；解释器在这类小调用上慢 10–25%（内联留下的复制，待 MIR 复制传播） | 已完成 |
+| 2a-5 | 剩余参数调用点特化（`tsl-types/src/restspec.rs`）：剩余参数只用于 `for...of` 与 `.length`（语法层 `FnDecl::rest_unrollable`）的顶层函数，以固定个数（不超过 8 个、无展开）的实参调用时改调按实参个数生成的版本：每个实参一个参数，循环逐个展开为带标签的块（`continue` / `break` 改为跳出对应块），`.length` 为常量；该版本类型与原函数相同（实参按元素类型检查，返回类型沿用原函数），检查有错误时退回原函数，不影响类型检查与诊断。删除 `Math.min` / `max` / `hypot` 的临时特例。MIR：常量 F64 取负、`min(Infinity, x)` / `max(-Infinity, x)` 折叠为 `x`；复制传播（`copyprop.rs`：块内前向替换、删除无人读取的复制与常量、`t = op(...); v = t` 合并为 `v = op(...)`）。基准：`Math.max` / `min` 在 JIT 与解释器下与特例时持平 | 已完成 |
+| 2a-6 | `String`、`String.raw` / `fromCharCode` / `fromCodePoint`、`console` 迁入前导库（见 11.12），删除检查器与语法层对它们的按名字处理。运行时识别前导库的 bigint / symbol 类：经 `any` 或联合的 `typeof` 得到 `"bigint"` / `"symbol"`，`console.log` 在任意深度显示 `5n` / `Symbol(k)`（此前与 Node 不同）。`console.log` 的耗时不变（输出为主） | 已完成 |
+| 2a-7 | `__dateNow`、`__regex*`、`__hash` 改为 `native:*` 原语绑定（见 11.12）。所需通用改进：`typeof x === "..."` 能由类型决定时为常量，联合中只有一个成员符合时为类型测试（不再比较运行时标签字符串），bigint / symbol 有自己的静态标签（此前对 `string \| bigint` 收窄出错）；收窄为 `never` 的值不拆箱、在需要具体类型处为占位值、作条件为假，其属性与方法为 `never`（同 TS）；MIR 把常量条件的分支改为跳转并清空不可达块，使这类泛型实例可内联。基准：数值 / 字符串键的 `Map` 持平，联合类型键慢约 10% | 已完成 |
+| 2a-8 | 泛型原生函数声明：前导库可写 `declare module "native:m" { export function f<T>(x: T): R; }` 给出原生模块函数的（泛型）类型，宿主表只把名字绑定到原语；导入这样声明的函数时绑定为无函数体的函数（`FnDecl::native`），每个实例的函数体就是以声明类型调用该原语，可内联。`__weakRef*` / `__ephemeron*`（`native:weak`）、`__arrayReserve`（`native:array`）、match 数组转换（`native:regexp`，`ArraySetExtra` 改为返回数组本身）改用它；`__hash` 对对象恢复按身份散列（`native:hash` 的 `ref`）。基准：`WeakMap` / `WeakRef` / `new Array(n)` / 正则持平（`WeakMap` 解释器下慢约 10%） | 已完成 |
+| 2b | 在前导库中为内建类型（`string`、`T[]`）直接声明方法，去掉数组方法的改写 | 基本完成（剩余接受正则的字符串方法与 `concat`） |
+| 2b-1 | 内建类型的方法：顶层 `X.prototype.m = function (this: T, ...) { ... };`（`X` 为 `String` / `Number` / `Boolean` / `Array`，须写带类型的 `this` 参数，可为泛型 `function <T>(this: T[], ...)`）是声明而非运行时赋值（语法层 `FnDecl::proto`，接收者为第 0 个参数 `#this`，函数体中的 `this`（含箭头函数内）读它）；`x.m(...)` 静态绑定为以 `x` 为首个实参的直接调用，可内联。只有前导库能这样写：程序修改内建原型是 JS 的坏设计，仍报 TSL1010（扩展内建类型写普通函数）；不用 `class String { ... }` 的写法（类方法的 `this` 是对象实例，须另立“类方法作用于原始值”的规则，且与 `new Number()` 包装对象、`instanceof` 冲突）。字符串（除接受正则的）、数字、布尔的方法迁入前导库，签名与 tsc 一致（如 `charAt(pos)` 必传、`concat(...strings: string[])`），可选参数用默认值（`slice(start = 0, end = Infinity)`），原语参数都显式给出，显式传 NaN 的行为改为与规范一致（`slice(0, NaN)` 为 `""`、`toString(NaN)` 抛 `RangeError`，此前当作缺省）。MIR：不会失败的内建运算（`Intrinsic::can_fail`）可出现在被内联的函数体中。基准：`charCodeAt` / `indexOf` / `slice` / `startsWith` / `toFixed` 在 JIT 与解释器下持平；可能抛错的（`padStart`、`repeat`、`toFixed` 等）因内联不能含会失败的指令而多一次调用（`padStart` 约慢 5%），已由 2b-2 解决 | 已完成 |
+| 2b-2 | 内联保留调用帧：被内联指令的源位置改为“内联位置”（`SourceLoc::inlined`，文件号 4095，行号指向 `Program::inline_locs`），记录被内联的函数、它内部的位置与调用处位置（可层层嵌套，去重存放）；报错时由 `expand_frames` 展开成各层调用的栈帧，JIT 与解释器的调用栈与不内联时相同。被内联的函数体因此可含会失败但不调用的指令（越界、除零、会抛错的内建运算等），三种内联（直线、无环多块、`undefined` 守卫）都适用，用户代码同样受益；`Intrinsic::can_fail` 随之删除。基准：`padStart` / `repeat` / `toFixed` 及 `Map`、`WeakMap`、正则、数学基准与基线持平 | 已完成 |
+| 2b-3 | 数组方法迁入前导库（`Array.prototype.m = ...`），删除检查器按名字改写到 `__Array` 静态方法的代码（`__Array` 只留编译器自己调用的 `Array.of` / `from` / `new Array(n)` / `for...in` 辅助）。有重载的方法（`reduce` / `reduceRight` / `sort`）用标准 TS 写法：带重载签名与 `this` 参数的函数声明，再 `Array.prototype.reduce = __arrayReduce;`（语法层把被赋给原型的函数标为原型方法）；实现以剩余参数区分有无初值 / 比较函数，调用点按实参个数特化后为常量，不分配数组。通用改进：顶层函数声明可有带类型的 `this` 参数（只能作原型方法；`this: void` 照旧表示不用 `this`）；重载匹配可带已检查的接收者；剩余参数调用点特化扩展到泛型函数的实例。显式传 NaN 时 `lastIndexOf` / `at` 按规范处理。基准：`reduce`（有无初值）、`indexOf`、`slice`、`filter`、`join` 持平；`map` / `sort` JIT 持平，解释器比上一阶段慢约 3–4% | 已完成 |
+| 2c-1 | 字面量类型真正检查：`TyKind::Literal(base, values)` 表示同一基础类型的一组字面量（`"a" \| "b"` 是一个类型而不是联合，`true \| false` 即 `boolean`，`Ty::union` 合并同基础类型的字面量，基础类型吸收其字面量），表示就是基础类型（MIR 降低时 `repr()`，无运行时开销）。检查器：字面量表达式的类型是字面量类型，`check_expr` 在期望类型含字面量类型、或为 `const` 的初始值（`keep_literals`，含条件表达式的分支与可选链的末端）时保留，否则拓宽为基础类型——拓宽只在这一处，其余代码看到的仍是基础类型；`coerce` 与 `coerce_to_union` 接受字面量到其基础类型或更大的字面量集合（只改类型）；`unify` 合并同表示的字面量类型；`??` / `\|\|` 的左操作数在期望字面量类型时保留。`===` / `switch` 按字面量值收窄（`literal_facts`；`switch (x)` 各子句收窄为能进入它的值，覆盖全部值且无 `default` 时末尾不可达），两侧字面量值不相交的 `===` 报错（同 TS2367）；字面量类型之间的 `as` 是不检查的断言（同 TS）。结构类型的字段对字面量协变（`Ty::within`：`done: false` 满足 `done: boolean` 的 itable），联合的公共字段为各成员字段类型的并（`done: true` / `false` 读作 `boolean`）。`Record<"a" \| "b", V>` 为对象类型（此前为字典）。基准：生成的字节码与上一阶段逐字节相同，JIT 持平；默认构建下解释器的差异（±20%）来自代码生成单元的布局，`codegen-units=1` 构建下持平 | 已完成 |
+| 2c-2 | 元组推断：类型参数的约束含元组类型（`T extends readonly unknown[] \| []`）时，数组字面量实参推断为元组；泛型剩余参数 `...args: T` 推断为实参类型的元组（实例的剩余参数即元组，沿用已有的元组剩余参数）；约束 `unknown[]` 接受任何数组与元组，联合约束取任一成员。同态映射类型对元组本已保持元组（补测试）。元组按运行时下标读取 `t[i]`：依次比较下标读对应元素（类型为元素类型的联合），越界时读元素数组而抛 `RangeError`，与数组一致。只影响新支持的写法，既有代码路径不变 | 已完成 |
+| 2c | 通用类型能力：字面量类型真正检查（2c-1）、元组推断与元组的变量下标读取（2c-2）、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子（改按 11.14 的去动态化与映射表达式进行） | 计划中 |
+| — | 编译期特性（穿插在 2a～2c 之间）：声明合并（interface / enum / namespace 与函数或类）、~~`ReadonlyArray<T>`~~（11.14 D5）、async 生成器返回类型推断、`#x in obj`、嵌套解构默认值、只读属性检查（见下）、`let` 声明的 `unique symbol` 报错 | 计划中 |
+| 末 | ES2023+ 标准库：`toSorted` 等、`groupBy`、`Set` 集合运算、~~`Promise.withResolvers`、`Error` 的 `cause`~~（11.14 D5）、`Array.fromAsync`、`isWellFormed`（含字面量中的孤立代理项转义）、`structuredClone`（基于 8.4，限纯数据类型），全部写在前导库 | 计划中 |
+
+`Math` 迁移后按三档实现：
+
+1. **纯 TS**：前导库直接用 TS 写，靠 MIR 内联消除调用开销（`abs`、`sign`；`min` / `max` / `hypot` 靠剩余参数调用点特化，2a-5）。
+2. **原语**：硬件单指令的运算，用带 `prim` 标记的原生函数（`sqrt`、`floor`、`ceil`、`trunc`、`round`、`fround`、`clz32`、`imul`）。Rust 写的原生函数对 JIT 是黑盒，无法内联；`prim` 相当于原生函数的内联：声明其函数体就是某条后端指令（同 LLVM 的 intrinsic）。
+3. **普通原生**：本来就调用 libm 的函数（`sin`、`cos`、`exp`、`log`、`pow`、`atan2` 等）走普通宿主调用；另做通用改进：参数与返回值都是数值的原生函数由 JIT 按 C ABI 直接调用，免去 `Value` 打包。
+
+不用装饰器（`@native function f();`）标记原生实现：TS 不允许装饰器用于函数声明（TS1206），无函数体的声明也会报 TS2391，且装饰器有运行时语义，挪作编译期标记即给标准写法加特殊语义；原生实现一律经 `native:*` 私有模块导入，与标准库扩展同一机制。
+
+阶段 1 中发现的检查漏洞（tsc 报错而 ts-lite 不报）：只读属性只在 `interface` 与类上检查，对象类型字面量 `{ readonly a: T }`、`Readonly<T>` 与映射类型的 `readonly` / `+readonly` 都没有检查；`let x: unique symbol` 没有报错（TS1332）。按“类型如实描述值”，归入上表的编译期特性一并修复。
+
+### 11.14 第一版去动态化（计划）
+
+决定（2026-12-15）：第一版的语法与标准库实现**除反射外不依赖任何动态特性，性能第一**。这取代第 0 节“按使用付费”的动态层，1.2、3.9 与 P2 诊断码在实施时随之改写。
+
+> 2026-12-19 调整（见 11.16）：`any` 恢复为“最小形式 + 只读动态访问”，`as` 的向下转型恢复为检查型；其余决定不变。
+
+**语言**
+
+- **删除 `any`**：类型注解中写 `any` 报错，提示改用具体类型或 `unknown`；所有悄悄推断出 `any` 的地方（无类型的 `new Array(n)`、推断不出的重载类型参数、`Array.isArray(unknown)` 收窄为 `any[]`、`#hasInstance(x: any)` 等）改为具体类型或 `unknown`。随之删除：HIR 的 `CheckedCast` / `Dyn*` 节点与 `AnyKeys` / `AnyHas`，MIR 的 `DynSig` / `CastTarget`，解释器的动态对象（`tsl-interp/src/dynamic.rs`），诊断码 P2001–P2004、P2006，以及 `--deny-dynamic`。
+- **保留 `unknown`**：异常值、反射得到的值的类型。只能经 `typeof` / `instanceof` / `Array.isArray` 显式收窄后使用，运行时成本只出现在写出来的收窄中。`Ty::is_dynamic` 按 `unknown` 的新含义拆分。
+- **`as` 零指令**：`as` 不生成任何指令，即不改表示、不会失败。允许恒等、类的向上转型、结构对象到接口、引用联合的扩宽、字面量到其基础类型、`as const`、`satisfies`。禁止：向下转型（联合转成员、父类转子类、接口转类、`unknown as T`）改用收窄；数组转元组、对象转更窄的对象；改表示的转换（`i32` → `number`、装箱为 `T | null`、`x as unknown`），这些由赋值或类型注解的隐式扩宽完成；字面量类型之间的不检查断言（`"x" as "up" | "down"`）改为报错。P2005 随之成为错误。
+- **保留非空断言 `x!`**：显式写出的 null 检查。
+- **字段与全局变量的收窄同 tsc**：用户写法不变。tsc 对 `this.x` 的收窄跨函数调用仍成立，并不可靠（`if (this.name !== null) { this.log(); this.name.length }` 在 node 中抛 `TypeError`）；ts-lite 在收窄后的读取处保留一次保底检查，检查到读取之间没有调用、`await`、`yield` 与赋值时由编译器省掉（优化，对用户不可见）。
+- **只能抛 `Error` 及其子类**：抛其他值编译期报错，提示 `throw new Error(String(x))`；`catch (e)` 的 `e` 与 `Promise` 的拒绝原因仍为 `Error`，无需收窄、不装箱。删除经 `any` 包装的 `ToError` 路径。
+
+**值层面的映射表达式**（新语法，替代 `as`）
+
+`{ [P in keyof x]: e }`，可带 `as` 子句：`{ [K in keyof o as Exclude<K, "x">]: o[K] }`。`e` 中 `x[P]` 的类型为 `T[P]`（`T` 为 `x` 的类型），表达式的类型逐个 `P` 计算，结果即对应的映射类型：`T` 为元组时是元组，为对象时是对象，为数组 `U[]` 时是数组。元组与对象在实例化时逐个键展开（每一位调用对应的泛型实例、按各自布局构造），数组为普通循环；没有运行时检查与复制。同时补齐 `Capitalize` / `Uppercase` 等对字面量的计算（当前只返回 `string`），使改名的 `as` 子句可用。
+
+用处：`Promise.all` / `allSettled`（结果与 tsc 逐位一致，删除 `as`）、`concat`（按每个实参的静态类型展开，替代运行时判断数组）、`Object.keys` / `values` / `entries` / `hasOwn`（替代检查器按名字逐字段生成）、`JSON` 与 `structuredClone` 的大部分。不采用高阶类型参数加泛型 lambda 的 `mapTuple`：TS 标准库的声明不需要高阶类型，而单态化下的多态函数值代价大。
+
+**标准库**
+
+- 删除：`Object.assign` / `Object.keys` / `Object.hasOwn` 对 `any` 的动态回退，不带类型的 `JSON.parse` 与 reviver。不实现：`Function.prototype.bind` / `call` / `apply`（用箭头函数与闭包）、`flat` 的深度参数（只留一层）。`Object.assign` 已删除（`{...a, ...b}` 代替）。
+- 反射保留：`JSON.stringify`、`console.*`、`inspect`、`deepEqual` 改写到 `reflect` 模块上，参数为 `unknown`。
+- 前导库与扩展中的 `any`：`json.ts`（约 30 处）、`object.ts`、`collections.ts`（`native:weak`）、`regexp.ts`（替换回调的参数）、`console.ts`、`string.ts`（`String.raw`），以及宿主原语中的 `Ty::Any`（`inspect`、`hash`、`native:weak`、`array.reserve`、`regexp.*Array`），改为泛型或 `unknown`。标准扩展库用得更多：`stream` 36、`assert` 32、`util` 28、`console` 18，`events`、`fs`、`http` / `http2`、`dns`、`fetch`、`child_process` 等也有。
+
+**迁移规模**：测试约 20 个文件（`any` 14 个、`as` 向下转型约 5 个、无类型 `JSON.parse` 约 6 个），Rust 中内嵌的 TS 测试（`net_tests.rs` 最多），基准不受影响。
+
+**阶段**
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| D0 | `Promise.all` / `race` / `any` / `allSettled` 按 tsc 签名写在前导库（`T extends readonly unknown[] \| []`；`allSettled` 暂为联合元素的数组），`Awaited<T>` 写在前导库；删除 `promise_tuple` 与 `__promise_outcome`。通用能力：泛型类的 `instanceof` 对操作数类型中出现的每个实例化各测一次（无则为 `never`）；类的联合上读成员、调方法按类分派；同态映射类型作用于数组（`T = U[]` 得 `F<U>[]`）；类型注解 `never[]`、`never` 操作数与 `never` 位置（不可达代码，如空元组的实例） | 已完成 |
+| D1 | 删除 `any` 与动态层；拆分 `unknown`；迁移前导库、扩展与测试中的 `any` | 已完成。`any` 报 TSL1011；`Ty::Any` 及 HIR 的 `Dyn*` / `ToError` 节点、MIR 中只由它们产生的指令、P2001–P2004 / P2006 删除；`unknown` 只能收窄后使用（`===` / `!==` 可直接比较），`Array.isArray(unknown)` 不再收窄成 `any[]`；只能抛 `Error` 及其子类。反射收为公开模块 `reflect`（`getField`、`lengthOf`、`fieldNames`、`hasField`、`deepEqual`、`inspect`、`callMethod0`…`4`、`call0`…`6`），删除私有的 `native:reflect`；`callMethod` 的方法名是运行时字符串（MIR `DynCall` 以 `#method` 名从首个实参取方法名）。`deepEqual` 改在 Rust 中实现（`Inspector::deep_equal`）。`JSON.parse<T>` 不再有缺省的 `any`，推断不出 `T` 即 TSL2012，删除 reviver；`JSON.stringify` 的 `toJSON` / 函数 replacer 改在前导库中经 `reflect` 写出。`Object.assign` 从字典或 `unknown` 复制到对象报错。通用能力：期望类型是联合时，箭头函数取其中唯一的函数类型作上下文签名（同 tsc）；`(...args: never[]) => infer R` 匹配任意参数；重载调用中按签名检查过的实参若不能转换为实现的参数类型，按实现的参数类型重新检查（对象字面量直接构造实现参数的形状）。标准库：`fs.readFileSync` / `readdirSync` 与异步版本、`child_process.execSync` / `execFileSync`、`dns.resolve` 改为按选项或记录类型的重载（原先返回 `any`）；`stream/consumers.json<T>`；`http` 的元数据按接口解析。`#[derive(TsValue)]` 的结构体映射为 `Record<string, unknown>`。已知问题：`async` 实现上的重载签名会挂到错误的函数上（另记）；接口联合上类型不同的公共字段不能读（`path.format` 只收 `FormatInputPathObject`，`ParsedPath` 需写 `{ ...parsed }`） |
+| D2 | `as` 零指令；字段收窄的保底检查与省略 | 已完成。`x as T` / `<T>x` 只改静态类型：上转型、字面量并入联合、结构相符；需要转换或检查的（数值之间、向下转型、从 `unknown`、到更窄的联合成员、数组到元组）一律编译错误，提示改用收窄或显式转换。前导库暂留旧的 `as`（只在前导库文件内，供 `Promise.all` 的数组到元组，D4 删除）。字段 / 全局变量的收窄：自收窄以来没有可能介入的副作用（调用、赋值、`await`、循环等）时直接读，否则保留一次保底检查（`NonNull` / `CheckedCast`）。前导库新增内部原语 `__sameType<U>(x)`（类型相同则原样返回，否则为不可达代码），`reduce` 用它与类型参数缺省 `U = T` 代替 `as unknown as U`。删除 `--deny-dynamic`、`VmConfig::deny_dynamic` 与项目配置中的对应项 |
+| D3 | 值层面的映射表达式（含 `as` 子句与字面量计算） | 已完成。`{ [P in keyof x as N]: e }`：`x` 须为变量；检查时按 `x` 的类型展开——对象按字段、元组按下标（`P` 为下标字面量）逐个检查 `e` 并构造对象 / 元组，数组为 `x.map((_, P) => e)`（不能带 `as`），`[]` 得 `[]`；`as` 子句按映射类型的规则求键（`never` 去掉该键）。解析：oxc 不认识值层面的 `keyof`，对引起语法错误的 `[P in keyof` 把 `keyof` 换成等长的 `void ` 再解析，降级时按记录的位置还原（只在能推进第一个错误时替换，类型层面的映射类型不受影响）。`Capitalize` / `Uppercase` / `Lowercase` / `Uncapitalize` 对字面量的计算原已支持 |
+| D4 | 用映射表达式改写 `Promise.all` / `allSettled`、`concat`、`Object.*`；`JSON` / `console` 等改写到 `reflect` | 已完成。`Promise.all` / `allSettled` 用映射表达式写出，结果与 tsc 逐位一致（`allSettled` 也是元组）；删除前导库中旧的 `as` 与数组到元组的转换、P2005。`concat` 写在前导库：剩余参数推断为元组，映射表达式按每个实参的静态类型展开（`__concatAdd`），只有 `T \| T[]` 联合的实参在运行时判断；删除检查器中的 `array_concat`。`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` / `seal` / `preventExtensions` 写在前导库的 `namespace Object`；删除检查器中的 `object_static` 等。`JSON.stringify` 的原生部分改为 `native:json` 原语绑定（删除按名字映射的 `__jsonStringify`），其余仍经 `reflect` 写在前导库；`console` 原已是 `unknown` 参数加原语。删除 `JSON.parse` 两个参数时转到 reviver 的残留分支。通用能力：`for (const k in o)` 遍历字段静态已知的对象变量时按字段展开（`o[k]` 为字段访问）；遍历字典变量时 `d[k]` 为值类型；运行时键的 `k in o` 用于字段静态已知的对象；`Array.isArray` 对没有数组成员的类型在真分支收窄为 `never`，`for...of` 遍历 `never` 为空循环；泛型实例中原始类型的 `instanceof` 为 `false`；剩余参数元组推断中 `[]` 为 `never[]`。`timers/promises` 的 `setTimeout` / `setImmediate` 改为按是否传值重载（原先用 `as`）。剩余：`JSON.parse<T>` 仍按目标类型生成代码（见 11.12）。后续：删除交叉类型 `A & B`（TSL1012，提示用接口多继承）与 `Object.assign`；`Array.of` / `isArray` / `from` 移入前导库，新增 `Iterable<T>`（只含 `[Symbol.iterator]()` 的接口按迭代协议匹配：数组、字符串、元组、生成器与实现了该方法的类都满足，`S extends Iterable<infer T>` 可推断元素类型）；类型谓词在整个类型都通过时假分支收窄为 `never`；命名空间函数作类型谓词 |
+| D5 | 补齐符合设计的 TS 内建接口 | 已完成。前导库：`ReadonlyArray<T>`（`readonly T[]` 的别名）、`ReadonlyMap` / `ReadonlySet`、`Iterator` / `IterableIterator` / `AsyncIterable` / `AsyncIterator` / `AsyncIterableIterator`（`TReturn` / `TNext` 缺省同 `Generator`）、数组的 `keys` / `values` / `entries` 与 `Set.entries`、`Promise.withResolvers`、`ErrorOptions` 与 `Error` 的 `cause`（`inspect` 打印 `[cause]`）。语言：`NoInfer<T>`（内置类型运算，推断时跳过）；`object` 类型（`Ty::AnyObject`，表示同 `unknown`，只收对象、数组与函数，作约束与条件类型同 TS）。通用能力：接口值的 `for...of` / 展开 / `Array.from`；迭代协议规则推广到 `[Symbol.asyncIterator]`；类方法参数可少于所实现的接口方法（方法表中放转发函数）；前导库原型方法可以是生成器或 `async`；类型求值时按需解析尚未解析的类（全局变量注解中的条件类型）。不做：`ArrayLike<T>`（非泛型使用需动态分派）、`PropertyKey`（含 symbol 键）、`DisposableStack` / `using`（暂缓）；类型化数组 / `ArrayBuffer` / `DataView` 另立阶段 |
+| D6 | 第二批内建：运算符重载机制（仅前导库）与类型化数组 | 已完成。D6-1 运算符重载：方法装饰器 `@operator("…")`（见 11.12），支持 `"[]"` / `"[]="`（读写下标，含复合赋值与 `++`，接收者与下标只求值一次）、二元算术与位运算、`"=="`（`===` / `!==`）、`"<=>"`（返回 `i32`，四个比较与 0 比）、一元 `"-"`（无参数）/ `"~"`、`"++"` / `"--"`；左操作数的类决定方法，右操作数须可赋给参数，否则 `TSL2004`。D6-2 `bigint` 迁到该机制；顺带修正数组元素 / 字段上 `bigint` 的复合赋值（此前报错）与 `++` 重复求值下标、访问器上 `bigint` 的 `++`。D6-3 类型化数组（完整视图语义；越界读抛 `RangeError`、越界写忽略），分四批：3a `native:bytes` 原语与 `ArrayBuffer` / `DataView`，3b 九种数值类型化数组，3c `BigInt64Array` / `BigUint64Array`，3d `Buffer extends Uint8Array`。**3a 已完成**：`ArrayBuffer` 的字节放在 `u8[]` 中（复用现有 GC、宿主零拷贝切片与 JIT 的 u8 路径）；私有模块 `native:bytes` 的 15 个原语（`Intrinsic::BytesGet*` / `BytesSet*`：在 `u8[]` 的字节偏移处读写 8~64 位整数与 f32 / f64，大小端由参数决定，越界为 `RangeError`），解释器经 `tsl-runtime/src/bytes.rs`，JIT 内联为边界检查 + 非对齐 load / store（大端时 `bswap`），不触发回收；前导库 `prelude/arraybuffer.ts`（程序提到相关名字时才编译）：`ArrayBuffer`（`byteLength`、`slice`、`isView`）、视图基类 `__ArrayBufferView`（类型别名 `ArrayBufferView`）、`DataView` 的全部数值 `get*` / `set*`，参数转换与错误消息同 V8。顺带修正：类中与前导库访问器同名（如 `size`）的只读字段在构造函数里经 `this` 赋值被误报只读。**3b 已完成**：九种数值类型化数组（`Int8` / `Uint8` / `Uint8Clamped` / `Int16` / `Uint16` / `Int32` / `Uint32` / `Float32` / `Float64Array`，小端）。共用方法写在泛型基类 `__TypedArray<Self>`（`Self` 为具体类，每个具体类有自己的一份实例，基类中对抽象方法 `__get` / `__put` 的调用因只有一个实现而是直接调用），具体类只提供元素读写与构造；下标经 `@operator("[]")` / `("[]=")`，用新原语 `elemIndex`（非整数或越界抛 `RangeError`）/ `elemSlot`（返回 -1，写入时忽略）检查下标，JIT 内联，使运算符方法体不含调用、可被内联；构造（长度、数组或 `Iterable<number>`、`ArrayBuffer` 视图，错误消息同 V8）、`from` / `of`、`BYTES_PER_ELEMENT` 与 `at`、`copyWithin`、`entries` / `keys` / `values` / 迭代、`every` / `some` / `fill` / `filter` / `find*` / `forEach` / `includes` / `indexOf` / `lastIndexOf` / `join` / `map` / `reduce*` / `reverse` / `set` / `slice` / `sort`（默认按数值，`-0` 在 `+0` 前，NaN 最后）/ `subarray`（共享内存）/ `toReversed` / `toSorted` / `toString` / `with`。`console.log` 与 `JSON.stringify` 显示 `Uint8Array(n) [ ... ]`、`ArrayBuffer { [Uint8Contents]: <..>, byteLength }`、`DataView { ... }` 与 `{"0":..}`，与 Node 一致（`tsl-runtime::bytes::typed_array_values`）。通用改进：去虚拟化改为看所有可能作为接收者的具体类是否共用一个实现（`sole_impl`），抽象方法只有一个实现时也是直接调用。性能（JIT，100 万元素 ×20 轮）：`Float64Array` 读 57 ms、写 62 ms，`number[]` 为 52 / 61 ms；解释器下经通用内建分派，约为数组的 5 倍（后已加专用字节码，见下）。**3c 已完成**：基类改为 `__TypedArray<Self, E>`（元素类型 `number` 或 `bigint`，默认排序由具体类的 `__order` 给出）；`BigInt64Array` / `BigUint64Array` 与 `DataView` 的 `get/setBigInt64` / `get/setBigUint64`：两个 32 位半字经 `native:bytes` 读写，与前导库 `bigint` 互转（写入取低 64 位，同 `BigInt.asUintN(64)`）；用到二进制数据的程序同时编译 `bigint` 前导库。`console.log` 显示 `BigInt64Array(n) [ 1n, ... ]`。顺带修正：`JSON.stringify` 遇到 `bigint`（含 BigInt 类型化数组）此前输出其内部字段，现同 JS 抛 `TypeError: Do not know how to serialize a BigInt`。**3d 已完成**：模块 `buffer` 的 `Buffer extends Uint8Array`（基于视图：`slice` / `subarray` 同 Node 共享内存，`Uint8Array` 的方法与下标直接可用，`map` / `filter` 等得到 `Buffer`）；`new Buffer(u8[])` 经前导库 `__adoptBytes` 接管宿主返回的字节数组（不复制），传给宿主时用 `_raw()`（整段视图即底层数组，否则复制）；`toString` 经新宿主函数 `bytesRangeToStr` 直接解码视图范围；`equals` / `compare` / `copy` / `fill` / `indexOf` / `Buffer.concat` / `Buffer.from` 等收任意 `Uint8Array`，`Buffer.from(arrayBuffer, offset, length)` 共享内存；去掉 ts-lite 特有的 `get` / `set`（与 `TypedArray.set` 冲突，Node 也没有），`values` / `keys` / `entries` 改为继承的迭代器；`console.log` 显示 `<Buffer 68 69>`（至多 50 字节）。通用修正：子类以不同签名覆盖方法（多出可选参数、参数类型放宽、返回其他类型）此前经基类类型调用是未定义行为，现为覆盖方法分配新槽位，旧槽位放转换参数与结果的适配 thunk，不兼容的覆盖报错（同 TS2416）；数组字面量对类引用做子类型约简（`[buf, u8]` 为 `Uint8Array[]`），子类引用的联合可赋给基类；`readonly T[]` 成为独立类型（写入与修改数组的方法报错），引用元素的数组可协变地赋给只读数组（`Dog[]` → `readonly Animal[]`，零成本），可变数组仍不协变（TS 允许，但不严密）。解释器性能：`native:bytes` 的原语与 `elemIndex` / `elemSlot` 改为专用字节码（`BytesGet` / `BytesSet` 带种类字节，大小端为常量时编入，`ElemIndex` / `ElemSlot`），不再经通用内建分派；新增 MIR 循环不变量外提（`licm.rs`：有前置块的循环中，操作数都在循环外、目标只定义一次的常量 / 复制 / 加减乘，循环内无调用且不写同一全局 / 同一偏移字段时的全局读与非空对象字段读；`Function.non_null` 记录不可空引用的局部变量，内联时一并传递）与跳转链合并（`merge_blocks`：跳过只跳转的空块，单前驱块并入前驱）。100 万元素 ×20 轮（空闲机器）：`Float64Array` 读约 80 ms、写约 85 ms，`number[]` 读 43 / 写 35 ms（此前 `Float64Array` 约为数组的 5 倍）；`DataView.getFloat64` 550 → 约 220 ms（JIT 11 ms）。为此内联器允许冷路径：多块内联接受「每条路径都抛出」的块，其中可有任意调用与 `throw`（抛到调用者的 handler，位置为内联位置，栈回溯不变），调用者冷路径上的调用不内联；每轮内联后对被内联进的函数做标量替换与常量分支折叠，使其可再被内联；大小只计可达块，不计空跳转块与 `Copy`（热块上限 12）；`BoxPrim` / `ValueEq` / `TypeOf` / `InstanceOf` 视为不调用代码。顺带修正：Cranelift 只保留源位置的低 31 位，内联位置（文件号 4095）在 JIT 中经调用回溯时丢失，内联标记改为文件号 2047（源文件上限 2046，二进制格式 5）。字符串与数组作为接口值（见 M1.3b 当前实现）：按原型方法结构匹配，每种数组类型一个 GC 类型号与一行 itable（`Dog[]` / `Cat[]` 同用一个接口），只读协变的上转生成父类型实现的行，`length` 可经接口读写，`xs.length = n` 截断数组（二进制格式 7）。`unknown` / `any` / `object` 值转字符串时经运行时接口检查（`TypeTest::Iface`）调用其 `toString(): string`，`Error` 补 `toString`，数组经 `Array.prototype.toString`；泛型调用的回调在类型合适时按期望类型给出的类型参数检查（`const xs: Animal[] = dogs.map((d) => d)`，二进制格式 8） |
+
+### 11.15 全仓审查后的修复（分支 `conformance-gaps`）
+
+对照设计原则审查整个仓库后分四批修复：
+
+| 批 | 内容 | 状态 |
+|----|------|------|
+| 1 | 正确性：局部类只捕获外层函数作用域中的名字（语法层预扫描，捕获的名字在检查器中遮蔽模块名）；MIR 指令统一的副作用分类 `Inst::effects()`（调用、可能失败、分配、写字段），LICM、内联与 JIT 共用，LICM 不再把可能失败的 `FieldGet` 提出可能不执行的循环；内联接受 `Concat`，收窄为 `never` 的值传给 `never` 参数 / 局部变量时为 i32 占位（修复死代码中 JIT 的类型不符）；数组长度上限 2^30（`MAX_ARRAY_LENGTH`，BCE 依赖它），带回调的数组方法只访问开始时长度以内且仍存在的下标，相对下标先截断小数；`TypedFunc` 绑定所属 VM 与模块（不符时报错而非未定义行为）；`.tslc` 头部带 HIR / MIR / 字节码定义的模式指纹（`SCHEMA_HASH`），文档注明只加载可信输入 | 已完成 |
+| 2 | 去重与整理：解释器与 JIT 共用接口字段读写（`iface_read` / `iface_write`）、类型测试（`type_test`）与闭包类型判断；原始类型标签只有 `PrimKind::tag` 一套（`Concat` 操作数编码改为标签加 1，去掉 `prim_to_str` 的二次映射与各处魔数）；分派表行宽 `table_stride` 共用，原生代码的扁平接口表只含类的行；JIT 16 字节内联分配合并为 `bump16`；`kind_of` 的装箱原始类型判断改为区间比较；`ErrorKind::SyntaxError`（不再靠改错误名）；codegen 中操作数位宽统一检查（`fit`、`MAX_INTRINSIC_ARGS`）；GC 的 `shade` / `write_barrier` / `Marker::mark` 改为 `unsafe fn`；`env()` 写明引用不得跨辅助函数调用持有，并修正 `call_func` / `throw` / `catch` 中的别名。MIR：前驱、支配树与赋值次数统一到 `cfg.rs`（`preds` / `dominators` / `def_counts`，修正 BCE 对 `then == else_` 重复计前驱），`inline.rs` 用 `Terminator::successors`；直接降为专用指令的原语从 `Intrinsic` 移到 `InstPrim`（`charCodeAt` 与 `reflect` 的 `getField` / `lengthOf` / `callMethod` / `call`），后端不再有不可达分支；按码点取字符的指令改名 `StrCodePointStr`（与按码元的 `charAt` 区分），`has_side_effects` 改名 `may_assign_local`。检查器：推测检查统一为 `speculate`（只隔离诊断，`probe` 照旧整体撤销），合成函数统一为 `push_synth_func` / `return_call`，修改数组的方法名单只留一份 | 已完成 |
+| 3 | 清除按名字的特殊处理（见 11.12 各行的“11.15 第 3 批”）：合成代码经 `#prelude.` 引用前导库声明；`Array` / `Record` 看用户遮蔽；`void` 类型参数通用规则；`then` 用 `Awaited`；`Symbol` / `BigInt` 静态成员改为合并的命名空间；运行时改读类布局中的 `ClassKind`。剩余：`new Set/Map(iterable)`（需 `Iterable<T>` 值类型）、`push` / `pop` 移入前导库、`new Array(n)`、工具类型移入前导库、语法层的名字判断、`Buffer` 的 inspect | 部分完成 |
+| 4 | CLI 单遍解析（文件之后的参数归脚本，`--` 结束选项，未知选项报错，GC 开关进设置）；`process.exit` 经不可捕获的 `ErrorKind::Exit(code)`（扩展 ABI `error_kind::EXIT`），正常结束时以 `process.exitCode` 退出；`console.log` 忽略写错误（管道关闭不再 abort）；lang 测试按用例收集结果（模式不一致、编译失败、缺期望文件都算失败且不 bless）、并行、`TSL_TEST_FILTER`、行级差异；公开 API：`Vm::check` / `Vm::render` / `Vm::prelude_sources` 取代 `sources_mut` / `host_sigs`，`CompiledModule::exports` 返回 `ExportSig`，编译产物以 `Arc` 共享（`load_compiled` / `load_shared` 不再深拷贝），`LoadTimings::decode`，`add_source` 与 `register_ts_module` 同样检查；重复代码（oxc 诊断转换、知名符号映射、`Module::empty`）与死代码、过时注释。非热路径的超长函数按阶段 / 语法类别拆分（检查器 `check_stmt` / `check_expr_inner` / `method_call_on` / `resolve_class_inner`，lowerer 的 `expr` / `class_named` / `stmt_into` / `type_expr`，MIR 的 `sra_round` / `narrow_one_loop` / `expr_inner` / `version_counted_loops` / `localize_func`，codegen 的 `gen_function`）。剩余：热路径的解释器 `run` 与 JIT `translate_inst` 暂不拆；清单外仍超 200 行的有 `pre_scan_accessors`、`check_switch`、`binary`、`coerce`、`assign`、`top_level_inner` | 已完成 |
+
+### 11.16 定位：以 nsh 使用的 strict TS 为准（2026-12-19）
+
+**背景**：2026-12-17 至 12-19 在分支 `nsh-support` 上按 js-compat.md 让所有可观察结果对齐 tsc + JS（每种槽容纳泄漏的 `undefined` / `null`、`any` 上的完整动态层、`Proxy` / `Reflect` / 原型操作 / 间接 `eval` / 装饰器等，并以 test262 与 TS conformance 为指标）。评估后撤销：test262 测的是 JavaScript 规范，绝大多数用例不是合法的 strict TS（类数组对象、改原型、故意传错类型、无类型的 JS），追求它会让 ts-lite 失去静态布局、可预测性能与内存这些优势。分支重置到 75c1c10（js-compat 之前），原工作保存在分支 `js-compat-backup`（d451aa4），可作为重新实现时的参考。
+
+**目标**：`tsc --strict` 接受的程序（以 nsh 应用的写法为准），运行结果与 node 一致。nsh 为应用生成的 tsconfig 本来就是 `"strict": true`（lib ES2023），要求 strict 不给用户增加负担；在有助于性能的地方可以要求 strict 或拒绝罕见的动态写法（记入 ts-differences）。“类型如实”（第 0 节）与 11.14 的去动态化仍然有效，只按下面两条调整。
+
+**nsh 使用方代码的调查**（`examples/` 与 `website/demos`，531 个文件约 8 万行，2026-12-19）：
+
+- 动态写法极少：`Object.defineProperty` 动态加 getter 2 处（`examples/nsh-gallery-ui/theme.ts`，仓库内部的共享 UI 层，可由 nsh 侧改为静态的 getter 字面量）、`Object.prototype.hasOwnProperty.call(ARROWS, key)` 1 处、`children: any` 1 处、读 `JSON.parse` 结果的字段 1 个文件（`examples/gallery/demos/chat/local.ts`）、`Intl.DateTimeFormat().resolvedOptions().locale` 1 处。没有 `eval`、`Function`、`Proxy`、`Reflect`、改原型、`arguments`、装饰器、类索引签名、`for...in`、`delete`、`WeakRef`。
+- 大量使用的是类型层写法：`as const` 约 290、元组约 230、对象字面量 getter 约 180、展开约 780、`keyof` / `T[K]` 约 60、`Partial` / `Pick` / `Omit` 等约 65、`as` 下转约 60、交叉类型约 8；声明中另有映射类型与键重映射、调用签名接口、递归别名、多态 `this`。
+- 抛出的都是 `Error` 子类（其余为原样再抛出捕获的值）。
+
+**决定**
+
+- **`any` = 最小形式 + 只读动态访问**：接收任何值，可收窄、原样传递，赋给具体类型时做检查型转换（同 `as`）；只读访问 `x.a` / `x[k]` / `x?.a`、方法与函数调用、比较、真值、`||` / `??`、算术，结果仍为 `any`，运行时查找只在出现 `any` 处生成（参考 `js-compat-backup` 上 ab5bb08 的读取部分）。不支持写入、`delete` 与添加属性（编译错误，记入 ts-differences）。依据：`chat/local.ts` 读 `JSON.parse` 结果的字段；`children: any` 只需传递。
+- **`as`**：编译期同 tsc（可比较关系，否则 TS2352；`as unknown as T` 允许）。运行时表示相同的转换零成本（`as const`、上转、字符串到字面量联合、`Record` 键的收窄、字面量元素数组；字面量值不检查，同 tsc）；表示不同的向下转型（联合到成员、`unknown` / `any` 到具体类型、到类）做一次类型测试，失败抛 `TypeError`（与 tsc 的差异）；转为对象类型而值的类型没有其中的属性（`X & { 额外属性 }`、`(err as { code?: string }).code`）为编译错误，不做运行时按名字查找（2026-12-21 决定：nsh 侧为带 `code` 的错误声明类，使用方用 `instanceof` 收窄）。参考 80db12a 与 D2 之前的 `CheckedCast`。
+- **不支持** `Object.defineProperty` 等在运行时给对象增加属性的写法；`X.prototype.m.call(o, …)` 在编译期降为直接调用（通用规则，不按 API 名字特判）。
+- **nsh 的宿主 API 可改为精确类型**（如编辑器的 `resolve` / `nodeRect` / `pageCoordsAtPos` 现返回 `unknown`，使用方再 `as` 成自己的类型）：精确类型如实反映运行时的值时，使用方的 `as` 仍然成立（tsc 对 `as` 用可比较关系），并多数变为零成本。验收：改完后 `tsc --strict` 检查全部 examples 与 website/demos 不新增错误。属于 nsh 侧，暂不动 nsh 仓库。
+
+**测试**：不再以 test262 / TS conformance 的通过数为目标；主要指标改为 nsh 语料检查（`tsl check` 加 nsh 的声明检查使用方代码，统计未通过的写法）。test262 只保留能通过 `tsc --strict` 的用例（以后再引入）。
+
+**阶段**
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| 1 | 定位与文档；基线（75c1c10 的测试全过） | 进行中 |
+| 2 | 声明模块（`.d.ts` 作为只含类型的模块加载，按 tsconfig `paths` 解析 `nsh` / `nsh/*`）与 nsh 语料检查脚本；按“类型如实”重做 nsh 需要的类型层能力（检查型 `as`、`any` 的两层、调用签名接口与带属性的函数、递归别名、`keyof` 字面量联合与 `T[K]`、`as const` / `K[number]` 的 `Pick` / `Omit`、返回值丢弃给 `void`、推断照 tsc、结构兼容、元组与数组、对象字面量 getter 与属性顺序、多态 `this`、交叉类型）。75c1c10 之后的对应提交多数依赖 js-compat 第 1 步而不能直接合入，以 `js-compat-backup` 为参考重写；每项配 check / run 用例并跑基准 | 进行中（`nsh-support` 分支）：tsconfig 项目加载（`paths`、`extends`、`files`、`/// <reference>`，`tsl check/run --tsconfig`）；环境声明降级（`declare function/class/const`、`.d.ts`、`declare namespace`，未由宿主提供时调用即抛错）；环境模块（`declare module "x"` 精确名优先于文件、通配 `"*.png"` 在文件之后）；`import("m").T` / `typeof import("m").x`；`this` 类型按所在类 / 接口处理（非多态）；可选方法的可选 / 剩余参数；交叉类型与单调用签名接口（移植自 js-compat-backup）；带属性的函数（隐藏成员 `#call`）；声明文件里与其他成员混合的索引签名被忽略；JSX 类型检查（`jsxImportSource`，元素即组件调用，片段即数组）；递归别名（联合、数组、泛型同参数自引用，如 `StyleProp<T>` / `RecursiveArray<T>`）；跨模块泛型别名与泛型重载签名在声明处解析；泛型调用中对象字面量实参按推断出的形参类型做上下文检查，并经接口属性推断类型参数；继承只含调用签名的接口；函数值可作返回 `void` 的回调；声明文件里 `declare class` 与同名接口合并。nsh 的全部声明文件已能降级；语料脚本 `scripts/nsh-corpus.py` 基线（2026-12-19）：531 个文件中 323 个卡在 JSX 解析，导入 nsh 的 193 个文件共享约 300 处声明文件里的检查错误；2026-12-20：531 个文件都进入类型检查，错误 18526 → 204（去重后），268 个文件完全通过（`skipLibCheck` 下；另有 203 个文件只因共享的 nsh-gallery-ui/theme.ts 用 `Object.defineProperty` 而未通过）；此外还完成：无候选的类型参数取约束或 `unknown`、无上下文 lambda 在类型参数确定后重查、`typeof import(m).x`（含 `export =` 值的属性、后声明的项）、变量与仅含类型的 namespace 合并、声明文件里的 `any` 暂按 `unknown`、声明类的静态字段、JSON 模块、接口方法重载、类型与值同名（`Buffer` / `Easing`）、`export =` 命名空间里的类型、接口继承类、带泛型方法的接口交叉、泛型函数的 `typeof`、`skipLibCheck`；对象字面量常量按所当作的接口的格式创建、正则分组按 `string` 读取（未参与匹配时抛 `TypeError`，预期 `undefined` 处为 `string | undefined`）、少参数回调与函数值的适配、条件中赋值的收窄、闭包只读变量的收窄、字面量联合的保持、元组展开与元组联合的解构、新建对象字面量数组到接口数组的转换。余下的主要是 nsh-gallery-ui 的 `Object.defineProperty`（动态特性，被 203 个文件共享）与上下文类型、推断的细节 |
+| 3 | JSX：通用的源变换钩子（platforms.md 8.2.1），nsh 的 JSX 编译器输出带类型的 TS；TSX 纳入语料检查 | TSX 的解析与类型检查已在第 2 阶段完成（按 tsc 规则），运行时代码生成仍待源变换钩子 |
+| 4 | 少量运行时能力：`Intl` 的 locale、`toLocale*`、URI 编解码（按需加载的前导库） | — |
+| 5 | nsh 侧改造（声明生成器、theme.ts、宿主元素属性定型、响应式 API）与宿主绑定移植；对照 QuickJS 的基准 | — |
+
+### 11.17 静态对象上的动态区（设计草案，2026-12-21，待确认）
+
+**目标**：ts-lite 的行为看起来和 tsc + node 一样，同时具备 JS 的动态能力；规范的代码（tsc `--strict` 下不用逃生口的代码）总是走静态路径，开销与现在相同；只有动态写法走动态路径，且编译器在每个动态位置给出警告（`TSL-P2xxx`）。用户代码不必为 ts-lite 改写（如 `(err as { code?: string }).code`、theme.ts 的 `Object.defineProperty`）。若采纳，取代 11.14 的去动态化与 11.16 中“`any` 只读”“`as` 到缺属性的对象类型为错误”两条（2026-12-21 让 nsh 声明错误类的决定随之撤回）。
+
+**与 M4 动态层的区别**：M4 的动态对象是另一种对象（只由 `any` 语境的字面量产生），类实例不能加属性（1.2.3：“代价扩散：所有对象都得能挂额外属性表”）。本设计中**每个对象**都可以有动态区，但只在真的有动态属性时才存在，静态代码从不查看它，因此没有扩散的代价。前身：`js-compat-backup` 的 6aca9cd（扩展属性表、`defineProperty`、接口无表时按名取用，记录“基准在噪声范围内”）、26ea547（开放类）、ab5bb08（`any` 的读写调用）、80db12a（检查型 `as`）。
+
+#### 1. 存放
+
+- **扩展表**：`Heap.ext`，对象 → 动态对象（现有 `dynobj` 的形状 + 槽位，形状键可带访问器 `#get:x` / `#set:x` 与不可枚举标记）。按对象地址索引（GC 不移动对象，`HashRef` 已依赖这一点），对象不带额外字段，静态布局与 SRA 不变。
+- **存在位**：类实例（含对象字面量的形状类、元组、前导库的 Map/Set/Promise 等）头部的 `aux` 恒为 0 且无人读取，取其一位表示“有动态区”，反射类操作先测这一位，没有就不查表。数组、闭包、字符串的 `aux` 已被长度 / 函数号占用，不加标志：它们的反射类操作在扩展表非空时才查表（一个全局计数的比较）。原始值（字符串、数字等）没有动态区，向其写属性抛 `TypeError`（同 strict 模式 JS）。
+- **GC**：表项按 ephemeron 语义（键活才标记值），在标记结束、`clear_dead_weaks` 之处清除死键（须在惰性清扫重用地址之前，否则新对象会继承旧属性）；需要为 GC 增加标记后回调或公开的 `is_marked`。写动态区走完整写屏障（脏页 + 着色），新增表项在增量标记期间着色。代价：每次 GC 的 ephemeron 不动点与表项数成正比——只有用了动态属性的对象进表，规范代码为 0。
+
+#### 2. 哪些位置是动态路径（编译期全部可知，各给一个警告）
+
+| 写法 | 动态部分 | 警告 |
+|------|---------|------|
+| `any` 的读、写、调用、方法调用、运算 | 按名字查找（带内联缓存）、按运行时种类分派 | P2001 读写 / P2002 调用 / P2006 运算 |
+| `as` / 交叉类型 / `in` 引入值的静态类型里没有的属性：`(err as { code?: string }).code`、`Error & { code?: string }`、`"code" in error` | 该属性从动态区读取并检查类型 | P2003 |
+| `{} as T` 等把缺字段的对象当作接口（见第 3 节） | 该接口的缺失字段经动态区 | P2005（在 `as` 处，并说明影响的接口） |
+| `Object.defineProperty(ies)`、`delete`、经 `any` 增加属性 | 写入动态区（访问器、不可枚举） | P2004 |
+| 不带类型的 `JSON.parse` 结果的字段 | 现有动态对象 | P2001 |
+
+警告沿用现有设施（`Checker::perf`、`@tsl-allow` / `@tsl-allow-file`、`--perf-report`、`Vm::warnings()`），目前只有 `TSL-P1001`（字典），P2 码按上表新增。语料（nsh examples / website demos）的 P2 数量作为“规范代码零警告”的度量。
+
+**从动态区读出的值**是装箱的，读成静态类型时做一次类型测试（`CastTarget`，同检查型 `as`）：不符抛 `TypeError`；属性不存在时，可选属性为 `undefined`，必有属性抛 `TypeError`。这是与 tsc 唯一的语义差异（tsc 不检查），换来静态类型始终如实；只在 `as` 声明的类型与实际值不符时才与 node 不同（node 带着错误的值继续运行）。（2026-12-21 已确认）
+
+#### 3. 接口访问遇到缺字段的对象
+
+现状：接口值就是对象引用；`IfaceGet` / `IfaceSet` / `CallIface` 按头部类型号查稠密接口表（编译期为每个结构相符的类建表）；`devirt` 在只有一个实现类时把 `CallIface` 改为直接调用，JIT 对 1–4 个实现类做带守卫的直接调用；`IfaceGet` 的效果分类为不调用代码（`effects.rs`）；转换到接口只改静态类型；检查型转换到接口 = “该类有这张表”。
+
+做法（同 6aca9cd）：值的类没有这张接口表时，`IGet` / `ISet` / `ICall` 改为按名字取用（先类字段与访问器，再动态区），按成员的表示做类型测试。有表时路径不变，零额外开销。由此带来的三处影响，都只落在**被打开的接口**上（编译期可知，在 `as` 处警告）：
+
+1. **开放接口集**：`as` 把缺字段的对象当作接口 `I` 时，`I` 以及 `I` 可赋给的所有接口（`Pick<I, …>`、对象类型等，按结构关系求传递闭包）标为开放。
+2. **开放接口不做单实现去虚化**，JIT 的守卫调用保留慢路径；开放接口的 `IfaceGet` 发出“可能调用”的变体（getter 可能是用户代码），只有它们受效果分类变化的影响；规范代码的接口访问不变。
+3. **检查型转换与收窄到开放接口**：有表照旧 O(1)；无表的对象（只可能来自打开它的 `as`）做逐字段的运行时结构检查。
+
+`{}` 在全程序共用一个形状类，因此“加一张退化表”的做法不可行（会让所有空对象都通过对 `Palette` 的类型测试）；按名取用的做法不需要表，没有这个问题。
+
+#### 4. 反射类操作要看见动态区
+
+展开 `{...o}`、剩余解构、`for...in`、`Object.keys` / `values` / `entries` / `hasOwn`（前导库按静态类型单态化）、`JSON.stringify`、`inspect`、`deepEqual`、`dyn_get` / AnyKeys / AnyHas 现在都只看静态字段或类布局。要与 node 一致，它们在静态展开之后加一步：有动态区（存在位 / 扩展表非空）时追加动态属性。这是规范代码唯一多出的开销（每次操作一次位测试），预计在噪声内，须以基准确认。顺序：静态字段在前、动态属性按插入顺序在后（与 JS 在“先声明后赋值”的字段顺序上可能不同，记入 ts-differences）。`dyn_get` 须能调用 getter。
+
+#### 5. 必然是动态的部分（不能静态化）
+
+- `defineProperty` 的键是计算值时（theme.ts 的 `for (const key of Object.keys(dark)) defineProperty(out, key, …)`），对象有哪些属性、哪些是 getter，只能运行时知道：经开放接口读这些字段时，每次都要按名查找、可能调用 getter、做类型测试。
+- 经 `any` 的一切访问；`as` 引入的缺失属性的读取；对开放接口的检查型转换。
+- 其余（哪些接口开放、使用处的代码形状、警告位置）都在编译期确定。
+
+#### 6. 可行性结论
+
+可行。存放与 GC 有 6aca9cd 的先例（ephemeron 扩展表，随对象回收，按表大小翻倍修剪），接口无表时按名取用也已实现过，当时基准在噪声范围内。需要新做或重做的难点：GC 的标记后清除钩子与表项的写屏障；开放接口集的传递闭包与对 `devirt` / 效果分类 / 检查型转换的局部处理；反射类操作加动态区一步；警告码与语料度量。风险：动态属性的对象很多时 ephemeron 不动点使每次 GC 变慢（只影响用动态写法的程序）；接口一旦被打开，所有使用处失去去虚化（由 P2005 警告暴露）。
+
+#### 7. 实施步骤（每步配测试并跑 `benchmarks/run.py`、`run_mem.py` 对比）
+
+| 步 | 内容 |
+|----|------|
+| E1 | 运行时扩展表与 GC 支持（ephemeron 语义、标记后清除、写屏障、存在位）。**已完成**（nsh-support 1de241f）：`Heap.ext`（对象 → ephemeron → 动态对象），表中 ephemeron 作为根标记，键为弱引用；GC 在清除死弱引用时清零键，查表比对键与对象，故地址重用后不会读到旧属性，失效项在完整回收后与表增长到两倍时修剪（无需新的 GC 钩子；增量标记结束时重新扫描根，周期中新建的表项也被标记）。类实例 `aux` 的最高位 `EXT_BIT` 为“可能有动态区”的提示（真值以表为准，复制头部或地址重用都不会出错）；数组、闭包等只在表非空时查表。动态对象新增访问器槽（`#get:` / `#set:` / `#hidden:`）、`dyn_put`（带写屏障）、`dyn_delete`、`dyn_props`。单元测试覆盖存活与回收、增量与 minor 回收、原始值没有动态区；速度基准（JIT / 解释器 15 项）与改动前相比在噪声内 |
+| E2 | `any` 的完整读写调用（移植 ab5bb08，加写入与增加属性），P2001 / P2002 / P2006。**已完成**（nsh-support 51fe438）：`Ty::Any` 与 `unknown` 同表示；读写经 HIR `InstPrim::ReflectProp` / `ReflectSet` 降为 `#get` / `#set` 动态调用（类字段按名字找到后按字段类型转换，不符抛 `TypeError`；不存在的属性写入动态区；getter / setter 照常调用），方法与函数调用经 `ReflectCall` / `ReflectApply`；`+` 由前导库 `__anyAdd` 按运行时种类拼接或相加，比较经 `__anyCompare`，其余运算把动态操作数 `__toNumber` 后按数值；`op=` 与 `++` / `--` 把接收者与键放入临时变量后读、算、写回；`for...of` 经 `__anyElems`（字符串的字符、数组的元素，其他抛 `TypeError`）；条件表达式与 `??` 有一支为 `any` 时结果为 `any`；`any` 到静态类型的转换在运行时检查（P2003）。未做：展开实参、`for...in` / `Object.keys` 等反射（归 E5）、`for...of` 遍历 `Map` / `Set` / 迭代器。速度基准与改动前在同条件下无差异 |
+| E3 | `as` / 交叉类型 / `in` 引入的缺失属性经动态区读取（重做已撤销的 263a0d4 为通用形式），P2003。**已完成**（nsh-support 2df68ee、5517f43）：类实例 `as` 到带类未声明的可选属性的对象类型时保留原值并把该接口标为开放（E4 的按名取用随之实现，见下行）；`C & { p?: T }` 为新的类型种类 `TyKind::Ext`（`class()` 返回基类，类的静态行为全部沿用；额外属性经 `#get` 按名读取后做检查型转换；MIR 的检查型转换与去虚化按基类处理），类的值在额外属性都可选时隐式转换为它；`"p" in c`（类未声明 `p`）改为运行时查找（`AnyHas` 加查访问器与动态区），为真的分支收窄为 `C & { p: unknown }`；另加通用规则：参数为同表示超类型的函数值可用于参数更窄的函数类型（参数逆变）。语料 279→282 个文件通过，不同错误 124→111 |
+| E4 | 接口无表时按名取用、开放接口集、`devirt` 与效果分类的局部处理、开放接口的检查型转换，P2005。**部分完成**（2df68ee）：`IGet` / `ISet` / `ICall` 无表时经 `native::iface_get_dyn` / `iface_set_dyn` / `call_iface_dyn` 按名取用（解释器与 JIT helper 共用），MIR `Program::ifaces`（`IfaceMeta`：成员名、转换与装箱方式、`open`）；开放接口集 = 被 `as` 打开的接口及其可转换到的已用接口；开放接口不做单实现去虚化，其 `IfaceGet` / `IfaceSet` 效果按调用计。后续（010d2c6）：P2005——对象类型的值 `as` 到缺属性的对象类型（`{} as T`），以及隐式地赋给 / 传给带它缺少的可选属性的对象类型或接口（含属性中嵌套的对象，逐层判定；目标的属性类型都须可做检查型转换），原值照用、目标标为开放；运行时开放接口的检查型转换接受任何对象。对象字面量常量仍优先按目标布局创建（`note_literal_layout`）。再后（nsh-support 6e3fce7）：隐式开放推广到接口值与对象 / 接口的联合（每个成员都须合适）及目标是含对象类型成员的联合；嵌套属性的值类型只须可赋给目标属性（`number` 对 `number \| string`），因按名读取时再转换；`CastTarget` 增加 `Union`（成员逐个尝试，原始值装箱）与 `StrIn`（字符串字面量按值检查），`castable` 随之接受这类联合与字面量。未做：开放接口的收窄（无表对象做结构检查）、接口值 `as` 到带可选属性的对象类型 |
+| E5 | `Object.defineProperty(ies)`、`delete`，反射类操作看见动态区，P2004。**部分完成**（831acf2、010d2c6）：前导库 `Object.defineProperty` / `defineProperties`（`PropertyDescriptor` 同 lib.d.ts）经宿主原语 `native:object` `define`（`Intrinsic::AnyDefine`）把数据属性或 getter / setter 放入动态区（槽 `#get:` / `#set:` / `#hidden:`；类声明的字段不能重定义，抛 `TypeError`），`deleteProperty`（`AnyDelete`）删除；`C & { p }` 上未声明属性的写入经 `ReflectSet`；期望参数为 `any` 的函数类型接受参数为其他类型的函数（包装为检查实参的函数）。为 nsh theme.ts 顺带补齐的通用能力：只有属性的对象类型的 `keyof` 为键的字面量联合、`Record<K, V>` 参数从对象的键推断 `K`、约束为字面量联合的类型参数保留字面量实参、`T[K]`（`K` 绑定为字符串字面量）、同作用域接口声明合并与模块增补（`declare module "m" { interface I }`）。nsh-gallery-ui/theme.ts 原样通过，语料 282→285。未做：`delete` 运算符、`Object.keys` / 展开 / `JSON.stringify` / `inspect` 看见动态区、P2004 警告（调用在前导库中，警告被抑制） |
+| E6 | 语料与 nsh 回归：撤回 nsh 侧 theme.ts 的改写与错误类方案，nsh 代码原样检查；更新 ts-differences。**部分完成**：nsh ts-lite-compat worktree 中 theme.ts 的改写已撤回（该 worktree 无其他改动），原样检查无错误。共享模块（nsh-gallery-ui，经 index.tsx）的错误 85 → 51（6e3fce7：getter 字面量补可选属性、展开联合 / getter 对象、接口值隐式开放、只读 getter 的可赋性）→ 16 → 8 → 6（4036e58 / 09933d4 / f6f8b91 / 1e4e2f8 / ee27b39 / 27dd333：可选链收窄、默认参数传 `undefined`、对象字面量规范化、字面量联合作键、展开的期望类型、URI 函数与 `Math.imul`、联合中的函数适配、剩余解构保留属性类型、字面量常量布局重建按代码与位置比较诊断、`satisfies` 保留字面量自身类型、嵌套条件的字面量规范化、接口与对象类型联合的属性按名字读、联合中的接口子类型、递归数组类型不可检查、真值收窄去掉恒假字面量）。语料 297/531。展开 `object` / `unknown` 类型的值已实现（f504cbd，经确认）：`native:object` 的 `ownKeys` 列出自有可枚举属性，前导库 `__spreadInto` 经 `any` 写入（声明的字段按类型检查，其余进动态区），跳过展开之后写的同名属性，P2005 警告。之后 6 → 2：数组按 TS 协变、写入在运行时检查（11.18，184b1d6 / a029936），popup.tsx 的 transform（元组当 `TransformStep[]`）通过；→ 0（a4d70c5：参数类型含元组时实参按推断后的参数类型重查得到元组形状、字典 `as` 对象类型按名读取、联合中多个函数类型时按参数个数选箭头函数的上下文签名）。语料 340/531（此前 301）。gallery 共享模块与 demo（8e3384a / 57a0aa0 / d52debd）：条件表达式的空数组分支取另一分支的类型、函数参数按结构 / 开放接口逆变、对象类型联合的剩余解构与 `for...in` 按值所属成员（判别字段，否则运行时检查对象类型）、`O[keyof O]` 对联合取全部属性类型、ambient 重载返回联合（原为 `never`，使 `<If>` 组件与所有卡片函数推断为 `() => never`）、元组实参推断数组形参的类型参数、字面量类型操作数按其基类型（`label + tone`）、同表示数组联合按只读数组调用方法。语料 361/531。之后（cafe340 / 5ede50f / 0a627d1 / 7de17c4 / 2758826）：声明的“字面量 + 其他类型”联合读取时不拓宽（`lineHeight: number | "auto"`）、带 getter 的对象字面量参与泛型推断（类成员与 getter 返回类型；在 speculate 内匹配）、缺可选属性的对象数组按开放接口协变、期望类型为含元组成员的联合时数组字面量构造为元组（多个同长元组逐个试）、元组联合的下标读取。语料 396/531。字符串字面量数组的协变（`"tabular-nums"[]` 当 `FontVariantName[]`，经确认加写入检查，见 11.18，636055d）。语料 400/531。之后（1f183d7 / 6d877dd / c7f8869）：`===` 把 `string` 收窄为字面量、`&&` 的假值部分精确（`boolean` 取 `false`）、`??` 的字面量默认值保留字面量、元组方法按元素联合的只读数组调用（不复制）、接收者确定的类型参数用于检查实参（`modes.includes("dark")`）、约束为原始类型的类型参数按实参字面量的联合推断（`Segmented` 的 `T`）、`K extends readonly (keyof T)[]` 的数组字面量保留字面量（`split`）、`Pick<T, K[number]>`、带属性的函数当作函数（`Signal` 当 `() => unknown`、推断 `() => T`）、`void` 当 `unknown`、元组按常量下标收窄、`Exclude` 拆分字面量联合、`toLocaleString`、`reduce` 的 `T` 初值重载；推测检查中参数无类型的回调不再生成函数体（JIT 预编译会失败）。语料 407/531。`as` 向下转型经确认改为运行时检查（b50bc21：联合到成员、父类到子类、`unknown` 到可检查类型，不符抛 `TypeError`；`unknown` 到对象类型仍报错），同批：`x?.kind === "a"` 收窄 `x`、赋值收窄被捕获变量、`filter` 的类型谓词重载、无匹配重载时报最后一个重载的错误、联合期望类型下条件对象字面量的展开保留字面量、`...(c && o)` 展开、字面量联合的计算属性名。语料 412/531。之后（dba069e）：只有新鲜字面量拓宽（属性、调用结果读出的声明字面量类型保留，与 TS 相同；`===` 收窄出的字面量仍拓宽）、带展开的 `as const` 对象、原始类型与字面量集合的交叉（`keyof P & string`）、`typeof` 保留剩余参数、函数传给 `(...args: any[]) => void` 时实参在运行时检查、可调用接口当联合中的函数、有方法的值当只含函数属性的对象类型（转换为绑定方法的新对象）、结果需转换时参数按逆变适配。语料 421/531。之后（44c43e2）：数组字面量中属性不同的对象字面量规范化为一个对象类型（缺的属性为 `undefined`，与 TS 相同）、`declare const f: <T>(...) => R` 按环境泛型函数处理（`Plot` / `Bar` 等组件可推断 `T`）、JSX 展开属性降为对象字面量展开、立即调用的箭头函数以期望类型为返回类型、类型参数未定时对象实参先按默认值 / 约束检查并在推断后重查、联合参数类型中函数成员的推断。字典读取改为 `T` 的试验只多通过 1 个文件，维持 `T \| undefined`。语料 426/531。之后（26fdc11）：`try` / `catch` / `finally` 的确定赋值（每条完成路径都赋值时）、`switch` 的 `default` 与 if-else 链收窄到其余成员（穷尽时为 `never`，可 `throw`）、`Number` / `String` 等转换字面量类型的值、`keyof typeof` 由其他全局构成的全局对象、泛型调用中对象实参含需上下文的属性（返回 `[]` 的立即调用函数）时由其余属性推断。语料 432/531。经确认（81eb7ba）：JSX `ref={x}`（可赋值、类型中没有函数）同 nsh 改写为把节点赋给 `x`；局部 `let x!: T` 存为 `T \| undefined`，不能确定已赋值时读取在运行时检查（`TypeError`）。语料 436/531，TSL3005 清零。之后（35ab998）：元素表示相同的数组联合可展开 / 遍历、字面量候选与其基类型并存时取基类型、数组中带 getter 的对象字面量参与规范化（同基类型的字面量属性合并）、`await` 可选的 Promise、`void` 分支的条件表达式、参数更宽的少参函数适配、`string` 的假值部分为 `""`。nsh 中 4 处整数除法（`xs.length / n` 本意为小数）经确认在 nsh 的 ts-lite-compat 分支改为 `Number(...) / n`。语料 442/531。之后（b768689，2026-12-22 决定）：去掉用户可见的整数类型，用户代码只有 `number`（1.3）；内部类型留给前导库与扩展模块，嵌入 API 的 Rust 整数在边界上即 `number`；上述 4 处 `Number(...)` 改写随之撤回，nsh 代码原样。基准程序输出与 node 一致。语料 445/531。块内前向引用（nsh-support bd71868）：闭包可引用同一块中后声明的 `const` / `let` 与函数声明（在首个引用处按声明的类型先行声明、装箱，声明处赋值，执行前读取抛 `TypeError`）；引用块内变量的函数声明提升到首个引用之前（所需变量都已声明时），与 JS 一致；先于模块常量声明检查的函数按需推断其类型（先链接导入，初始化式有错时不推断，不再得到含隐藏错误的类型）；闭包中 `let x!: T` 的复合赋值；`StyleProp` 展开数组、`unknown` 中的空数组、导入遮蔽全局声明文件的同名声明。语料 455/531。之后（nsh-support ed39bc4）：`Record` 读取为 `T`（同 tsc）、给字段赋值收窄、赋值表达式取赋入值的类型、`Promise.catch` 的结果类型 `Promise<T \| Awaited<R>>`、`??` 右侧以左侧类型为期望类型。语料 460/531。经确认（124db3d，见 11.19）：所有值都可以是 `undefined`，缺失的键、越界读、`x!`、`let x!` 等不再抛错，越界写补 `undefined`（lsp/server.ts 的稀疏数组）。语料 460/531。之后（nsh-support 2ef885f）：数组谓词方法接受任意返回类型（同 tsc 的 `=> unknown`；以泛型结果实现，`boolean` 谓词不装箱）；引用是 `unknown` / `any` 的同表示子类型（类方法、宿主类静态方法可在期望 `Record` 等处接受 `unknown`）；字面量类型可作条件；字面量布局提示整体引入错误时按文件回退重试（消除依赖检查顺序的错误）；无匹配重载时报告最后一个重载的错误（同 tsc）；`f as () => Member` 包装并在每次调用时检查返回值；对象展开联合类型的值时分配（同 tsc），`Partial` 等对联合分配，符合联合多个成员的对象字面量取第一个可无错创建的成员；数组 / 元组的联合推断为全部元素。语料 463/531，排除 tsc 也报错（旧类型声明）的位置后 ts-lite 独有错误 407 → 299。之后（nsh-support 7290e4d）：字面量布局提示改为“接口的全部字段 + 常量多出的字段”（接口按名在每次检查中重新解析），所展开的常量随之采用；接口字段都可按名检查时走隐式开放，否则静态转换；首次检查记下布局的常量在后续检查中不再禁用隐式开放；`Record<string, V>` 可在运行时检查（`CastTarget::Dict`）；对象类型（及其数组）`as` 为属性类型更窄的对象类型时按名读取、读时检查；字面量上下文中的模板字符串得到字面量联合；`push(...xs, y)`；标准库方法的显式类型参数对应接收者未确定的类型参数（`reduce<number>`）；函数内声明的类型可引用自身；隐式开放支持数组与可空属性（递归类型按假设成立）；`for` 的更新部分取条件为真的收窄；动态 `import()` 的命名空间跳过类型出错的成员；`JSON.parse<T = any>`（无上下文时为 `any`，同 tsc）；类型化数组 `from` 的映射重载、`Iterable<T>` 从字符串等推断；可空数组按数组视图转换；元组按动态下标写、函数返回元组的提示、调用类型实参中的 `typeof` 局部变量、少参函数适配、同一泛型类模板的字面量协变。语料 475/531，ts-lite 独有错误 299 → 117。之后（nsh-support be4b68f）：复合赋值读取收窄后的类型；`switch` 对 `string` / `number` 收窄为 `case` 字面量，判别式是调用时按其字面量联合判断穷尽；别名条件（`const ok = node && ...`，作用于 `const` 局部与从未赋值的参数）；`T | Promise<T>` 对 `Promise<X>` 推断 `X`；演变数组被当作它转换不了的数组类型时取该类型；展开到剩余参数逐元素复制；字面量联合键只读所指属性；对象类型联合 `as` 对象类型按名读取，结构收窄放宽（多余属性、缺可选属性、更窄的联合、递归的对象数组）；`object` 当属性全可选的对象类型、只读数组 / 联合 / 元组的隐式开放（`StyleProp`、`TransformStep[]`）；条件表达式各分支按期望类型分别转换，赋值收窄到声明的对象成员；字典字面量保持期望的值类型；计算字面量键可写必有属性；引用当作含装箱成员的联合（`MenuItem[]` 当 `readonly (MenuItem | false | null)[]`）、`any[]` ↔ `unknown[]`；递归联合别名作期望类型时展开；`number | string` 操作数按 JS 规则比较；声明文件中的 `any` 即 `any`，`fetch` 的 `json<T = any>`；`new Date(date)`；`Promise.resolve` 采纳 promise（新的通用内建 `__isType`）。语料 490/531，ts-lite 独有错误 117 → 66（余下：MediaSessionDemo 依赖 DOM 类型 18、经 App.tsx 检查时 BlockEditorDemo 的局部类型别名找不到 7、过时的 .nsh 类型、Buffer/Uint8Array 重载、`Intl`、混合索引签名等）。之后（nsh-support cad2096）：推测检查中发现的函数体错误不再丢失（揭示出若干原被吞掉的真实错误）；推断返回类型时 `return []` 按其他 `return` 定型；导入失败只报一次，其名字作错误类型，使用处（含类型、`new`、回调参数与解构）不再级联；继承类的接口（`interface Buffer extends Uint8Array`）转换为该类时运行时检查实例；实参展开任意可迭代对象；最小 `Intl.DateTimeFormat` 与 `Date` 的 `toLocale*String`（en-US）；推断类型谓词（TS 5.5）与 `find` / `findLast` 谓词重载；上下文 `void` 的箭头函数可返回值；函数类型条件分支的子类型约简；`typeof a.b.c`；联合上调用共有的函数属性；泛型接口方法的可选参数；递归类型的运行时检查（`CastTarget::Rec`）；字典当属性全可选的对象类型、`object` 当含一个对象类型的联合。语料 494/531，ts-lite 独有错误 66 → 6（不计 MediaSessionDemo）：余下都要动态能力——函数类型属性的按名读取（desktop / gallery 菜单的 `onSelect`、bench 的 `onPress`）、`Object.prototype.hasOwnProperty.call`、混合索引签名读未声明属性，待确认。经确认（nsh-support，静态对象的动态区 11.17）：函数类型属性按名字读取时只从字段类型相符的类读出函数（编译期为每个这样的接口字段算出类的列表，其余对象只能是 `undefined` / `null`，否则 `TypeError`；静态可证，经 `any` 放入的函数不会被当作该类型）；声明文件中与其他成员混合的字符串索引签名，未声明属性按名字读取为其值类型；前导库 `Object.prototype.hasOwnProperty.call` / `apply`（经 `native:object` 的 `ownKeys`，看得见动态区）；递归联合数组的同一性、可空只读数组与多对象联合的隐式开放。语料 500/531，ts-lite 独有错误只余 MediaSessionDemo（依赖 DOM 类型）1 条。之后（nsh-support eb3e46b，经确认）：`any` 值（`JSON.parse`、`res.json()` 得到的动态对象）赋给接口 / 对象类型时，目标中可达的结构类型全部按开放接口读取（嵌套对象、对象数组、可空属性、递归类型）；表示不同的属性在读出时转换——动态对象转为 `Record<string, V>` 的新字典、装箱元素的数组转为 `number[]` 等数值数组——并写回原属性，之后读到同一对象；直接赋给 `Record` / 数值数组得到副本。 |
+
+
+
+### 11.18 数组协变与写入检查（2026-12-22，已实现）
+
+动机：TS 允许 `Dog[]` 当 `Animal[]`、元组当数组（nsh 中如 `MotionTransform` 元组赋给 `TransformStep[]`），两者都是同一个数组。ts-lite 原先只允许只读协变、元组是结构体，这类代码要求改写。共享后若经宽类型写入别的值（`xs[0] = cat`），再按窄类型读（`t[0]` 是 `Dog`）：TS/JS 读到错类型的对象，ts-lite 按固定偏移取字段会读错内存，所以共享必须配检查。
+
+**元组的表示**：`Ty::tuple_array`——元素表示相同（全是引用，或全是同一种数值 / 布尔）的元组运行时是数组（元素类型为各元素类型的联合）。MIR 中元组类（`ClassKind::Tuple`）的字面量降为 `ArrayNew`，元组接口字段 `IfaceField` 降为常量下标的 `ArrayGet` / `ArraySet`（有越界检查），`CastTarget` 与 `JSON.parse<T>` 的类型描述按数组处理；表示不同的元组仍是结构体。逃逸分析新增定长数组：只在常量下标读写、读 `length` 的不逃逸数组拆成标量（`escape.rs` 的 `AllocKind::Array`），元组在循环中的性能不变。
+
+**数组的真实类型与写入检查**：数组头里本来就有它的数组类型号（`Inst::ArrayNew` / `ArrayTag`）。元素各位置类型不同的元组有自己的数组类型（`Strings::array_type_of`，名字如 `[Dog, Cat]`），带逐位置的检查。`ArrayType::check` / `index_checks` 是写入值须满足的 `CastTarget`（引用元素才有）。新指令 `Inst::ArrayStoreCheck { array, index, value, ty }`（`ty` 为写入处的静态数组类型）放在下标写入与 `push` 之前；前导库的 `unshift` / `splice` / `fill` / `sort` / `reverse` 等都是泛型 TS，单态化后经同一路径。运行时（`tsl-interp` 的 `array_store_check`，解释器与 JIT helper 共用）先比较数组的类型号与 `ty`：相同、或数组还没有类型时直接通过，否则按真实元素类型（元组按下标，超出部分按联合）检查值，要求不转换、表示相同，不符抛 ``TypeError: cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)``。只有元素类型可能有更窄真实类型的写入处才插入检查（`needs_store_check`：联合、接口 / 对象类型、有子类的类、`unknown` / `object`）；字符串元素也检查（字符串字面量数组可当作更宽的字符串数组，值按 `CastTarget::StrIn` 检查）；数值、布尔、叶子类、数组、函数、字典元素的写入不检查。
+
+**检查器**：`array_view` 决定数组或同表示元组能否当作某个数组类型（含联合中的数组成员）使用而不复制：元素须是目标元素类型的同表示子类型（子类、联合成员、结构匹配的接口 / 对象类型，或经按名读取的开放接口，P2005）。可变目标还要求目标元素类型受检查（`store_target`）、源元素可检查（`castable`，并为其中的对象类型登记接口）；只读目标不需要检查。`upcasts_to` 对只按类判断的数组协变同样放开（`store_covariant`），`note_array_upcast` 为接口表登记子类型数组。表示不同（`string[]` 当 `(string | number)[]`、`[number, string]` 当数组）仍报错，提示用 `[...t]` 复制。
+
+与 TS 的差异：TS 静默写入错类型的值，ts-lite 在写入时抛 `TypeError`；修改长度或顺序的方法直接对元组调用仍是编译错误。JIT 内联快路径：读数组头的类型号，等于 `ARRAY_TY` 或 `VmCtx::array_types + ty`（`ctx_offset::ARRAY_TYPES`）时直接通过，否则在冷块中调用 helper。
+
+### 11.19 所有值都可以是 `undefined`（2026-12-23，已实现）
+
+决定（经确认）：与 tsc / node 一致，运行时任何槽位都可以装 `undefined`（以及经 `any` / `as` 泄漏进来的 `null`）；此前为了“类型如实”而抛错的地方改为得到 `undefined`。类型检查仍照 tsc（`Record<K, T>` 读取为 `T`，不开 `noUncheckedIndexedAccess`）。实现以 js-compat 第 1、2 步（8467b3a，12-17 实现、12-19 随 js-compat 一起撤回）为基础移植到 nsh-support。
+
+**表示**：
+
+- 引用：`undefined` 为 0、`null` 为 8（不变）。
+- `number`：两个 signaling NaN，`undefined` 为 `0x7FF0_0000_0000_0001`，`null` 为 `…0002`。算术遇到 signaling NaN 时 CPU 产生普通 NaN，所以 `undefined + 1` 是 `NaN`，算术无需额外检查（同 V8 双精度数组的 hole NaN）。`===`（只在 NaN 分支多判一次）、格式化、`typeof`、装箱、空值判断识别这两个值；`null` 参与算术按 `NaN` 而不是 `0`（ts-differences 3.4）。
+- `boolean`：一个字节，`false` / `true` 为 0 / 1，`undefined` / `null` 为 2 / 4（偶数，真值即最低位）。
+- 内部整数类型（前导库与扩展用）装不下，那里仍抛错。
+- 新对象的数值 / 布尔字段、`new Array<number>(n)` 的元素初始为 `undefined`（`ClassLayout::initial_words`）。
+
+**不再抛错**（得到 `undefined`）：字典缺失的键、数组越界读、`x!`、`let x!: T` 与赋值前的变量、构造期间读未赋值的字段、收窄后被其他函数改掉的字段与变量、穷尽 `switch` 落空、函数末尾无 `return`、正则未参与匹配的分组、结束的生成器。检查器中为此加的机制随之删除：`let x!` / 前向引用的局部变量不再存为 `T | undefined`（`FnCtx::definite` 删除），字典读取不再检查。
+
+**数组越界写**：写在 `length` 之后时中间位置填 `undefined`（`Heap::array_set_grow`），给 `length` 赋更大的值同样；下标达到 2^24（`MAX_SPARSE_INDEX`）时抛 `RangeError`。ts-lite 不区分空洞与 `undefined`（`map` / `forEach` 不跳过）。负数与非整数下标的写入仍抛 `RangeError`（JS 中是普通属性）。
+
+**仍然抛错**（同 node）：对 `undefined` / `null` 读写属性、调用方法或函数，消息同 V8（`Cannot read properties of undefined (reading 'x')`、`f is not a function`）。空值检查由 MIR 的 `nullcheck` 遍插入并删去冗余的（类型测试给出的分支事实、模块初始化中只赋值一次的全局、非空的方法接收者）；字节码把检查并入其后的数组 / 字段指令（`Function::null_sites`，慢路径在冷函数中）；LICM 经 `NullSafeAddr` 外提可能为空的对象的字段读取。`as` 向下转型的检查、协变数组的写入检查保留。
+
+**随后对齐的差异**（2ccfe42）：类型化数组（含 `Buffer`）越界读得到 `undefined`；正则 `split` 未参与匹配的分组为 `undefined`；`JSON.stringify(undefined / 函数)` 返回 `undefined`；`JSON.parse<T>` 缺少的属性为 `undefined`（类型不符仍抛 `TypeError`）；`timers/promises` 的 `setTimeout` / `setImmediate` 用 TS 的签名。ts-differences 中已与 tsc 一致的条目（`join` 的 `undefined`、给默认参数传 `undefined`、与 `null` 比较、正则分组、`let x;` 赋值前读取等）删去。
+
+**性能**（基准程序，best of 5，与改动前 ed39bc4 对比）：多数在噪声范围内；JIT 下 spectral_norm 慢约 8%（越界读改为得到 `undefined` 后多一个分支），解释器下 nbody 慢约 5%（每条字段指令判一次空）。
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |
 |------|------|
 | 类型检查器工作量被低估（收窄、推断、条件类型规则都很复杂） | 不复刻 tsc，规则以本文档为准并尽量简化；分阶段：先做静态核心，遇到暂未实现的类型特性时，把相关值降级为 `any` 并给出 P2 警告，程序照常运行，而不是报错；以诊断测试驱动逐步补齐 |
 | 没有 tsc 后，编辑器支持要自己做 | 不做 LSP；`tsl check` / `tsl check --decl` 提供完整诊断，宿主声明可由 `tsl dts` / `Vm::host_declarations` 导出 |
-| 习惯 JS 的写法在 ts-lite 中行为不同（越界抛错） | 能在编译期发现的给出警告而不是静默改变行为；运行时差异集中在 1.5 一张表里 |
+| 习惯 JS 的写法在 ts-lite 中行为不同（越界抛错；11.19 起越界读写、缺失的键与 JS 相同） | 能在编译期发现的给出警告而不是静默改变行为；运行时差异集中在 1.5 一张表里 |
 | GC 栈映射错误导致难以复现的崩溃 | gc_stress 模式 + 解释器/JIT 差异测试 + 调试构建中对每个 GcRef 做有效性校验 |
 | 并发 GC 的写屏障遗漏（最难复现的一类 bug） | 先做单线程的增量标记（屏障相同、无数据竞争），稳定后再上后台线程；`gc_verify` 模式长期跑在 CI 中；屏障只在 MIR 一处插入 |
 | 单态化导致代码膨胀、JIT 编译时间长 | 按表示去重（3.5）；Lazy 编译；磁盘代码缓存 |
 | 动态特性范围大，拖慢核心进度 | 只做 1.2.2 列出的常用特性，按级别分批实现（P0/P1 随核心语言，P2 在 M4）；静态层先稳定 |
 | 动态层影响静态代码的性能 | 两层之间只有 `Box`/`Unbox`/`CheckedCast` 三个连接点；基准套件中有纯静态组，任何回归都会被发现 |
-| 用户不知不觉写出大量动态代码 | 性能警告默认开启；`--perf-report` 标出循环中的动态用法；可按目录设置 `--deny-dynamic` |
+| 用户不知不觉写出大量动态代码 | v1 删除了动态层（11.14），只剩反射模块 `reflect` 与字典 |
 | 动态链接的 ABI 演进导致插件与 VM 版本不兼容 | 描述符以 `size` 开头、只追加字段；入口符号带版本号（`_v1`），大版本变化时新增入口而不是修改旧入口；加载时校验，失败给出明确错误 |
 | Cranelift 代码质量不足以到达 Go 水平 | 关键在 MIR 层优化（内联、逃逸分析、去虚拟化），这些 Cranelift 不做；必要时加可选 LLVM AOT 后端 |
 
