@@ -9,7 +9,7 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Ty};
 use tsl_syntax::ast;
 
-use crate::{expr::error_expr, Binding, Checker, FnCtx};
+use crate::{hir_build::error_expr, Binding, Checker, FnCtx};
 
 pub(crate) struct EnumInfo {
     pub name: String,

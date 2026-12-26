@@ -201,3 +201,23 @@ export function noop(): void {}
     assert!(rs.contains("pub fn bind(vm: &ts_lite::Vm) -> ts_lite::Result<Self>"));
     assert!(rs.contains("pub fn add_nums(&self, vm: &mut ts_lite::Vm, arg0: f64, arg1: f64) -> ts_lite::Result<f64>"));
 }
+
+#[test]
+fn bindgen_names_and_types_that_bind() {
+    let src = r#"
+export function final(): void {}
+export function bind(): void {}
+export function getAll(): void {}
+export function get_all(): void {}
+export function maybe(x: number | undefined): void {}
+export function never(x: number | null | undefined): void {}
+"#;
+    let compiled = Vm::new().compile("names.ts", src).unwrap();
+    let rs = generate_rust_bindings("Names", &compiled);
+    assert!(rs.contains("r#final: ts_lite::TypedFunc<(), ()>"), "{rs}");
+    assert!(rs.contains("bind_: ts_lite::TypedFunc<(), ()>"), "{rs}");
+    assert!(rs.contains("// Skipped export `get_all`"), "{rs}");
+    // (`Option<f64>` is `number | null`.)
+    assert!(rs.contains("// Skipped export `maybe`"), "{rs}");
+    assert!(rs.contains("// Skipped export `never`"), "{rs}");
+}

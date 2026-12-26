@@ -253,7 +253,7 @@ impl Checker<'_> {
         let (temps, before) = (self.temps, self.diags.len());
         let funcs_before: Vec<(crate::CheckState, Option<Ty>)> =
             self.funcs.iter().map(|f| (f.state, f.ret)).collect();
-        crate::prof_add("evolve probe: snapshot", snapshot.elapsed());
+        tsl_diagnostics::timing::add("evolve probe: snapshot", snapshot.elapsed());
         check(self, &mut copy);
         let restore = std::time::Instant::now();
         // Functions checked during the probe saw its provisional types:
@@ -274,7 +274,7 @@ impl Checker<'_> {
                 f.hir = None;
             }
         }
-        crate::prof_add("evolve probe: restore", restore.elapsed());
+        tsl_diagnostics::timing::add("evolve probe: restore", restore.elapsed());
         for &(slot, at) in &copy.evolving {
             let ty = match slot {
                 Slot::Local(id) => Some(copy.locals[id.0 as usize].ty),

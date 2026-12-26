@@ -5,13 +5,17 @@
 //! an array, an object, or a boxed primitive.
 
 use tsl_bytecode::Program;
+use tsl_diagnostics::names::{setter, MemberName};
 use tsl_mir::{CastTarget, ClassKind, ElemKind, PrimKind};
 use tsl_runtime::{
     array_get, array_len, array_prim, is_nullish, num, str_len, str_ref, ErrorKind, Heap, Raw,
     RuntimeError, ValueKind, NULL, PRIM_REF, UNDEFINED,
 };
 
-use crate::{field, instance_of, BOOL_TAG, F64_TAG};
+use crate::{
+    fields::field,
+    value::{instance_of, BOOL_TAG, F64_TAG},
+};
 
 /// A primitive's value as a number.
 pub(crate) fn to_f64(kind: u8, raw: Raw) -> f64 {
@@ -149,16 +153,10 @@ pub(crate) unsafe fn array_store_check(
     // SAFETY: as above.
     let kind = unsafe { heap.kind_of(v) };
     let what = match kind {
-        ValueKind::Object(t)
-            if t >= first_class && ((t - first_class) as usize) < prog.classes.len() =>
-        {
-            let class = &prog.classes[(t - first_class) as usize];
-            if class.kind == ClassKind::Plain {
-                format!("a `{}`", class.name)
-            } else {
-                describe(kind).to_string()
-            }
-        }
+        ValueKind::Object(t) => match prog.class_of_type(t, first_class) {
+            Some(class) if class.kind == ClassKind::Plain => format!("a `{}`", class.name),
+            _ => describe(kind).to_string(),
+        },
         // SAFETY: a live string.
         ValueKind::Str => format!("{:?}", &*unsafe { tsl_runtime::str_ref(v) }),
         _ => describe(kind).to_string(),
@@ -222,6 +220,12 @@ pub(crate) unsafe fn checked_cast(
             _ => {}
         }
     }
+    let literal = |kind| match kind {
+        ValueKind::Object(t) => prog
+            .class_of_type(t, first_class)
+            .filter(|c| c.kind == ClassKind::ObjectLiteral),
+        _ => None,
+    };
     match target {
         // SAFETY: as above.
         CastTarget::Rec(i) => unsafe {
@@ -289,7 +293,7 @@ pub(crate) unsafe fn checked_cast(
             let obj = heap.alloc_object(tsl_runtime::GcTypeId(first_class + class), meta.size);
             // SAFETY: a new object of the class; the offsets are inside it.
             unsafe {
-                crate::init_fields(obj, &meta.init);
+                crate::machine::init_fields(obj, &meta.init);
                 for (i, y) in values.into_iter().enumerate() {
                     let name = i.to_string();
                     if let Some((_, off, ek, _)) = meta.fields.iter().find(|f| f.0 == name) {
@@ -447,17 +451,8 @@ pub(crate) unsafe fn checked_cast(
         // An object literal (of an object type converted to an interface
         // with a dictionary property, read by name) converts into a new
         // dictionary of its properties.
-        CastTarget::Dict(value)
-            if matches!(kind, ValueKind::Object(t)
-                if t >= first_class
-                    && ((t - first_class) as usize) < prog.classes.len()
-                    && prog.classes[(t - first_class) as usize].kind
-                        == ClassKind::ObjectLiteral) =>
-        {
-            let ValueKind::Object(t) = kind else {
-                unreachable!()
-            };
-            let class = &prog.classes[(t - first_class) as usize];
+        CastTarget::Dict(value) if literal(kind).is_some() => {
+            let class = literal(kind).expect("an object literal");
             let mut keys = Vec::with_capacity(class.fields.len());
             let mut values = Vec::with_capacity(class.fields.len());
             for (name, ..) in &class.fields {
@@ -486,7 +481,7 @@ pub(crate) unsafe fn checked_cast(
             if matches!(
                 kind,
                 ValueKind::Object(_) | ValueKind::Str | ValueKind::Array
-            ) && crate::itable(prog, heap, v, first_class, *i as u16).is_some() =>
+            ) && crate::fields::itable(prog, heap, v, first_class, *i as u16).is_some() =>
         {
             Ok(v)
         }
@@ -609,7 +604,7 @@ pub(crate) unsafe fn dyn_get_field(
             return array_get(tsl_runtime::dyn_slots(obj), slot as i64);
         }
         let t = tsl_runtime::type_id_of(obj);
-        let class = prog.classes.get(t.checked_sub(first_class)? as usize)?;
+        let class = prog.class_of_type(t, first_class)?;
         let at = class_field(heap, class, t, name, ic)?;
         Some(read_class_field(heap, obj, at))
     }
@@ -674,8 +669,8 @@ pub(crate) unsafe fn dyn_get(
             let n = unsafe { array_len(obj) };
             Ok(number(heap, n as f64))
         }
-        ValueKind::Object(t) if t >= first_class && t - first_class < prog.classes.len() as u32 => {
-            let class = &prog.classes[(t - first_class) as usize];
+        ValueKind::Object(t) if prog.class_of_type(t, first_class).is_some() => {
+            let class = prog.class_of_type(t, first_class).expect("a class");
             if let Some(rest) = class
                 .name
                 .strip_prefix("#class:")
@@ -773,12 +768,11 @@ pub(crate) unsafe fn dyn_set(
             obj
         } else {
             if let ValueKind::Object(t) = kind {
-                if t >= first_class && t - first_class < prog.classes.len() as u32 {
-                    let class = &prog.classes[(t - first_class) as usize];
+                if let Some(class) = prog.class_of_type(t, first_class) {
                     // (Not a method's function: what the object was made
                     // with, as `tsl_mir::resolve_flows` relies on.)
                     let own = |f: &&(String, u32, ElemKind, tsl_mir::DynParam)| {
-                        f.0 == name && !tsl_mir::is_method_field(name)
+                        f.0 == name && !name.is_compiler_field()
                     };
                     if let Some((_, off, elem, param)) = class.fields.iter().find(own) {
                         let raw = match param {
@@ -800,12 +794,14 @@ pub(crate) unsafe fn dyn_set(
                         let off = *off as u16;
                         match elem {
                             ElemKind::U8 | ElemKind::Bool => {
-                                crate::set_field::<u8>(obj, off, raw as u8)
+                                crate::fields::set_field::<u8>(obj, off, raw as u8)
                             }
                             ElemKind::I32 | ElemKind::F32 => {
-                                crate::set_field::<u32>(obj, off, raw as u32)
+                                crate::fields::set_field::<u32>(obj, off, raw as u32)
                             }
-                            ElemKind::I64 | ElemKind::F64 => crate::set_field::<u64>(obj, off, raw),
+                            ElemKind::I64 | ElemKind::F64 => {
+                                crate::fields::set_field::<u64>(obj, off, raw)
+                            }
                             ElemKind::Ref | ElemKind::NullableRef => {
                                 heap.write_barrier(obj, raw);
                                 tsl_runtime::write_ref_field(obj, off, raw);
@@ -813,7 +809,7 @@ pub(crate) unsafe fn dyn_set(
                         }
                         return Ok(SetOutcome::Done);
                     }
-                    let setter = format!("set#{name}");
+                    let setter = setter(name);
                     if class.methods.iter().any(|m| m.0 == setter) {
                         return Ok(SetOutcome::Method(setter));
                     }
@@ -893,7 +889,7 @@ pub(crate) unsafe fn dyn_index(
         }
         let index = index_of(heap, prog, first_class, i)?;
         let Some(raw) = array_get(obj, index) else {
-            return Err(crate::array_index_error(obj, index));
+            return Err(crate::errors::array_index_error(obj, index));
         };
         Ok(match array_prim(obj) {
             PRIM_REF => raw,
@@ -902,14 +898,13 @@ pub(crate) unsafe fn dyn_index(
     }
 }
 
-/// A dictionary literal: `keys` are string values.
-/// The element layout of an array (or dictionary) of `elem` values (any
-/// value for `None`).
 /// The element layout of an `any[]`.
 pub(crate) fn any_elem_layout() -> tsl_runtime::ElemLayout {
     elem_layout(None)
 }
 
+/// The element layout of an array (or dictionary) of `elem` values (any
+/// value for `None`).
 fn elem_layout(elem: Option<&CastTarget>) -> tsl_runtime::ElemLayout {
     match elem {
         Some(CastTarget::Prim(p)) => {
@@ -924,11 +919,7 @@ fn elem_layout(elem: Option<&CastTarget>) -> tsl_runtime::ElemLayout {
                 prim: p.tag(),
             }
         }
-        _ => tsl_runtime::ElemLayout {
-            size: 8,
-            is_ref: true,
-            prim: PRIM_REF,
-        },
+        _ => tsl_runtime::ElemLayout::REFS,
     }
 }
 

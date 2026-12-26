@@ -493,7 +493,47 @@ pub fn plain_bools(f: &Function) -> Vec<bool> {
                 | Inst::DictGet { .. }
                 | Inst::DynCall { .. }
                 | Inst::DynIndex { .. } => plain[dst.0 as usize] = false,
-                _ => {}
+                // (All others, so that a new instruction is thought about.)
+                Inst::Const { .. }
+                | Inst::Unary { .. }
+                | Inst::Math { .. }
+                | Inst::Binary { .. }
+                | Inst::Compare { .. }
+                | Inst::Convert { .. }
+                | Inst::Concat { .. }
+                | Inst::Intrinsic { .. }
+                | Inst::StrLen { .. }
+                | Inst::StrIndex { .. }
+                | Inst::StrCodeUnit { .. }
+                | Inst::StrCodePointStr { .. }
+                | Inst::StrCharLen { .. }
+                | Inst::ToIndex { .. }
+                | Inst::ArrayNew { .. }
+                | Inst::ArrayLen { .. }
+                | Inst::ArrayPush { .. }
+                | Inst::NewObject { .. }
+                | Inst::InstanceOf { .. }
+                | Inst::BoxNew { .. }
+                | Inst::NewClosure { .. }
+                | Inst::BoxPrim { .. }
+                | Inst::TypeTest { .. }
+                | Inst::TypeOf { .. }
+                | Inst::ValueEq { .. }
+                | Inst::DictNew { .. }
+                | Inst::DictDelete { .. }
+                | Inst::DictHas { .. }
+                | Inst::DictKeys { .. } => {}
+                // (They write no variable.)
+                Inst::GlobalSet { .. }
+                | Inst::ArraySet { .. }
+                | Inst::FieldSet { .. }
+                | Inst::IfaceSet { .. }
+                | Inst::BoxSet { .. }
+                | Inst::CaptureSet { .. }
+                | Inst::CheckNonNull { .. }
+                | Inst::ArrayTag { .. }
+                | Inst::ArrayStoreCheck { .. }
+                | Inst::DictSet { .. } => {}
             }
         }
     }

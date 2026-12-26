@@ -1,4 +1,6 @@
-//! The interface between the interpreter and natively compiled (JIT) code.
+//! The interface between the interpreter and natively compiled (JIT) code:
+//! the state they share ([`VmCtx`]) and the runtime functions native code
+//! calls ([`Helper`]).
 
 use std::{
     cell::{Cell, RefCell},
@@ -345,7 +347,6 @@ helpers! {
     /// for a non-integer index.
     StrIndex = "tsl_str_index"(Ptr, Ptr, F64) -> Ptr;
     /// Records the error for an invalid array index (`ToIndex`).
-    IndexFail = "tsl_index_fail"(Ptr, F64) -> Void;
     /// `(ctx, elem size, elem is ref, elem tag, items: *const u64, n,
     /// array type) -> array`
     ArrayNew = "tsl_array_new"(Ptr, I32, I32, I32, Ptr, I32, I32) -> Ptr;

@@ -1,6 +1,7 @@
 //! Project configuration file (`tslite.json`, design doc M4.5).
 //!
-//! Parsed with a small zero-dependency JSON reader so `tsl-cli` stays
+//! Parsed with a small zero-dependency JSON reader (which allows comments
+//! and trailing commas) so `tsl-cli` stays
 //! lightweight even when built without optional standard-library features.
 
 use std::{
@@ -22,22 +23,13 @@ pub struct ProjectConfig {
 
 /// Discovers `tslite.json` from `explicit` or the current working directory.
 pub fn load_config(explicit: Option<&str>) -> Result<Option<(PathBuf, ProjectConfig)>, String> {
-    let path = match explicit {
-        Some(p) => {
-            let pb = PathBuf::from(p);
-            if !pb.exists() {
-                return Err(format!("config file `{p}` not found"));
-            }
-            pb
-        }
-        None => {
-            let pb = PathBuf::from("tslite.json");
-            if !pb.exists() {
-                return Ok(None);
-            }
-            pb
-        }
-    };
+    let path = PathBuf::from(explicit.unwrap_or("tslite.json"));
+    if !path.exists() {
+        return match explicit {
+            Some(p) => Err(format!("config file `{p}` not found")),
+            None => Ok(None),
+        };
+    }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
     let cfg = parse_config(&text).map_err(|e| format!("invalid `{}`: {e}", path.display()))?;
@@ -129,6 +121,8 @@ pub(crate) enum JsonVal {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
+    /// The bytes of `src`.
     b: &'a [u8],
     i: usize,
 }
@@ -136,24 +130,26 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
         Self {
+            src: s,
             b: s.as_bytes(),
             i: 0,
         }
     }
 
+    /// Skips blanks and comments (JSONC).
     fn skip_ws(&mut self) {
-        while self.i < self.b.len() {
-            match self.b[self.i] {
-                b' ' | b'\t' | b'\r' | b'\n' => self.i += 1,
-                // Allow `//` line comments in `tslite.json` (JSONC-friendly).
-                b'/' if self.i + 1 < self.b.len() && self.b[self.i + 1] == b'/' => {
-                    self.i += 2;
-                    while self.i < self.b.len() && self.b[self.i] != b'\n' {
-                        self.i += 1;
-                    }
-                }
-                _ => break,
-            }
+        loop {
+            let rest = &self.src[self.i..];
+            let blank = rest.len() - rest.trim_start_matches([' ', '\t', '\r', '\n']).len();
+            self.i += match () {
+                _ if blank > 0 => blank,
+                _ if rest.starts_with("//") => rest.find('\n').unwrap_or(rest.len()),
+                _ if rest.starts_with("/*") => match rest.find("*/") {
+                    Some(end) => end + 2,
+                    None => rest.len(),
+                },
+                _ => return,
+            };
         }
     }
 
@@ -189,7 +185,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Ok(JsonVal::Num)
             }
-            _ => Err(format!("unexpected byte `{}` at {}", c as char, self.i)),
+            _ => Err(format!("unexpected character at byte {}", self.i)),
         }
     }
 
@@ -212,30 +208,58 @@ impl<'a> JsonParser<'a> {
         }
         self.i += 1;
         let mut out = String::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            self.i += 1;
-            match c {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let Some(&esc) = self.b.get(self.i) else {
-                        return Err("unterminated escape".into());
-                    };
-                    self.i += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        _ => return Err(format!("unsupported escape `\\{}`", esc as char)),
-                    }
-                }
-                _ => out.push(c as char),
+        loop {
+            let rest = &self.src[self.i..];
+            let Some(n) = rest.find(['"', '\\']) else {
+                return Err("unterminated string".into());
+            };
+            out.push_str(&rest[..n]);
+            self.i += n + 1;
+            if rest.as_bytes()[n] == b'"' {
+                return Ok(out);
             }
+            out.push(self.parse_escape()?);
         }
-        Err("unterminated string".into())
+    }
+
+    /// The rest of an escape sequence, after its `\\`.
+    fn parse_escape(&mut self) -> Result<char, String> {
+        let Some(esc) = self.src[self.i..].chars().next() else {
+            return Err("unterminated escape".into());
+        };
+        self.i += esc.len_utf8();
+        Ok(match esc {
+            '"' | '\\' | '/' => esc,
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => {
+                let first = self.parse_hex4()?;
+                // (Two of them for a character outside the BMP.)
+                let pair =
+                    (0xd800..0xdc00).contains(&first) && self.src[self.i..].starts_with("\\u");
+                let mut units = vec![first];
+                if pair {
+                    self.i += 2;
+                    units.push(self.parse_hex4()?);
+                }
+                match char::decode_utf16(units).next() {
+                    Some(Ok(c)) => c,
+                    _ => return Err(format!("lone surrogate before byte {}", self.i)),
+                }
+            }
+            _ => return Err(format!("unsupported escape `\\{esc}`")),
+        })
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let digits = self.src.get(self.i..self.i + 4);
+        let digits = digits.filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let unit = digits.and_then(|d| u16::from_str_radix(d, 16).ok());
+        self.i += 4;
+        unit.ok_or_else(|| format!("expected four hex digits before byte {}", self.i))
     }
 
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
@@ -313,5 +337,34 @@ mod tests {
         assert_eq!(cfg.ext_dirs, ["ext"]);
         assert_eq!(cfg.gc_stw, Some(true));
         assert_eq!(cfg.gc_verify, Some(true));
+    }
+
+    fn parse_text(src: &str) -> Result<String, String> {
+        match parse_json(src)? {
+            JsonVal::Str(s) => Ok(s),
+            _ => Err("not a string".into()),
+        }
+    }
+
+    #[test]
+    fn strings_keep_their_characters() {
+        assert_eq!(parse_text(r#""目录/é.ts""#).unwrap(), "目录/é.ts");
+        assert_eq!(
+            parse_text(r#""\u76ee\ud83d\ude00\t\"""#).unwrap(),
+            "目😀\t\""
+        );
+        for bad in [r#""\ud83d""#, r#""\u12""#, r#""\u目""#, r#""\目""#, r#""a"#] {
+            assert!(parse_text(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn comments_and_trailing_commas() {
+        let src = "{ // a comment\n \"a\": \"//x\", /* b */ \"c\": [1, 2,],\n}";
+        let JsonVal::Obj(map) = parse_json(src).unwrap() else {
+            panic!("not an object");
+        };
+        assert!(matches!(&map["a"], JsonVal::Str(s) if s == "//x"));
+        assert!(matches!(&map["c"], JsonVal::Arr(xs) if xs.len() == 2));
     }
 }

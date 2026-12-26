@@ -11,12 +11,12 @@
 //! There are no runtime checks and nothing is copied beyond the result.
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{self as hir, ExprKind, Ty};
+use tsl_hir::{self as hir, Ty};
 use tsl_syntax::ast;
 
 use crate::{
     destructure::{e, ident, member, name_expr},
-    expr::{error_expr, mk},
+    hir_build::{error_expr, seq},
     typeops::tuple_elems,
     Checker, FnCtx,
 };
@@ -185,13 +185,6 @@ impl Checker<'_> {
         }
         let value = self.object_literal(ctx, &props, expected, span);
         let ty = value.ty;
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(value),
-            },
-            ty,
-            span,
-        )
+        seq(stmts, value, ty, span)
     }
 }

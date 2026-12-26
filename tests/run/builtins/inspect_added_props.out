@@ -1,0 +1,15 @@
+console.log: { a: 1, g: [Getter], gs: [Getter/Setter], s: [Setter] }
+console.log: P { x: 1, extra: 'e' }
+console.log: F { n: 2, more: [ 1, 2 ], f: [Function (anonymous)] }
+console.log: [ F { n: 2, more: [ 1, 2 ], f: [Function (anonymous)] } ]
+console.log: F { n: 2, more: [ 1, 2 ], f: [Function (anonymous)] }
+console.log: { a: 1, x: [Getter], y: [Setter], z: [Getter/Setter] }
+console.log: [ 1, 2, foo: 'x' ]
+console.log: Error: boom
+console.log: Error: boom
+    at x {
+  code: 'A'
+}
+console.log: Map(1) { 1 => 2, q: 1 }
+console.log: <ref *1> { n: 1, self: [Circular *1] }
+console.log: A { y: 2, 'odd key': { d: { e: [Object] } } }

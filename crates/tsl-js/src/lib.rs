@@ -83,14 +83,7 @@ pub struct Error {
 /// The syntax `path`'s extension says; files are modules (a script has no
 /// imports to add).
 fn source_type(path: &str) -> SourceType {
-    let ty = if path.ends_with(".d.ts") {
-        SourceType::d_ts()
-    } else if path.ends_with(".tsx") {
-        SourceType::tsx()
-    } else {
-        SourceType::ts()
-    };
-    ty.with_module(true)
+    tsl_syntax::source_type(path).with_module(true)
 }
 
 fn errors(list: Vec<oxc_diagnostics::OxcDiagnostic>) -> Vec<Error> {

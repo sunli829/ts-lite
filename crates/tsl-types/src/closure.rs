@@ -12,10 +12,15 @@ use tsl_diagnostics::{
     map::{HashMap, HashSet},
     Diagnostic, Span,
 };
-use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty};
+use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty};
 use tsl_syntax::ast;
 
-use crate::{destructure::name_expr, Binding, Checker, FnCtx, RetMode};
+use crate::{
+    destructure::name_expr,
+    hir_build::{error_expr, mk},
+    synth::{return_call, Params, SynthFunc},
+    Binding, Checker, FnCtx, RetMode,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CaptureSource {
@@ -34,20 +39,12 @@ pub(crate) struct CaptureInfo {
     pub mutable: bool,
 }
 
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
-
-fn error_expr(span: Span) -> hir::Expr {
-    mk(ExprKind::Const(hir::Const::Bool(false)), Ty::Error, span)
-}
-
 /// Names that must be boxed in a function: assigned somewhere and
 /// referenced from a nested function.
 ///
 /// Parameters are covered as well: they are boxed when their name is
 /// assigned in the body and referenced from a nested function.
-pub(crate) fn boxed_names(_params: &[ast::Param], body: &[ast::Stmt]) -> HashSet<String> {
+pub(crate) fn boxed_names(body: &[ast::Stmt]) -> HashSet<String> {
     let mut w = Walker::default();
     w.stmts(body);
     w.nested.intersection(&w.assigned).cloned().collect()
@@ -1055,7 +1052,7 @@ impl Checker<'_> {
         };
         let boxed = match body_expr {
             Some(e) => boxed_names_expr(e),
-            None => boxed_names(&lam.params, &body_stmts),
+            None => boxed_names(&body_stmts),
         };
         let rest = lam.params.last().is_some_and(|p| p.rest);
         let self_name = lam.name.as_ref().map(|n| {
@@ -1210,7 +1207,7 @@ impl Checker<'_> {
         params.extend(tys);
         let rest = f.params.last().is_some_and(|p| p.rest);
         let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
-        let boxed = boxed_names(&f.params, &f.body.stmts);
+        let boxed = boxed_names(&f.body.stmts);
         let closure = self.check_closure_body(
             ctx,
             ClosureSpec {
@@ -1517,8 +1514,7 @@ impl Checker<'_> {
             Some(function)
         };
         let fty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
-        let func = FuncId(self.funcs.len() as u32);
-        self.push_synth_func(crate::SynthFunc {
+        let func = self.push_synth_func(SynthFunc {
             name: spec.name.clone(),
             params: spec.param_tys.clone(),
             ret: Some(ret),
@@ -1599,7 +1595,7 @@ impl Checker<'_> {
             }
             _ => false,
         };
-        let fty = Ty::func_rest(params.clone(), ret, rest);
+        let fty = Ty::func_rest(params, ret, rest);
         if let Some(&w) = self.adapters.get(&key) {
             return mk(
                 ExprKind::Closure {
@@ -1610,30 +1606,14 @@ impl Checker<'_> {
                 span,
             );
         }
-        let mut locals = vec![hir::Local {
-            name: "<closure>".into(),
-            ty: fty,
-            boxed: false,
-        }];
-        let mut args = Vec::new();
-        for (i, &ty) in params.iter().enumerate() {
-            locals.push(hir::Local {
-                name: format!("<arg{i}>"),
-                ty,
-                boxed: false,
-            });
-            args.push(mk(
-                ExprKind::Load(Place::Local(LocalId(i as u32 + 1))),
-                ty,
-                span,
-            ));
-        }
+        let params = Params::closure(fty, span);
+        let args = params.args();
         let call = match target {
             Binding::Func(func) => mk(ExprKind::Call { func, args }, ret, span),
             Binding::Host(host) => mk(ExprKind::CallHost { host, args }, ret, span),
             _ => unreachable!(),
         };
-        let body = crate::return_call(call, ret);
+        let body = return_call(call, ret);
         let name = format!(
             "<value of {}>",
             match target {
@@ -1642,23 +1622,7 @@ impl Checker<'_> {
                 _ => unreachable!(),
             }
         );
-        let w = FuncId(self.funcs.len() as u32);
-        self.push_synth_func(crate::SynthFunc {
-            name: name.clone(),
-            params,
-            ret: Some(ret),
-            hir: Some(hir::Function {
-                name,
-                params: (0..locals.len() as u32).map(LocalId).collect(),
-                ret,
-                locals,
-                body,
-                span,
-                captures: Some(Vec::new()),
-            }),
-            this_class: None,
-            class_scope: None,
-        });
+        let w = self.build_func(name, params, ret, body, &[]);
         self.adapters.insert(key, w);
         mk(
             ExprKind::Closure {
@@ -1824,7 +1788,7 @@ impl Checker<'_> {
                 ret: body_ret,
                 stmts: &body,
                 expr: None,
-                boxed: boxed_names(&lam.params, &body),
+                boxed: boxed_names(&body),
                 self_name: lam.name.as_ref().map(|n| {
                     (
                         n.name.clone(),
@@ -2001,9 +1965,7 @@ impl Checker<'_> {
             }
             let quiet = callee.ty == Ty::Error;
             self.error_args += quiet as u32;
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
+            self.check_args_only(ctx, args);
             self.error_args -= quiet as u32;
             return error_expr(span);
         };

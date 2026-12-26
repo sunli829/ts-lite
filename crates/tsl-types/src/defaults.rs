@@ -13,10 +13,39 @@ use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty};
 use tsl_syntax::ast;
 
-use crate::{Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode};
+use crate::{
+    hir_build::{error_expr, mk},
+    Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode,
+};
 
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
+/// Which arguments a call passes: the first `count` parameters', without the
+/// rest parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Given {
+    pub count: usize,
+    /// Those of parameters with default values that may be `undefined`,
+    /// which gives the parameter its default value (a bit each).
+    maybe: u64,
+}
+
+impl Given {
+    pub fn first(count: usize) -> Given {
+        Given { count, maybe: 0 }
+    }
+
+    pub fn maybe(&self, i: usize) -> bool {
+        i < 64 && self.maybe & (1 << i) != 0
+    }
+
+    /// Lets argument `i` be `undefined`.
+    pub fn set_maybe(&mut self, i: usize) {
+        self.maybe |= 1 << i;
+    }
+
+    /// Whether argument `i` is passed and is no `undefined`.
+    pub fn passes(&self, i: usize) -> bool {
+        i < self.count && !self.maybe(i)
+    }
 }
 
 /// Whether parameter `i` has a default value AND is followed by a required
@@ -179,6 +208,30 @@ impl Checker<'_> {
     /// default, just as in TypeScript).
     pub(crate) fn check_param_order(&mut self, _params: &[ast::Param]) {}
 
+    /// When argument `a` (`checked`, if it was already) for parameter
+    /// `param` of type `ty` may be `undefined`, for which the parameter has a
+    /// default value: the type to pass it as (a filler computes the value).
+    pub(crate) fn maybe_undefined(
+        &mut self,
+        ctx: &mut FnCtx,
+        param: &ast::Param,
+        ty: Ty,
+        a: &ast::Expr,
+        checked: Option<&hir::Expr>,
+    ) -> Option<Ty> {
+        if param.default.is_none() || ty == Ty::Error {
+            return None;
+        }
+        let passed = match checked {
+            Some(e) => e.ty,
+            None if simple_operand(a) => self.speculate(|c| c.check_expr(ctx, a, Some(ty))).0.ty,
+            // (Not known before it is checked as a `ty`, which it may be.)
+            None => ty,
+        };
+        let maybe = passed.has_member(Ty::Undefined) || passed.is_dynamic();
+        maybe.then(|| Ty::union([ty, Ty::Undefined]))
+    }
+
     /// The arguments of a call of `func`, and the function to call: `func`,
     /// or the filler of its omitted arguments. `checked` holds arguments
     /// already checked while inferring type arguments (or is empty).
@@ -247,7 +300,7 @@ impl Checker<'_> {
             0
         };
         let rest_fixed = fixed.saturating_sub(offset);
-        let mut maybe_last = false;
+        let mut given = Given::first((args.len() + offset).min(fixed));
         for (i, a) in args.iter().enumerate().take(rest_fixed) {
             if let ast::ExprKind::Spread(_) = a.kind {
                 self.error(
@@ -255,66 +308,38 @@ impl Checker<'_> {
                     "spread arguments are only implemented for rest parameters",
                     a.span,
                 );
-                out.push(crate::expr::error_expr(a.span));
+                out.push(error_expr(a.span));
                 continue;
             }
             let pt = params[i + offset];
-            // The last argument, for a parameter with a default value, may
-            // be `undefined` (as TypeScript allows): a filler gives it the
-            // default then.
-            let defaulted = i + 1 == args.len()
-                && decls.get(i + offset).is_some_and(|p| p.default.is_some())
-                && !pt.is_nullable()
-                && pt != Ty::Error;
-            if defaulted {
-                let ty = match &checked[i] {
-                    Some(e) => Some(e.ty),
-                    None if simple_operand(a) => {
-                        let (e, _) = self.speculate(|c| c.check_expr(ctx, a, Some(pt)));
-                        Some(e.ty)
-                    }
-                    None => None,
-                };
-                if ty.is_some_and(|t| t.is_nullable() && t.has_member(Ty::Undefined)) {
-                    let wide = Ty::union([pt, Ty::Undefined]);
-                    let e = match checked[i].take() {
-                        Some(e) => self.coerce(e, wide),
-                        None => self.check_expr_coerce(ctx, a, wide),
-                    };
-                    out.push(e);
-                    maybe_last = true;
-                    continue;
+            let mut want = pt;
+            if let Some(decl) = decls.get(i + offset).filter(|_| i + offset < 64) {
+                let arg = checked[i].as_ref();
+                if let Some(maybe) = self.maybe_undefined(ctx, decl, pt, a, arg) {
+                    want = maybe;
+                    given.set_maybe(i + offset);
                 }
             }
             let e = match checked[i].take() {
-                Some(e) => self.coerce(e, pt),
-                None => self.check_expr_coerce(ctx, a, pt),
+                Some(e) => self.coerce(e, want),
+                None => self.check_expr_coerce(ctx, a, want),
             };
             out.push(e);
         }
-        let total_args = args.len() + offset;
-        let given = total_args.min(fixed);
         let mut callee = func;
-        let mut count_ok = rest || total_args <= fixed;
-        if maybe_last {
-            callee = self.filler(func, given, func, true);
-        } else if given < fixed {
-            let missing = &decls.get(given..fixed).unwrap_or(&[]);
-            if !missing.is_empty()
-                && missing.iter().all(|p| p.default.is_some() || p.optional)
-                && missing.iter().any(|p| p.default.is_some())
-            {
-                callee = self.default_filler(func, given, func);
-            } else if params[given..fixed]
-                .iter()
-                .all(|t| t.is_nullable() || t.is_dynamic())
-            {
-                for &t in &params[given..fixed] {
-                    out.push(mk(ExprKind::Const(hir::Const::Undefined), t, span));
-                }
-            } else {
-                count_ok = false;
+        let mut count_ok = rest || args.len() + offset <= fixed;
+        let missing = decls.get(given.count..fixed).unwrap_or(&[]);
+        if missing.iter().any(|p| p.default.is_some()) {
+            count_ok &= missing.iter().all(|p| p.default.is_some() || p.optional);
+        } else {
+            for &t in &params[given.count..fixed] {
+                count_ok &= t.is_nullable() || t.is_dynamic();
+                out.push(mk(ExprKind::Const(hir::Const::Undefined), t, span));
             }
+            given.count = fixed;
+        }
+        if given != Given::first(fixed) && count_ok {
+            callee = self.filler(func, given, func);
         }
         if !count_ok {
             let min = decls
@@ -450,67 +475,58 @@ impl Checker<'_> {
         }
     }
 
-    /// The number of arguments given to filler `f`, if it is one.
-    pub(crate) fn filler_given(&self, f: FuncId) -> Option<usize> {
+    /// The arguments given to filler `f`, if it is one.
+    pub(crate) fn filler_given(&self, f: FuncId) -> Option<Given> {
         match self.funcs[f.0 as usize].source {
-            FuncSource::Defaults { provided, .. } => Some(provided),
+            FuncSource::Defaults { given, .. } => Some(given),
             _ => None,
         }
     }
 
-    /// Whether function `f` declares how to fill in its arguments after
-    /// the first `given` (defaults or optional, at least one default).
-    pub(crate) fn fills(&self, f: FuncId, given: usize) -> bool {
+    /// The types of the parameters of `f` a call passing `given` passes,
+    /// and of its rest parameter.
+    pub(crate) fn given_params(&self, f: FuncId, given: Option<Given>) -> Vec<Ty> {
         let params = &self.funcs[f.0 as usize].params;
-        let decls = self.param_decls(f);
-        if decls.len() != params.len() {
-            return false;
-        }
-        let fixed = decls.len() - decls.last().is_some_and(|p| p.rest) as usize;
-        let missing = decls.get(given..fixed).unwrap_or(&[]);
-        !missing.is_empty()
-            && missing.iter().all(|p| p.default.is_some() || p.optional)
-            && missing.iter().any(|p| p.default.is_some())
-    }
-
-    /// The filler that calls `target` with its first `given` arguments
-    /// (and its rest parameter, if it has one), computing the others from
-    /// the default values declared by `from`.
-    pub(crate) fn default_filler(&mut self, target: FuncId, given: usize, from: FuncId) -> FuncId {
-        self.filler(target, given, from, false)
-    }
-
-    /// [`Self::default_filler`]; with `maybe`, argument `given - 1` may be
-    /// `undefined`, which gives that parameter its default value.
-    fn filler(&mut self, target: FuncId, given: usize, from: FuncId, maybe: bool) -> FuncId {
-        let key = (target, given, from);
-        let known = if maybe {
-            self.maybe_fillers.get(&key)
-        } else {
-            self.default_fillers.get(&key)
+        let Some(given) = given else {
+            return params.clone();
         };
-        if let Some(&f) = known {
+        let passed = params[..given.count].iter().enumerate();
+        let mut out: Vec<Ty> = passed
+            .map(|(i, &t)| match given.maybe(i) {
+                true => Ty::union([t, Ty::Undefined]),
+                false => t,
+            })
+            .collect();
+        if self.param_decls(f).last().is_some_and(|p| p.rest) {
+            out.extend(params.last());
+        }
+        out
+    }
+
+    /// The filler that calls `target` with the arguments `given` (and its
+    /// rest parameter, if it has one), computing the others from the
+    /// default values declared by `from`.
+    pub(crate) fn filler(&mut self, target: FuncId, given: Given, from: FuncId) -> FuncId {
+        let key = (target, given, from);
+        if let Some(&f) = self.fillers.get(&key) {
             return f;
         }
         if self.funcs[target.0 as usize].ret.is_none() {
             self.ensure_checked(target, None);
         }
+        let params = self.given_params(target, Some(given));
         let info = &self.funcs[target.0 as usize];
-        let decls = self.param_decls(target);
-        let rest = decls.last().is_some_and(|p| p.rest);
-        let mut params = info.params[..given].to_vec();
-        if maybe {
-            params[given - 1] = Ty::union([params[given - 1], Ty::Undefined]);
-        }
-        if rest {
-            params.push(*info.params.last().expect("rest parameter"));
-        }
         let id = FuncId(self.funcs.len() as u32);
         let filler = FuncInfo {
-            name: format!("{}#{given}{}", info.name, if maybe { "?" } else { "" }),
+            name: format!(
+                "{}#{}{}",
+                info.name,
+                given.count,
+                if given.maybe == 0 { "" } else { "?" }
+            ),
             source: FuncSource::Defaults {
                 target,
-                provided: given,
+                given,
                 from,
             },
             params,
@@ -524,20 +540,24 @@ impl Checker<'_> {
             type_args: info.type_args.clone(),
         };
         self.funcs.push(filler);
-        if maybe {
-            self.maybe_fillers.insert(key, id);
-        } else {
-            self.default_fillers.insert(key, id);
-        }
+        self.fillers.insert(key, id);
         id
     }
 
-    /// The body of filler `id` (see [`Checker::default_filler`]).
+    /// What parameter `param` of type `ty` is when no argument is given.
+    fn default_value(&mut self, ctx: &mut FnCtx, param: &ast::Param, ty: Ty) -> hir::Expr {
+        match &param.default {
+            Some(default) => self.check_expr_coerce(ctx, default, ty),
+            None => mk(ExprKind::Const(hir::Const::Undefined), ty, param.span),
+        }
+    }
+
+    /// The body of filler `id` (see [`Checker::filler`]).
     pub(crate) fn check_defaults(
         &mut self,
         id: FuncId,
         target: FuncId,
-        given: usize,
+        given: Given,
         from: FuncId,
     ) -> hir::Function {
         let info = &self.funcs[id.0 as usize];
@@ -577,73 +597,57 @@ impl Checker<'_> {
             );
             local
         };
-        let maybe = self.maybe_fillers.get(&(target, given, from)) == Some(&id);
-        let mut body = Vec::new();
-        for i in 0..given {
-            if maybe && i == given - 1 {
-                // `p = raw === undefined ? <default> : raw`.
-                let span = decls[i].span;
-                let raw_ty = Ty::union([tys[i], Ty::Undefined]);
-                let raw = ctx.add_local("#raw", raw_ty);
-                params.push(raw);
-                let load = mk(ExprKind::Load(Place::Local(raw)), raw_ty, span);
-                let test = self.null_compare(load.clone(), hir::TypeTest::Undefined, true, span);
-                let default = match &decls[i].default {
-                    Some(d) => self.check_expr_coerce(&mut ctx, d, tys[i]),
-                    None => crate::expr::error_expr(span),
-                };
-                let value = self.narrow_expr(load, tys[i]);
-                let init = mk(
-                    ExprKind::Cond {
-                        cond: Box::new(test),
-                        then: Box::new(default),
-                        else_: Box::new(value),
-                    },
-                    tys[i],
-                    span,
-                );
-                let local = declare(self, &mut ctx, &decls[i], tys[i]);
-                body.push(hir::Stmt::Let { local, init });
-                args.push(mk(ExprKind::Load(Place::Local(local)), tys[i], span));
-                continue;
-            }
-            let local = declare(self, &mut ctx, &decls[i], tys[i]);
+        // The parameters, those that may be `undefined` as `#raw`.
+        let mut raw = Vec::new();
+        for i in 0..given.count {
+            let local = if given.maybe(i) {
+                let ty = Ty::union([tys[i], Ty::Undefined]);
+                let local = ctx.add_local("#raw", ty);
+                raw.push((i, local, ty));
+                local
+            } else {
+                declare(self, &mut ctx, &decls[i], tys[i])
+            };
             params.push(local);
-            args.push(mk(
-                ExprKind::Load(Place::Local(local)),
-                tys[i],
-                decls[i].span,
-            ));
         }
         let rest_local = rest.then(|| {
             let local = declare(self, &mut ctx, &decls[fixed], tys[fixed]);
             params.push(local);
             local
         });
-        for i in given..fixed {
-            let init = match &decls[i].default {
-                Some(d) => self.check_expr_coerce(&mut ctx, d, tys[i]),
-                None => mk(
-                    ExprKind::Const(hir::Const::Undefined),
-                    tys[i],
-                    decls[i].span,
-                ),
-            };
+        let mut values = params[this_class.is_some() as usize..][..given.count].to_vec();
+        let mut body = Vec::new();
+        for (i, raw, raw_ty) in raw {
+            // `p = raw === undefined ? <default> : raw`.
+            let span = decls[i].span;
+            let load = mk(ExprKind::Load(Place::Local(raw)), raw_ty, span);
+            let test = self.null_compare(load.clone(), hir::TypeTest::Undefined, true, span);
+            let default = self.default_value(&mut ctx, &decls[i], tys[i]);
+            let value = self.narrow_expr(load, tys[i]);
+            let init = mk(
+                ExprKind::Cond {
+                    cond: Box::new(test),
+                    then: Box::new(default),
+                    else_: Box::new(value),
+                },
+                tys[i],
+                span,
+            );
             let local = declare(self, &mut ctx, &decls[i], tys[i]);
             body.push(hir::Stmt::Let { local, init });
-            args.push(mk(
-                ExprKind::Load(Place::Local(local)),
-                tys[i],
-                decls[i].span,
-            ));
+            values[i] = local;
         }
-        if let Some(local) = rest_local {
-            args.push(mk(
-                ExprKind::Load(Place::Local(local)),
-                tys[fixed],
-                decls[fixed].span,
-            ));
+        for i in given.count..fixed {
+            let init = self.default_value(&mut ctx, &decls[i], tys[i]);
+            let local = declare(self, &mut ctx, &decls[i], tys[i]);
+            body.push(hir::Stmt::Let { local, init });
+            values.push(local);
         }
+        values.extend(rest_local);
+        args.extend(values.iter().enumerate().map(|(i, &local)| {
+            let load = ExprKind::Load(Place::Local(local));
+            mk(load, tys[i], decls[i].span)
+        }));
         let call = mk(ExprKind::Call { func: target, args }, ret, Span::default());
         if ret == Ty::Void {
             body.push(hir::Stmt::Expr(call));

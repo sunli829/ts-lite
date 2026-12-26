@@ -3,14 +3,13 @@
 use tsl_diagnostics::{
     codes,
     map::{HashMap, HashSet},
+    names::MemberName,
     Diagnostic, Span,
 };
 use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, Place, Ty};
 use tsl_syntax::ast::{self, Access};
 
-use crate::{
-    expr::mk, Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode,
-};
+use crate::{Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolveState {
@@ -60,18 +59,6 @@ pub(crate) struct MethodInfo {
     pub is_abstract: bool,
 }
 
-/// A vtable entry taking calls with the signature of method `base` to
-/// method `func` of class `class`, which overrides it with another
-/// signature and is in slot `slot`.
-pub(crate) struct OverrideThunk {
-    pub thunk: FuncId,
-    pub class: usize,
-    pub base: FuncId,
-    pub func: FuncId,
-    pub slot: u32,
-    pub span: Span,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum StaticMember {
     Field {
@@ -115,15 +102,9 @@ pub(crate) struct ClassInfo {
     /// Generic methods, own and inherited (an override replaces the
     /// inherited entry). Their instances are created on demand.
     pub generic_methods: Vec<GenericMethod>,
-    /// For a class that declares a generic instance method first in its
-    /// hierarchy: the vtable slot of each instance of it, by method name
-    /// and type arguments. The slot is the same in every subclass.
-    pub generic_slots: Vec<(String, Vec<Ty>, u32)>,
-    /// For a class that declares a method with default parameter values
-    /// first in its hierarchy: the vtable slot of the fillers for calls
-    /// giving some of the arguments, by method name and number of given
-    /// arguments (see `defaults`).
-    pub filler_slots: Vec<(String, usize, u32)>,
+    /// Slots of its vtable added for calls (see `overriding`), of methods
+    /// it is the first to declare with their signature.
+    pub late_slots: Vec<crate::overriding::LateSlot>,
     /// The operators it implements, own and inherited (see `operator`).
     pub operators: Vec<crate::operator::ClassOp>,
 }
@@ -137,6 +118,17 @@ pub(crate) struct GenericMethod {
     pub mi: usize,
     pub access: Access,
     pub is_static: bool,
+}
+
+impl MethodInfo {
+    pub fn as_ref(&self) -> crate::overriding::MethodRef<'_> {
+        crate::overriding::MethodRef {
+            name: &self.name,
+            type_args: None,
+            slot: self.slot,
+            func: self.func,
+        }
+    }
 }
 
 impl ClassInfo {
@@ -189,8 +181,7 @@ impl Checker<'_> {
             type_args: Vec::new(),
             template: None,
             generic_methods: Vec::new(),
-            generic_slots: Vec::new(),
-            filler_slots: Vec::new(),
+            late_slots: Vec::new(),
             operators: Vec::new(),
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
@@ -203,12 +194,7 @@ impl Checker<'_> {
             .collect();
         self.record_discriminants(ty, fields.iter().map(|(n, t, o)| (n.as_str(), t, *o)));
         for m in &c.methods {
-            let Some(name) = m
-                .name
-                .name
-                .strip_prefix("get#")
-                .or_else(|| m.name.name.strip_prefix("set#"))
-            else {
+            let Some(name) = m.name.name.accessor_of() else {
                 continue;
             };
             self.accessor_names.insert(name.to_string());
@@ -260,7 +246,7 @@ impl Checker<'_> {
                 continue;
             }
             let params = self.param_types(&m.params);
-            let ret = if m.name.name.starts_with("set#") {
+            let ret = if m.name.name.is_setter() {
                 Some(Ty::Void)
             } else {
                 m.ret.as_ref().map(|t| self.resolve_type(t))
@@ -354,6 +340,20 @@ impl Checker<'_> {
         }
     }
 
+    /// The resolved classes that are `class` or extend it, in order.
+    pub(crate) fn subclasses(&self, class: usize) -> Vec<usize> {
+        // (Of the classes that extend one.)
+        let mut classes = self.indexed_classes(|f| f.derived.clone());
+        classes.retain(|&c| {
+            c != class && self.classes[c].state == ResolveState::Done && self.is_subclass(c, class)
+        });
+        if self.classes[class].state == ResolveState::Done {
+            let at = classes.partition_point(|&c| c < class);
+            classes.insert(at, class);
+        }
+        classes
+    }
+
     /// The class of a class type.
     pub(crate) fn class_index(&self, ty: Ty) -> Option<usize> {
         let uid = ty.class()?;
@@ -431,11 +431,7 @@ impl Checker<'_> {
             }
             for m in &class.methods {
                 by_member.entry(m.name.clone()).or_default().push(c);
-                if let Some(p) = m
-                    .name
-                    .strip_prefix("get#")
-                    .or_else(|| m.name.strip_prefix("set#"))
-                {
+                if let Some(p) = m.name.accessor_of() {
                     by_member.entry(p.to_string()).or_default().push(c);
                 }
             }
@@ -544,7 +540,7 @@ impl Checker<'_> {
             self.inherited_members(parent);
         // Variables of the function a local class uses: hidden fields,
         // initialized first (see `localclass`).
-        for name in self.capture_fields(&decl.captures, &fields) {
+        for name in self.captured_fields(&decl.captures, &fields) {
             fields.push(FieldInfo {
                 name,
                 ty: Ty::Undefined,
@@ -613,7 +609,7 @@ impl Checker<'_> {
             .ctor
             .as_ref()
             .map(|c| c.access)
-            .unwrap_or_default_access();
+            .unwrap_or(Access::Public);
 
         // Instance fields (initializers are checked later, see
         // `check_field_initializers`).
@@ -712,7 +708,7 @@ impl Checker<'_> {
 
         // The instances of inherited generic methods that were already
         // given vtable slots.
-        self.fill_inherited_generic_slots(idx, parent);
+        self.fill_inherited_slots(idx, parent);
     }
 
     /// Resolves the parent class of class `idx` from its `extends` clause.
@@ -872,7 +868,7 @@ impl Checker<'_> {
                 continue;
             }
             let params = self.param_types(&m.params);
-            let ret = if m.name.name.starts_with("set#") {
+            let ret = if m.name.name.is_setter() {
                 Some(Ty::Void)
             } else {
                 m.ret.as_ref().map(|t| self.resolve_type(t))
@@ -943,28 +939,13 @@ impl Checker<'_> {
                 continue;
             }
             match methods.iter_mut().find(|x| x.name == m.name.name) {
-                Some(existing) if self.override_changes_abi(existing.func, func) => {
-                    // Another signature: a new slot for calls with this
-                    // one, and in the old slot a thunk converting calls
-                    // with the overridden signature.
-                    let base = existing.func;
-                    let slot = vtable.len() as u32;
-                    vtable.push(func);
-                    let thunk = self.declare_override_thunk(idx, base, func, slot, m.name.span);
-                    vtable[existing.slot as usize] = thunk;
-                    existing.slot = slot;
-                    existing.func = func;
-                    existing.owner = idx;
-                    existing.access = m.access;
-                    existing.is_abstract = is_abstract;
-                }
-                Some(existing) => {
-                    // Override: same slot, new implementation.
-                    vtable[existing.slot as usize] = func;
-                    existing.func = func;
-                    existing.owner = idx;
-                    existing.access = m.access;
-                    existing.is_abstract = is_abstract;
+                Some(over) => {
+                    let base = over.as_ref();
+                    over.slot = self.override_method(idx, vtable, base, func);
+                    over.func = func;
+                    over.owner = idx;
+                    over.access = m.access;
+                    over.is_abstract = is_abstract;
                 }
                 None => {
                     let slot = vtable.len() as u32;
@@ -1063,7 +1044,7 @@ impl Checker<'_> {
             if !m.is_abstract {
                 continue;
             }
-            if let Some(prop) = m.name.strip_prefix("get#") {
+            if let Some(prop) = m.name.getter_of() {
                 if let Some((fi, f)) = fields.iter_mut().enumerate().find(|(_, f)| f.name == prop) {
                     let ret = self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error);
                     if f.ty == Ty::Error && ret != Ty::Error {
@@ -1078,7 +1059,7 @@ impl Checker<'_> {
                         vtable[m.slot as usize] = thunk;
                     }
                 }
-            } else if let Some(prop) = m.name.strip_prefix("set#") {
+            } else if let Some(prop) = m.name.setter_of() {
                 if let Some((fi, f)) = fields.iter_mut().enumerate().find(|(_, f)| f.name == prop) {
                     let pty = self.funcs[m.func.0 as usize]
                         .params
@@ -1101,81 +1082,6 @@ impl Checker<'_> {
         }
     }
 
-    /// Fills the slots of class `idx` for the instances of inherited generic
-    /// methods that were already given vtable slots.
-    fn fill_inherited_generic_slots(&mut self, idx: usize, parent: Option<usize>) {
-        let mut a = parent;
-        while let Some(p) = a {
-            for (name, args, slot) in self.classes[p].generic_slots.clone() {
-                self.fill_generic_slot(idx, &name, &args, slot);
-            }
-            for (name, given, slot) in self.classes[p].filler_slots.clone() {
-                self.fill_filler_slot(idx, p, &name, given, slot);
-            }
-            a = self.classes[p].parent;
-        }
-    }
-
-    /// The vtable slot of the fillers of method `name` for calls giving
-    /// `given` arguments, for receivers of class `class` (allocated like
-    /// the slots of generic methods).
-    pub(crate) fn filler_slot(&mut self, class: usize, name: &str, given: usize) -> u32 {
-        let has = |c: &ClassInfo| c.method(name).is_some();
-        let mut root = class;
-        while let Some(p) = self.classes[root].parent {
-            if !has(&self.classes[p]) {
-                break;
-            }
-            root = p;
-        }
-        if let Some(&(_, _, s)) = self.classes[root]
-            .filler_slots
-            .iter()
-            .find(|(n, g, _)| n == name && *g == given)
-        {
-            return s;
-        }
-        let tree: Vec<usize> = (0..self.classes.len())
-            .filter(|&d| self.classes[d].state == ResolveState::Done && self.is_subclass(d, root))
-            .collect();
-        let slot = tree
-            .iter()
-            .map(|&d| self.classes[d].vtable.len())
-            .max()
-            .unwrap_or(0) as u32;
-        self.classes[root]
-            .filler_slots
-            .push((name.to_string(), given, slot));
-        for d in tree {
-            self.fill_filler_slot(d, root, name, given, slot);
-        }
-        slot
-    }
-
-    /// Puts class `class`'s filler of method `name` in vtable slot `slot`:
-    /// it calls the class's implementation, with the default values of its
-    /// declaration if it declares them (else those of the method of class
-    /// `root`).
-    fn fill_filler_slot(&mut self, class: usize, root: usize, name: &str, given: usize, slot: u32) {
-        let Some(m) = self.classes[class].method(name).cloned() else {
-            return;
-        };
-        let from = if self.fills(m.func, given) {
-            m.func
-        } else {
-            match self.classes[root].method(name) {
-                Some(r) => r.func,
-                None => return,
-            }
-        };
-        let f = self.default_filler(m.func, given, from);
-        let vt = &mut self.classes[class].vtable;
-        while vt.len() <= slot as usize {
-            vt.push(f);
-        }
-        vt[slot as usize] = f;
-    }
-
     /// Instantiates the generic method `mi` of class `owner` with type
     /// arguments `args`.
     pub(crate) fn instantiate_method(
@@ -1194,33 +1100,30 @@ impl Checker<'_> {
         }
         let owner_depth = self.class_inst_depth.get(&owner).copied().unwrap_or(0);
         let effective_depth = self.inst_depth.max(owner_depth);
-        let prev_depth = std::mem::replace(&mut self.inst_depth, effective_depth);
-        if !self.check_inst_depth(&m.name.name, span) {
-            self.inst_depth = prev_depth;
-            return None;
-        }
+        let next_depth = effective_depth + 1;
         let owner_ns = self.class_ns(owner);
-        let Some(env) = self.with_ns(owner_ns.clone(), |this| {
-            this.with_type_env(&class_env, |this| {
-                this.type_arguments(&m.type_params, &args, &m.name.name, span)
+        let env = self.at_inst_depth(effective_depth, |this| {
+            if !this.check_inst_depth(&m.name.name, span) {
+                return None;
+            }
+            this.with_ns(owner_ns.clone(), |this| {
+                this.with_type_env(&class_env, |this| {
+                    this.type_arguments(&m.type_params, &args, &m.name.name, span)
+                })
             })
-        }) else {
-            self.inst_depth = prev_depth;
-            return None;
-        };
+        })?;
         let mut full = class_env;
         full.extend(env);
-        let next_depth = effective_depth + 1;
-        self.inst_depth = next_depth;
-        let (params, ret, pred) = self.with_ns(owner_ns, |this| {
-            this.with_type_env(&full, |this| {
-                let params = this.param_types(&m.params);
-                let ret = m.ret.as_ref().map(|t| this.resolve_type(t));
-                let pred = this.resolve_predicate(&m.params, m.ret.as_ref());
-                (params, ret, pred)
+        let (params, ret, pred) = self.at_inst_depth(next_depth, |this| {
+            this.with_ns(owner_ns, |this| {
+                this.with_type_env(&full, |this| {
+                    let params = this.param_types(&m.params);
+                    let ret = m.ret.as_ref().map(|t| this.resolve_type(t));
+                    let pred = this.resolve_predicate(&m.params, m.ret.as_ref());
+                    (params, ret, pred)
+                })
             })
         });
-        self.inst_depth = prev_depth;
         let is_abstract = m.body.is_none();
         let func = FuncId(self.funcs.len() as u32);
         self.func_inst_depth.insert(func, next_depth);
@@ -1264,69 +1167,6 @@ impl Checker<'_> {
         Some(func)
     }
 
-    /// The vtable slot of the instance of generic method `name` with type
-    /// arguments `args`, for receivers of class `class`: allocated in the
-    /// whole hierarchy below the class declaring the method first, after
-    /// every slot used there, and filled in every class of it.
-    pub(crate) fn generic_slot(&mut self, class: usize, name: &str, args: &[Ty]) -> u32 {
-        let has = |c: &ClassInfo| {
-            c.generic_methods
-                .iter()
-                .any(|g| g.name == name && !g.is_static)
-        };
-        let mut root = class;
-        while let Some(p) = self.classes[root].parent {
-            if !has(&self.classes[p]) {
-                break;
-            }
-            root = p;
-        }
-        if let Some(&(_, _, s)) = self.classes[root]
-            .generic_slots
-            .iter()
-            .find(|(n, a, _)| n == name && a == args)
-        {
-            return s;
-        }
-        let tree: Vec<usize> = (0..self.classes.len())
-            .filter(|&d| self.classes[d].state == ResolveState::Done && self.is_subclass(d, root))
-            .collect();
-        let slot = tree
-            .iter()
-            .map(|&d| self.classes[d].vtable.len())
-            .max()
-            .unwrap_or(0) as u32;
-        self.classes[root]
-            .generic_slots
-            .push((name.to_string(), args.to_vec(), slot));
-        for d in tree {
-            self.fill_generic_slot(d, name, args, slot);
-        }
-        slot
-    }
-
-    /// Puts class `class`'s instance of generic method `name` in vtable
-    /// slot `slot` (padding the vtable with it up to there).
-    fn fill_generic_slot(&mut self, class: usize, name: &str, args: &[Ty], slot: u32) {
-        let Some(g) = self.classes[class]
-            .generic_methods
-            .iter()
-            .find(|g| g.name == name && !g.is_static)
-            .cloned()
-        else {
-            return;
-        };
-        let span = self.class_decl(g.owner).methods[g.mi].name.span;
-        let Some(f) = self.instantiate_method(g.owner, g.mi, args.to_vec(), span) else {
-            return;
-        };
-        let vt = &mut self.classes[class].vtable;
-        while vt.len() <= slot as usize {
-            vt.push(f);
-        }
-        vt[slot as usize] = f;
-    }
-
     fn build_abstract_stub(&mut self, func: FuncId, class: usize, params: &[Ty]) {
         let info = &self.funcs[func.0 as usize];
         let mut locals = vec![hir::Local {
@@ -1362,7 +1202,7 @@ impl Checker<'_> {
                 // Instances are checked when they are created.
                 continue;
             }
-            if self.has_capture_fields(idx) {
+            if self.has_captured_fields(idx) {
                 // Checked at the class declaration (`bind_class_captures`).
                 continue;
             }
@@ -1440,8 +1280,7 @@ impl Checker<'_> {
         let mut ctx = self.method_ctx(Some(class), Some(class), RetMode::Known(Ty::Void));
         ctx.in_ctor = true;
         if let Some(c) = &decl.ctor {
-            let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
-            ctx.boxed_names = crate::closure::boxed_names(&params, &c.body.stmts);
+            ctx.boxed_names = crate::closure::boxed_names(&c.body.stmts);
             ctx.closure_assigned = crate::closure::closure_assigned(&c.body.stmts);
             ctx.assigned_names = Some(crate::narrow::assigned_paths(&c.body.stmts).0);
         }
@@ -1635,213 +1474,6 @@ impl Checker<'_> {
         }
     }
 
-    /// The function that objects of class `class` and of its subclasses
-    /// all run for `slot`, when there is one: the implementation shared by
-    /// every concrete class that can be the receiver (even when `class`
-    /// declares the method abstract), or else the method of `class` itself
-    /// when no subclass overrides it.
-    fn sole_impl(&self, class: usize, slot: u32) -> Option<FuncId> {
-        crate::prof("sole_impl", || self.sole_impl_(class, slot))
-    }
-
-    fn sole_impl_(&self, class: usize, slot: u32) -> Option<FuncId> {
-        // (Itself, and the classes that extend one.)
-        let classes = self.indexed_classes(|f| {
-            let mut out = f.derived.clone();
-            out.push(class);
-            out
-        });
-        let mut found = None;
-        for &k in &classes {
-            let c = &self.classes[k];
-            if c.state != ResolveState::Done
-                || c.is_abstract
-                || !c.type_params.is_empty()
-                || !self.is_subclass(k, class)
-            {
-                continue;
-            }
-            let g = *c.vtable.get(slot as usize)?;
-            match found {
-                None => found = Some(g),
-                Some(f) if f != g => return None,
-                _ => {}
-            }
-        }
-        if found.is_some() {
-            return found;
-        }
-        // No concrete receiver yet: the method itself, unless abstract or
-        // overridden.
-        let f = self.classes[class].vtable[slot as usize];
-        let overridden = classes.iter().any(|&k| {
-            let c = &self.classes[k];
-            c.state == ResolveState::Done
-                && self.is_subclass(k, class)
-                && c.vtable.get(slot as usize).is_some_and(|&g| g != f)
-        });
-        let is_abstract = self.classes[class]
-            .methods
-            .iter()
-            .any(|m| m.slot == slot && m.is_abstract);
-        (!overridden && !is_abstract).then_some(f)
-    }
-
-    /// Whether calls of `slot` on objects of class `class` must dispatch
-    /// dynamically (objects of the class and its subclasses may run
-    /// different functions for it).
-    /// Whether method `func` overriding `base` takes or returns values
-    /// another way, so calls made with `base`'s signature need converting:
-    /// other parameter types or another number of parameters, or a
-    /// return type that is not the same or a subclass (an inferred return
-    /// type is taken as the same).
-    fn override_changes_abi(&self, base: FuncId, func: FuncId) -> bool {
-        let b = &self.funcs[base.0 as usize];
-        let f = &self.funcs[func.0 as usize];
-        if b.params != f.params {
-            return true;
-        }
-        match (b.ret, f.ret) {
-            (Some(br), Some(fr)) if br != fr => {
-                match (self.class_index(br), self.class_index(fr)) {
-                    (Some(bc), Some(fc)) => !self.is_subclass(fc, bc),
-                    _ => true,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    /// Declares the thunk taking calls of `base`'s signature to `func`
-    /// (in vtable slot `slot` of class `class`); its body is built by
-    /// [`Self::build_override_thunks`].
-    fn declare_override_thunk(
-        &mut self,
-        class: usize,
-        base: FuncId,
-        func: FuncId,
-        slot: u32,
-        span: Span,
-    ) -> FuncId {
-        let id = FuncId(self.funcs.len() as u32);
-        let b = &self.funcs[base.0 as usize];
-        let name = format!("{}#override", self.funcs[func.0 as usize].name);
-        let params = b.params.clone();
-        let ret = b.ret;
-        self.push_synth_func(crate::SynthFunc {
-            name: name.clone(),
-            params,
-            ret,
-            hir: None,
-            this_class: Some(class),
-            class_scope: Some(class),
-        });
-        self.override_thunks.push(OverrideThunk {
-            thunk: id,
-            class,
-            base,
-            func,
-            slot,
-            span,
-        });
-        id
-    }
-
-    /// Builds the bodies of the override thunks (after checking, when the
-    /// inferred return types are known): each converts its arguments to
-    /// the overriding method's parameter types (`undefined` for the
-    /// optional parameters it adds), calls the method's slot, and converts
-    /// the result back.
-    pub(crate) fn build_override_thunks(&mut self) {
-        let thunks = std::mem::take(&mut self.override_thunks);
-        for t in thunks {
-            self.build_override_thunk(&t);
-        }
-    }
-
-    fn build_override_thunk(&mut self, t: &OverrideThunk) {
-        let base_params = self.funcs[t.base.0 as usize].params.clone();
-        let base_ret = self.funcs[t.base.0 as usize].ret.unwrap_or(Ty::Error);
-        let params = self.funcs[t.func.0 as usize].params.clone();
-        let ret = self.funcs[t.func.0 as usize].ret.unwrap_or(Ty::Error);
-        let span = t.span;
-        let mut locals = vec![hir::Local {
-            name: "this".into(),
-            ty: self.classes[t.class].ty,
-            boxed: false,
-        }];
-        locals.extend(base_params.iter().enumerate().map(|(i, &ty)| hir::Local {
-            name: format!("#p{i}"),
-            ty,
-            boxed: false,
-        }));
-        let mark = self.diags.len();
-        let mut args = vec![mk(
-            ExprKind::Load(Place::Local(hir::LocalId(0))),
-            locals[0].ty,
-            span,
-        )];
-        let mut ok = true;
-        for (i, &ty) in params.iter().enumerate() {
-            let arg = match base_params.get(i) {
-                Some(&bt) => {
-                    let load = mk(
-                        ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
-                        bt,
-                        span,
-                    );
-                    self.coerce(load, ty)
-                }
-                None if ty.is_nullable() => mk(ExprKind::Const(hir::Const::Undefined), ty, span),
-                None => {
-                    ok = false;
-                    break;
-                }
-            };
-            args.push(arg);
-        }
-        let call = mk(ExprKind::CallVirtual { slot: t.slot, args }, ret, span);
-        let body = if !ok {
-            Vec::new()
-        } else if base_ret == Ty::Void {
-            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
-        } else {
-            let value = self.coerce(call, base_ret);
-            vec![hir::Stmt::Return(Some(value))]
-        };
-        if !ok || self.diags.len() != mark {
-            self.diags.truncate(mark);
-            let base_name = self.funcs[t.base.0 as usize].name.clone();
-            let name = self.funcs[t.func.0 as usize].name.clone();
-            self.error(
-                codes::TYPE_MISMATCH,
-                format!("method `{name}` is not compatible with `{base_name}`, which it overrides"),
-                span,
-            );
-        }
-        let info = &mut self.funcs[t.thunk.0 as usize];
-        info.ret = Some(base_ret);
-        info.hir = Some(hir::Function {
-            name: info.name.clone(),
-            params: (0..locals.len() as u32).map(hir::LocalId).collect(),
-            ret: base_ret,
-            locals,
-            body,
-            span,
-            captures: None,
-        });
-    }
-
-    pub(crate) fn is_virtual(&self, class: usize, slot: u32) -> bool {
-        self.sole_impl(class, slot).is_none()
-    }
-
-    /// The function a non-virtual call of `slot` on class `class` runs
-    /// (`func` is the method found on `class`).
-    pub(crate) fn direct_func(&self, class: usize, slot: u32, func: FuncId) -> FuncId {
-        self.sole_impl(class, slot).unwrap_or(func)
-    }
-
     /// The runtime kind of each prelude class that has one, by class index.
     fn prelude_class_kinds(&self) -> HashMap<usize, hir::ClassKind> {
         use hir::ClassKind as K;
@@ -1900,16 +1532,6 @@ impl Checker<'_> {
                 is_abstract: c.is_abstract,
             })
             .collect()
-    }
-}
-
-trait DefaultAccess {
-    fn unwrap_or_default_access(self) -> Access;
-}
-
-impl DefaultAccess for Option<Access> {
-    fn unwrap_or_default_access(self) -> Access {
-        self.unwrap_or(Access::Public)
     }
 }
 

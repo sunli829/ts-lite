@@ -409,7 +409,7 @@ fn definite_init(f: &Function, owner: &[Option<usize>], cands: &mut [Candidate])
                                 if let Inst::FieldGet {
                                     object,
                                     offset,
-                                    elem: ElemKind::Ref,
+                                    elem: ElemKind::F64 | ElemKind::Bool,
                                     ..
                                 } = inst
                                 {
@@ -471,7 +471,7 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
                 let mut init_order = Vec::with_capacity(offsets.len());
                 for off in offsets {
                     let (elem, mty) = c.read_fields[&off];
-                    let var = fresh_var(f, mty);
+                    let var = f.new_var(mty);
                     fields.insert(off, (var, elem));
                     if !c.def_init_offsets.contains(&off) {
                         init_order.push((var, mty));
@@ -490,7 +490,7 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
                 let mut init_order = Vec::with_capacity(idxs.len());
                 for idx in idxs {
                     let src = items[idx as usize];
-                    let var = fresh_var(f, f.vars[src.0 as usize]);
+                    let var = f.new_var(f.vars[src.0 as usize]);
                     elems.insert(idx, var);
                     init_order.push((var, src));
                 }
@@ -508,7 +508,7 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
                 let mut init_order = Vec::with_capacity(idxs.len());
                 for idx in idxs {
                     let src = captures[idx as usize];
-                    let var = fresh_var(f, f.vars[src.0 as usize]);
+                    let var = f.new_var(f.vars[src.0 as usize]);
                     caps.insert(idx, var);
                     init_order.push((var, src));
                 }
@@ -517,7 +517,7 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
             AllocKind::Box { .. } => {
                 let var = if c.box_read {
                     let mty = c.box_ty.expect("box type");
-                    Some((fresh_var(f, mty), mty, !c.box_def_init))
+                    Some((f.new_var(mty), mty, !c.box_def_init))
                 } else {
                     None
                 };
@@ -525,7 +525,7 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
             }
             AllocKind::BoxPrim { kind, src } => {
                 let var = if c.prim_read {
-                    Some((fresh_var(f, f.vars[src.0 as usize]), *src))
+                    Some((f.new_var(f.vars[src.0 as usize]), *src))
                 } else {
                     None
                 };
@@ -1156,12 +1156,6 @@ fn rewrite_inst(
         }
         other => out.push(other),
     }
-}
-
-fn fresh_var(f: &mut Function, ty: MTy) -> Var {
-    let v = Var(f.vars.len() as u32);
-    f.vars.push(ty);
-    v
 }
 
 /// The initial value of a field of type `ty` read before it is written

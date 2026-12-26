@@ -9,7 +9,7 @@
 
 use tsl_diagnostics::map::HashMap;
 
-use crate::{par, BlockId, Const, Function, Inst, Program, Terminator, Var};
+use crate::{par, Block, BlockId, Const, Function, Inst, Program, SourceLoc, Terminator, Var};
 
 /// The predecessors of every block, each listed once. With
 /// `handlers`, a handler block is also entered from every block it guards
@@ -176,6 +176,18 @@ pub(crate) fn def_counts(f: &Function) -> Vec<u32> {
     defs
 }
 
+/// How many times each variable is read.
+pub(crate) fn use_counts(f: &Function) -> Vec<u32> {
+    let mut uses = vec![0u32; f.vars.len()];
+    for block in &f.blocks {
+        for inst in &block.insts {
+            inst.uses(|v| uses[v.0 as usize] += 1);
+        }
+        block.term.uses(|v| uses[v.0 as usize] += 1);
+    }
+    uses
+}
+
 /// Simplifies the branches of every function.
 pub fn simplify_branches(prog: &mut Program) {
     for f in &mut prog.funcs {
@@ -306,20 +318,14 @@ fn merge_straight(f: &mut Function) {
             }
             let taken = std::mem::replace(
                 &mut f.blocks[b],
-                crate::Block {
-                    insts: Vec::new(),
-                    locs: Vec::new(),
-                    term: Terminator::Unreachable,
-                    term_loc: crate::SourceLoc::NONE,
-                    handler: None,
-                },
+                Block::empty(Terminator::Unreachable, SourceLoc::NONE),
             );
             preds[b] = 0;
             let block = &mut f.blocks[a];
             if !taken.locs.is_empty() || !block.locs.is_empty() {
-                block.locs.resize(block.insts.len(), crate::SourceLoc::NONE);
+                block.locs.resize(block.insts.len(), SourceLoc::NONE);
                 let mut locs = taken.locs;
-                locs.resize(taken.insts.len(), crate::SourceLoc::NONE);
+                locs.resize(taken.insts.len(), SourceLoc::NONE);
                 block.locs.extend(locs);
             }
             block.insts.extend(taken.insts);

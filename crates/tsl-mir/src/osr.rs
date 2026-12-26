@@ -48,8 +48,7 @@ pub fn enter_at(f: &Function, block: u32, live: &[Var]) -> Function {
     let mut vars: Vec<Option<Var>> = vec![None; f.vars.len()];
     let mut entry = Vec::new();
     let add = |out: &mut Function, v: Var| {
-        let new = Var(out.vars.len() as u32);
-        out.vars.push(f.vars[v.0 as usize]);
+        let new = out.new_var(f.vars[v.0 as usize]);
         if f.is_non_null(v) {
             out.set_non_null(new);
         }

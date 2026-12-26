@@ -11,8 +11,9 @@ use tsl_syntax::ast;
 
 use crate::{
     class::{GenericMethod, MethodInfo},
-    expr::{error_expr, mk},
     generics::GenericSig,
+    hir_build::{error_expr, mk},
+    overriding::MethodRef,
     typeops, Checker, FnCtx, FuncSource,
 };
 
@@ -224,12 +225,7 @@ impl Checker<'_> {
                 }
             }
         }
-        if self
-            .diags
-            .iter()
-            .skip(mark)
-            .any(|d| d.severity == Severity::Error)
-        {
+        if self.has_errors_since(mark) {
             // (The errors are left for the caller: it reports the last
             // overload's with the mismatch.)
             return None;
@@ -256,12 +252,7 @@ impl Checker<'_> {
         }
         let mark = self.diags.len();
         let y = self.coerce(call.clone(), ov_ret);
-        if !self
-            .diags
-            .iter()
-            .skip(mark)
-            .any(|d| d.severity == Severity::Error)
-        {
+        if !self.has_errors_since(mark) {
             return y;
         }
         self.diags.truncate(mark);
@@ -304,11 +295,7 @@ impl Checker<'_> {
             };
             let mark = self.diags.len();
             let _ = self.coerce(e.clone(), param);
-            let failed = self
-                .diags
-                .iter()
-                .skip(mark)
-                .any(|d| d.severity == Severity::Error);
+            let failed = self.has_errors_since(mark);
             self.diags.truncate(mark);
             if failed {
                 checked[i] = None;
@@ -361,29 +348,7 @@ impl Checker<'_> {
             OverloadTarget::Instance { obj, class, method } => {
                 let mut all = vec![obj];
                 all.extend(rest);
-                let kind = if let Some(given) = self.filler_given(callee) {
-                    if self.is_virtual(class, method.slot) {
-                        ExprKind::CallVirtual {
-                            slot: self.filler_slot(class, name, given),
-                            args: all,
-                        }
-                    } else {
-                        ExprKind::Call {
-                            func: callee,
-                            args: all,
-                        }
-                    }
-                } else if self.is_virtual(class, method.slot) {
-                    ExprKind::CallVirtual {
-                        slot: method.slot,
-                        args: all,
-                    }
-                } else {
-                    ExprKind::Call {
-                        func: self.direct_func(class, method.slot, method.func),
-                        args: all,
-                    }
-                };
+                let kind = self.virtual_call(class, method.as_ref(), callee, all);
                 mk(kind, impl_ret, span)
             }
             OverloadTarget::New { class, ty } => {
@@ -602,12 +567,7 @@ impl Checker<'_> {
             } else {
                 (Vec::new(), vec![None; args.len()])
             };
-            if self
-                .diags
-                .iter()
-                .skip(mark)
-                .any(|d| d.severity == Severity::Error)
-            {
+            if self.has_errors_since(mark) {
                 let found = self.diags.split_off(mark);
                 intersect_errors(&mut common, &found);
                 keep_errors(&mut last, found);
@@ -644,12 +604,7 @@ impl Checker<'_> {
                 keep_errors(&mut last, found);
                 continue;
             };
-            if self
-                .diags
-                .iter()
-                .skip(mark)
-                .any(|d| d.severity == Severity::Error)
-            {
+            if self.has_errors_since(mark) {
                 let found = self.diags.split_off(mark);
                 intersect_errors(&mut common, &found);
                 keep_errors(&mut last, found);
@@ -868,19 +823,13 @@ impl Checker<'_> {
         let (callee, rest) = self.finish_call(ctx, &g.name, func, args, checked, span);
         let mut all = vec![obj];
         all.extend(rest);
-        let kind = if callee != func {
-            ExprKind::Call {
-                func: callee,
-                args: all,
-            }
-        } else if self.is_virtual(class, slot) {
-            ExprKind::CallVirtual { slot, args: all }
-        } else {
-            ExprKind::Call {
-                func: self.direct_func(class, slot, func),
-                args: all,
-            }
+        let method = MethodRef {
+            name: &g.name,
+            type_args: Some(&impl_tys),
+            slot,
+            func,
         };
+        let kind = self.virtual_call(class, method, callee, all);
         let call = mk(kind, impl_ret, span);
         self.convert_overload_ret(call, impl_ret, ov_ret)
     }
@@ -933,7 +882,6 @@ impl Checker<'_> {
     }
 }
 
-/// Keeps `found` as the errors of the last overload tried that had any.
 /// Keeps in `common` the errors of `found` it has (all of them for the
 /// first overload tried).
 pub(crate) fn intersect_errors(common: &mut Option<Vec<Diagnostic>>, found: &[Diagnostic]) {
@@ -951,6 +899,7 @@ pub(crate) fn intersect_errors(common: &mut Option<Vec<Diagnostic>>, found: &[Di
     }
 }
 
+/// Keeps `found` as the errors of the last overload tried that had any.
 pub(crate) fn keep_errors(last: &mut Vec<Diagnostic>, found: Vec<Diagnostic>) {
     if found.iter().any(|d| d.severity == Severity::Error) {
         *last = found;

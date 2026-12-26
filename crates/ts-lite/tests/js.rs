@@ -57,6 +57,7 @@ const DIFFERENT: &[(&str, &str)] = &[
     ("run/imports/import_meta.ts", "the program is another"),
     ("run/jsx/elements.tsx", JSX),
     ("run/jsx/ref_assign.tsx", JSX),
+    ("run/jsx/text.tsx", JSX),
     ("run/runtime/flow_checked.ts", CHECKS),
     ("run/runtime/inline_frames.ts", TEXT),
     ("run/types/any_call_callback_param.ts", CHECKS),

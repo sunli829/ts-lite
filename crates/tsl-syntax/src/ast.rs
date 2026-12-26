@@ -203,10 +203,7 @@ pub struct ExportName {
 /// prelude declaration whatever user code declares (see [`Ident::prelude`]).
 pub const PRELUDE_REF: &str = "#prelude.";
 
-/// The hidden property holding the function of a function with properties
-/// (a type with a call signature and other members, or a function type
-/// intersected with an object type).
-pub const CALL_MEMBER: &str = "#call";
+pub use tsl_diagnostics::names::CALL_MEMBER;
 
 /// The type of `let x!: T;` (a definite assignment assertion): `#definite<T>`,
 /// `T` (a local variable holds `T | undefined`, checked when read before an
@@ -915,6 +912,15 @@ impl BinaryOp {
     }
 }
 
+/// The operator of a compound assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Binary(BinaryOp),
+    /// `target ||= value` where reading `target` has effects (a call in it),
+    /// so it is not `target = target || value`.
+    Logical(LogicalOp),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalOp {
     And,
@@ -1012,7 +1018,7 @@ pub enum ExprKind {
     /// `target = value` (`op` is `None`) or a compound assignment such as
     /// `target += value`.
     Assign {
-        op: Option<BinaryOp>,
+        op: Option<AssignOp>,
         target: Box<Expr>,
         value: Box<Expr>,
     },

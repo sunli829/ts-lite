@@ -27,15 +27,35 @@ use crate::{host::HostResult, Error, HostCx, HostFn, Result, TsValue, Type, Vm};
 /// Converts a finished host future's result into a raw value.
 pub(crate) type Finish = Box<dyn FnOnce(&mut Heap) -> std::result::Result<Raw, RuntimeError>>;
 
-/// A started host future and the callbacks settling its promise.
+/// A started host future.
 struct PendingHost {
     future: Pin<Box<dyn Future<Output = Finish>>>,
+    waiting: Waiting,
+}
+
+/// A finished host future.
+struct Finished {
+    out: Finish,
+    waiting: Waiting,
+}
+
+/// What waits for a host future: the callbacks settling its promise.
+#[derive(Clone)]
+struct Waiting {
     pins: SharedPins,
     /// Pin slots of the fulfill and reject callbacks (a timer has no
     /// reject callback).
     fulfill: u32,
     reject: Option<u32>,
     timer: Option<Timer>,
+}
+
+impl Waiting {
+    /// The order to settle promises in: those of other host futures (as they
+    /// were started, by a stable sort), then the timers by deadline.
+    fn order(&self) -> Option<(tokio::time::Instant, u64)> {
+        self.timer.map(|t| (t.deadline, t.seq))
+    }
 }
 
 /// What orders and cancels a timer.
@@ -97,10 +117,12 @@ pub(crate) fn start_boxed(
     };
     queue.pending.push(PendingHost {
         future,
-        pins,
-        fulfill: f,
-        reject: Some(r),
-        timer: None,
+        waiting: Waiting {
+            pins,
+            fulfill: f,
+            reject: Some(r),
+            timer: None,
+        },
     });
     Ok(0)
 }
@@ -127,10 +149,12 @@ pub(crate) fn timer_start(
     let seq = queue.timers;
     queue.pending.push(PendingHost {
         future,
-        pins,
-        fulfill: f,
-        reject: None,
-        timer: Some(Timer { id, deadline, seq }),
+        waiting: Waiting {
+            pins,
+            fulfill: f,
+            reject: None,
+            timer: Some(Timer { id, deadline, seq }),
+        },
     });
     Ok(0)
 }
@@ -146,6 +170,7 @@ pub(crate) fn timer_cancel(
     };
     queue.cancelled.push(id);
     queue.pending.retain(|p| {
+        let p = &p.waiting;
         let cancel = p.timer.is_some_and(|t| t.id == id);
         if cancel {
             p.pins.lock().expect("pins").unpin(p.fulfill);
@@ -193,15 +218,6 @@ into_async_fn!(A, B, C, D);
 into_async_fn!(A, B, C, D, E);
 into_async_fn!(A, B, C, D, E, G);
 
-/// A finished host future: its result and the callbacks to call.
-struct Finished {
-    out: Finish,
-    pins: SharedPins,
-    fulfill: u32,
-    reject: Option<u32>,
-    timer: Option<Timer>,
-}
-
 impl Vm {
     /// Polls the started host futures: settles the promises of those that
     /// finished (and calls the callbacks of the timers that are due), each
@@ -226,12 +242,8 @@ impl Vm {
     /// Polls the started host futures; returns the finished ones (in the
     /// order to settle them), or `None` when no host future is left.
     fn poll_host(&mut self, cx: &mut Context<'_>) -> Result<Option<Vec<Finished>>> {
-        let machine = self.machine_mut()?;
-        let Some(queue) = machine
-            .data_mut()
-            .get_mut(&std::any::TypeId::of::<AsyncQueue>())
-            .and_then(|b| b.downcast_mut::<AsyncQueue>())
-        else {
+        self.machine_mut()?;
+        let Some(queue) = self.data::<AsyncQueue>() else {
             return Ok(None);
         };
         if queue.pending.is_empty() {
@@ -242,25 +254,13 @@ impl Vm {
             .pending
             .retain_mut(|p| match p.future.as_mut().poll(cx) {
                 Poll::Ready(out) => {
-                    finished.push(Finished {
-                        out,
-                        pins: p.pins.clone(),
-                        fulfill: p.fulfill,
-                        reject: p.reject,
-                        timer: p.timer,
-                    });
+                    let waiting = p.waiting.clone();
+                    finished.push(Finished { out, waiting });
                     false
                 }
                 Poll::Pending => true,
             });
-        // Other host futures first (in the order they were started), then
-        // the timers by deadline.
-        finished.sort_by(|a, b| match (a.timer, b.timer) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(a), Some(b)) => (a.deadline, a.seq).cmp(&(b.deadline, b.seq)),
-        });
+        finished.sort_by_key(|f| f.waiting.order());
         Ok(Some(finished))
     }
 
@@ -268,22 +268,18 @@ impl Vm {
     /// timers, each followed by its microtasks.
     fn settle(&mut self, finished: Vec<Finished>) -> Result<()> {
         let mut result = Ok(());
-        for p in finished {
-            let machine = self.machine_mut()?;
+        for Finished { out, waiting: p } in finished {
             let skip = result.is_err()
                 || p.timer.is_some_and(|t| {
-                    machine
-                        .data_mut()
-                        .get_mut(&std::any::TypeId::of::<AsyncQueue>())
-                        .and_then(|b| b.downcast_mut::<AsyncQueue>())
-                        .is_some_and(|q| q.cancelled.contains(&t.id))
+                    (self.data::<AsyncQueue>()).is_some_and(|q| q.cancelled.contains(&t.id))
                 });
+            let machine = self.machine_mut()?;
             let (f, r) = {
                 let p2 = p.pins.lock().expect("pins");
                 (p2.get(p.fulfill), p.reject.map(|r| p2.get(r)))
             };
             if !skip {
-                let value = (p.out)(machine.heap());
+                let value = out(machine.heap());
                 let call = match (value, r) {
                     (Ok(v), _) => machine.call_closure(f, &[v]),
                     (Err(e), Some(r)) => {
@@ -305,14 +301,8 @@ impl Vm {
                 result = self.run_microtasks();
             }
         }
-        if let Ok(m) = self.machine_mut() {
-            if let Some(q) = m
-                .data_mut()
-                .get_mut(&std::any::TypeId::of::<AsyncQueue>())
-                .and_then(|b| b.downcast_mut::<AsyncQueue>())
-            {
-                q.cancelled.clear();
-            }
+        if let Some(queue) = self.data::<AsyncQueue>() {
+            queue.cancelled.clear();
         }
         result
     }
@@ -328,15 +318,9 @@ impl Vm {
     /// loop instead of a `tokio` runtime (with [`Vm::run_timers`]); `None`
     /// without timers.
     pub fn next_timer(&mut self) -> Option<std::time::Instant> {
-        let machine = self.machine_mut().ok()?;
-        let queue = machine
-            .data_mut()
-            .get_mut(&std::any::TypeId::of::<AsyncQueue>())
-            .and_then(|b| b.downcast_mut::<AsyncQueue>())?;
-        queue
-            .pending
-            .iter()
-            .filter_map(|p| p.timer.map(|t| t.deadline.into_std()))
+        let queue = self.data::<AsyncQueue>()?;
+        (queue.pending.iter())
+            .filter_map(|p| p.waiting.timer.map(|t| t.deadline.into_std()))
             .min()
     }
 
@@ -346,24 +330,17 @@ impl Vm {
     /// polled, so it needs no `tokio` runtime then). Timers they start are
     /// left for a later call.
     pub fn run_timers(&mut self, now: std::time::Instant) -> Result<()> {
-        let machine = self.machine_mut()?;
-        let Some(queue) = machine
-            .data_mut()
-            .get_mut(&std::any::TypeId::of::<AsyncQueue>())
-            .and_then(|b| b.downcast_mut::<AsyncQueue>())
-        else {
+        self.machine_mut()?;
+        let Some(queue) = self.data::<AsyncQueue>() else {
             return Ok(());
         };
         let now = tokio::time::Instant::from_std(now);
         let mut due = Vec::new();
-        queue.pending.retain(|p| match p.timer {
+        queue.pending.retain(|p| match p.waiting.timer {
             Some(t) if t.deadline <= now => {
                 due.push(Finished {
                     out: Box::new(|_: &mut Heap| Ok(0 as Raw)),
-                    pins: p.pins.clone(),
-                    fulfill: p.fulfill,
-                    reject: None,
-                    timer: Some(t),
+                    waiting: p.waiting.clone(),
                 });
                 false
             }
@@ -372,22 +349,12 @@ impl Vm {
         if due.is_empty() {
             return Ok(());
         }
-        due.sort_by(|a, b| match (a.timer, b.timer) {
-            (Some(a), Some(b)) => (a.deadline, a.seq).cmp(&(b.deadline, b.seq)),
-            _ => std::cmp::Ordering::Equal,
-        });
+        due.sort_by_key(|f| f.waiting.order());
         self.settle(due)
     }
 
     fn has_pending_host(&mut self) -> bool {
-        let Ok(machine) = self.machine_mut() else {
-            return false;
-        };
-        machine
-            .data_mut()
-            .get_mut(&std::any::TypeId::of::<AsyncQueue>())
-            .and_then(|b| b.downcast_mut::<AsyncQueue>())
-            .is_some_and(|q| !q.pending.is_empty())
+        (self.data::<AsyncQueue>()).is_some_and(|q| !q.pending.is_empty())
     }
 
     /// Like [`Vm::run_until_idle`], blocking the current thread on a

@@ -5,15 +5,14 @@
 //! code); the constants are compile-time constants. A local or module
 //! declaration named `Math` / `Number` takes precedence.
 
-use tsl_diagnostics::{codes, Span};
+use tsl_diagnostics::{codes, names::MemberName, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, Ty};
 use tsl_syntax::ast;
 
-use crate::{expr::error_expr, Checker, FnCtx};
-
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
+use crate::{
+    hir_build::{error_expr, mk, seq},
+    Checker, FnCtx,
+};
 
 fn num(x: f64, span: Span) -> hir::Expr {
     mk(ExprKind::Const(Const::F64(x)), Ty::F64, span)
@@ -155,9 +154,7 @@ impl Checker<'_> {
                 ),
                 span,
             );
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
+            self.check_args_only(ctx, args);
             return None;
         }
         let mut out = Vec::new();
@@ -241,14 +238,7 @@ impl Checker<'_> {
         let e = self.intrinsic(op, rest, ret, span);
         if !pre.is_empty() {
             let ty = e.ty;
-            return Ok(mk(
-                ExprKind::Seq {
-                    stmts: pre,
-                    value: Box::new(e),
-                },
-                ty,
-                span,
-            ));
+            return Ok(seq(pre, e, ty, span));
         }
         Ok(e)
     }
@@ -348,11 +338,11 @@ impl Checker<'_> {
                             let mut all = members.fields.clone();
                             let mut method = None;
                             for (name, params, ret) in &members.methods {
-                                if let Some(p) = name.strip_prefix("get#").filter(|_| params.is_empty()) {
+                                if let Some(p) = name.getter_of().filter(|_| params.is_empty()) {
                                     if !all.iter().any(|f| f.0 == p) {
                                         all.push((p.to_owned(), *ret, false));
                                     }
-                                } else if !name.starts_with("set#") {
+                                } else if !name.is_setter() {
                                     method.get_or_insert(name.clone());
                                 }
                             }
@@ -408,10 +398,7 @@ impl Checker<'_> {
                         "cannot infer the element type of `new Array`",
                         span,
                     );
-                    for a in args {
-                        self.check_expr(ctx, a, None);
-                    }
-                    return error_expr(span);
+                    return self.failed_call(ctx, args, span);
                 }
             },
         };
@@ -467,14 +454,7 @@ impl Checker<'_> {
                 Some(Ty::array(elem)),
             );
             let ty = value.ty;
-            return mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(value),
-                },
-                ty,
-                span,
-            );
+            return seq(stmts, value, ty, span);
         }
         self.check_expr(
             ctx,

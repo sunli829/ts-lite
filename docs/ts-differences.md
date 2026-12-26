@@ -187,6 +187,8 @@
 | 字段初始化的顺序 | 取决于 `useDefineForClassFields`；ES2022 语义下字段初始化器先于参数属性 | 参数属性先于字段初始化器（与 `useDefineForClassFields: false` 相同）；派生类在 `super(...)` 之后执行 |
 | 把方法取出当值（`const set = obj.set`、`then(signal.set)`） | 得到未绑定的函数，调用时 `this` 为 `undefined` | 得到绑定了 `obj` 的函数（相当于 `obj.set.bind(obj)`；`obj` 只求值一次）；接口方法与类方法相同 |
 | 方法调用 | 原型链查找 | 编译期确定：无子类覆盖时静态调用，否则查 vtable（行为相同，只是不能在运行时改原型） |
+| 覆盖的方法签名不同（参数更宽或更多、返回类型更窄、`async` 方法的 promise 兑现另一类型的值） | 直接调用子类的方法 | 相同，经父类调用时在中间转换参数与结果；promise 是新的一个，随原来的完成，晚一个微任务。结果不能转换时（`Map<string, Dog>` 作 `Map<string, Animal>`、`Generator<string>` 作 `Generator<string \| number>`）是编译错误 |
+| 用带默认值的参数实现接口的可选参数（接口 `log(m: string, level?: string): void`，类 `log(m: string, level = "info")`） | 允许 | 编译错误（方法签名不同）：类中写 `level?: string`，在方法体内取默认值 |
 | 枚举 | 运行时存在枚举对象（数字枚举有反向映射） | 成员是编译期常量，没有枚举对象；枚举类型即 `number` / `string`，字符串枚举也接受普通字符串。数字枚举的反向映射 `E[n]`（C5b 起）读一个按值排列的常量名字数组：没有对应成员的值得到 `undefined`（同 JS；`E[n]` 的类型是 `string`） |
 | 命名空间 | 运行时是对象；未导出的成员在外部不可见 | 编译期展开为带限定名的声明；未导出的成员在外部也可以通过 `N.x` 访问 |
 | 命名空间与同名函数 / 类 / 枚举合并 | 命名空间的成员成为函数（类、枚举）对象的属性，经别名也能访问（`const g = f; g.x`） | 只能经声明的名字（或导入的名字）访问（`f.x`）；`f` 作为值仍是函数本身 |
@@ -219,7 +221,8 @@
 | `globalThis`（C6a 起） | 全局对象 | 只能读：`globalThis.x` 即模块中可见的同名全局名字（含 `let` / `const` 与 prelude 的函数、类，TS 中它们不是 `globalThis` 的属性），被局部变量遮蔽时报错；不能赋值或增加属性；`typeof globalThis` 为 `"object"` |
 | 对象字面量方法中的 `this` | 调用时的接收者 | 方法所在的对象（C5b 起）：方法取出后单独调用或赋给别的对象，`this` 仍是原对象 |
 | 函数签名中的 `typeof 参数`（`function f(v: V): ReturnType<typeof v>`） | 引用该参数的类型 | 不支持（TSL0900，只支持变量、函数与类）；写出参数的类型（`ReturnType<V>`） |
-| 对象字面量中的 getter / setter | 对象自身的访问器属性 | 读写照常调用（支持赋给接口 / 对象类型）；有 getter 的属性按源码顺序出现在 `Object.keys` 与 `for...in` 中（同 JS；`Object.defineProperty` 定义的访问器同样按名字列出，不可枚举的不列出），但不出现在 `JSON.stringify` 与 `console.log` 中（`defineProperty` 的 getter 也是）；展开（`{ ...o }`）时与 JS 相同地读取 getter 的值、复制方法。只有 getter 的属性（类或字面量）与 `readonly` 字段可以当作对象类型 / 接口的可写属性（TS 同样允许），经它写入只有 getter 的属性抛 `TypeError`（同 JS 严格模式），写 `readonly` 字段则照常修改 |
+| `Error` 的 `name`、`message`、`stack`、`cause` | 不可枚举：`Object.keys(err)`、`{ ...err }`、`JSON.stringify(err)` 没有它们（自己赋值的 `name` 除外） | 是类声明的字段，都可枚举：`JSON.stringify(err)` 含 `name`、`message`、`stack`；`console.log` 与 node 相同 |
+| 对象字面量中的 getter / setter | 对象自身的访问器属性 | 读写照常调用（支持赋给接口 / 对象类型）；有 getter 的属性按源码顺序出现在 `Object.keys` 与 `for...in` 中（同 JS；`Object.defineProperty` 定义的访问器同样按名字列出，不可枚举的不列出），`console.log` 显示为 `[Getter]` / `[Setter]`（同 node），但不出现在 `JSON.stringify` 中（`defineProperty` 的 getter 也是）；展开（`{ ...o }`）时与 JS 相同地读取 getter 的值、复制方法。只有 getter 的属性（类或字面量）与 `readonly` 字段可以当作对象类型 / 接口的可写属性（TS 同样允许），经它写入只有 getter 的属性抛 `TypeError`（同 JS 严格模式），写 `readonly` 字段则照常修改 |
 | 展开对象的联合或可空值（`{ ...(c ? a : b) }`、`{ ...opt }`） | 结果是各成员展开的联合 | 结果是一个对象类型：只在部分成员上的属性按运行时是否存在读取（不在时为 `undefined`），可能缺少的属性读到 `undefined` 时保留前面同名属性的值；对象类型不记录可选属性是否存在，所以 `"p" in 结果` 对这类属性总为真，属性的顺序按类型而不是按运行时的对象 |
 | 展开属性未知的值（`{ ...o }`，`o` 为 `object` / `unknown` / `any`，可含 `{}`、`null`、`undefined`） | 复制运行时的自有可枚举属性；结果类型不含这些属性，后写的同名属性不检查类型 | 同样在运行时复制（design.md 11.17，`TSL-P2005` 警告）：类声明的字段、对象字面量的 getter（读出值）与方法、动态区里可枚举的属性、字典的键；写入新对象时，新对象类型声明的字段按字段类型检查，不符抛 `TypeError`（TS 不检查，结果可能与声明类型不符），其余进入新对象的动态区，经带有这些属性的类型读取（隐式开放）；展开之后再写的同名属性优先。数组、字符串不复制任何属性。动态区里的属性 `JSON.stringify`、`console.log`、`Object.keys` 看不到（E5 未完成） |
 | 展开到有期望类型的对象字面量（`f({ ...props })`，参数类型没有 `props` 的某些属性） | 多出的属性照样复制到新对象（类型上看不见） | 不复制期望类型没有的属性（类型上本就读不到；`JSON.stringify` 等看不到它们） |
@@ -337,7 +340,7 @@
 ## 5. 工具与环境
 
 - 不使用 tsc 与 Node.js；类型检查、诊断由 ts-lite 自己完成，错误码为 `TSLxxxx`（不是 tsc 的 `TSxxxx`）。
-- `tsl check --tsconfig` / `tsl run --tsconfig` 读 tsconfig 的 `extends`、`files`、`compilerOptions.baseUrl` / `paths` / `jsxImportSource` / `skipLibCheck`，其余选项忽略（按 `--strict` 处理）。`skipLibCheck` 只作用于 `tsl check`（不报告声明文件里的错误）；`tsl run` 仍报告并拒绝运行。相对导入的 `.json` 文件即模块（同 `resolveJsonModule`）。
+- `tsl check` / `run` / `build` / `bindgen` 的 `--tsconfig` 读 tsconfig 的 `extends`、`files`、`compilerOptions.baseUrl` / `paths` / `jsxImportSource` / `skipLibCheck`，其余选项忽略（按 `--strict` 处理）。`skipLibCheck` 只作用于 `tsl check`（不报告声明文件里的错误）；`tsl run` 仍报告并拒绝运行。相对导入的 `.json` 文件即模块（同 `resolveJsonModule`）。
 - 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
 - `any` 与对象的动态区走动态路径（design.md 11.17），每处给出 `TSL-P2xxx` 警告；`bind` / `call` / `apply` 等其余动态特性不提供（design.md 11.14），反射用 `reflect` 模块。字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。
 - 标准库（内置核心模块 + 可选 `tsl-std-*` crate）采用强类型接口与显式方法重载（没有 `any`）：例如 `crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。

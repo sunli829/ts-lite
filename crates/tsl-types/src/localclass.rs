@@ -11,7 +11,10 @@
 //! The values are copied, so a captured variable must not be reassigned
 //! (checked: such variables are rejected).
 
-use tsl_diagnostics::Span;
+use tsl_diagnostics::{
+    names::{captured_field, MemberName},
+    Span,
+};
 use tsl_hir::{self as hir, ExprKind, GlobalId, Place, Ty};
 use tsl_syntax::ast;
 
@@ -31,10 +34,6 @@ pub(crate) struct ClassCapture {
     pub elem_ty: Ty,
 }
 
-pub(crate) fn capture_field(name: &str) -> String {
-    format!("{name}#cap")
-}
-
 pub(crate) fn capture_set_field(name: &str) -> String {
     format!("{name}#capset")
 }
@@ -43,14 +42,14 @@ impl Checker<'_> {
     /// The hidden fields of class `idx` (see the module documentation):
     /// those of `captures` (variables of enclosing functions, found by the
     /// parser) that are not inherited.
-    pub(crate) fn capture_fields(
+    pub(crate) fn captured_fields(
         &self,
         captures: &[String],
         inherited: &[crate::class::FieldInfo],
     ) -> Vec<String> {
         captures
             .iter()
-            .map(|n| capture_field(n))
+            .map(|n| captured_field(n))
             .filter(|f| !inherited.iter().any(|g| &g.name == f))
             .collect()
     }
@@ -66,7 +65,7 @@ impl Checker<'_> {
         self.resolve_class(class);
         let mut bound = Vec::new();
         for name in &decl.captures {
-            let field = capture_field(name);
+            let field = captured_field(name);
             let Some((fi, f)) = self.classes[class].field(&field) else {
                 continue;
             };
@@ -184,11 +183,11 @@ impl Checker<'_> {
 
     /// Whether the instance field initializers of `class` are checked when
     /// its declaration is reached (it captures variables).
-    pub(crate) fn has_capture_fields(&self, class: usize) -> bool {
+    pub(crate) fn has_captured_fields(&self, class: usize) -> bool {
         let c = &self.classes[class];
         c.fields
             .iter()
-            .any(|f| f.owner == class && f.name.ends_with("#cap"))
+            .any(|f| f.owner == class && f.name.is_captured())
     }
 
     /// Whether `name` is a variable of the function enclosing the local
@@ -197,7 +196,7 @@ impl Checker<'_> {
         let Some(class) = ctx.this_class else {
             return false;
         };
-        let Some((fi, f)) = self.classes[class].field(&capture_field(name)) else {
+        let Some((fi, f)) = self.classes[class].field(&captured_field(name)) else {
             return false;
         };
         self.class_captures
@@ -214,7 +213,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<ast::Expr> {
         let class = ctx.this_class?;
-        let field = capture_field(name);
+        let field = captured_field(name);
         let (fi, f) = self.classes[class].field(&field)?;
         let cap = self
             .class_captures
@@ -255,7 +254,7 @@ impl Checker<'_> {
         name: &str,
     ) -> Option<(String, String, Ty)> {
         let class = ctx.this_class?;
-        let field = capture_field(name);
+        let field = captured_field(name);
         let (fi, f) = self.classes[class].field(&field)?;
         let cap = self
             .class_captures

@@ -169,20 +169,7 @@ impl Shared {
 /// of an exact class (created by `NewObject` and propagated through single-def
 /// `Copy` chains).
 fn exact_classes(f: &Function) -> HashMap<Var, u32> {
-    let mut defs = vec![0u32; f.vars.len()];
-    for &p in &f.params {
-        defs[p.0 as usize] += 1;
-    }
-    for block in &f.blocks {
-        if let Some((_, catch)) = block.handler {
-            defs[catch.0 as usize] += 1;
-        }
-        for inst in &block.insts {
-            if let Some(d) = inst.def() {
-                defs[d.0 as usize] += 1;
-            }
-        }
-    }
+    let defs = crate::cfg::def_counts(f);
     let mut known: HashMap<Var, u32> = HashMap::default();
     let mut copies: Vec<(Var, Var)> = Vec::new();
     for block in &f.blocks {

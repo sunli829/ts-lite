@@ -4,13 +4,14 @@
 //! `Point { x: 1 }`, `Map(1) { 'a' => 1 }`, long arrays grouped in columns.
 
 use tsl_bytecode::Program;
+use tsl_diagnostics::names::{is_hidden_field, MemberName};
 use tsl_mir::{ClassKind, ElemKind, TypedArrayKind};
 use tsl_runtime::{
-    array_get, array_len, array_prim, dict_get, is_nullish, num, str_ref, Heap, Raw, StrBuilder,
-    Units, ValueKind, PRIM_REF,
+    array_get, array_len, array_prim, dict_get, is_nullish, num, str_ref, DynProp, Heap, Raw,
+    StrBuilder, Units, ValueKind, PRIM_REF,
 };
 
-use crate::field;
+use crate::fields::field;
 
 const DEPTH: usize = 2;
 const BREAK_LENGTH: usize = 80;
@@ -22,7 +23,13 @@ const MAX_ARRAY_LENGTH: usize = 100;
 enum Val {
     Prim(u8, Raw),
     Ref(Raw),
+    /// An accessor property: its getter and its setter (0: none). It is not
+    /// called.
+    Accessor(Raw, Raw),
 }
+
+/// Properties: name and value.
+type Props = Vec<(String, Val)>;
 
 pub(crate) struct Inspector<'a> {
     heap: &'a mut Heap,
@@ -153,16 +160,15 @@ impl<'a> Inspector<'a> {
     }
 
     fn class_of(&self, t: u32) -> Option<&'a tsl_bytecode::Class> {
-        let i = t.checked_sub(self.first_class)? as usize;
-        self.prog.classes.get(i)
+        self.prog.class_of_type(t, self.first_class)
     }
 
     /// The fields of a class instance: name and value (private and hidden
     /// fields skipped).
-    unsafe fn class_fields(&self, raw: Raw, class: &tsl_bytecode::Class) -> Vec<(String, Val)> {
+    unsafe fn class_fields(&self, raw: Raw, class: &tsl_bytecode::Class) -> Props {
         let mut out = Vec::new();
         for (name, off, elem, _) in &class.fields {
-            if tsl_bytecode::is_hidden_field(name) {
+            if is_hidden_field(name) {
                 continue;
             }
             let off = *off as u16;
@@ -183,12 +189,110 @@ impl<'a> Inspector<'a> {
         out
     }
 
+    /// The accessor properties of an object literal of `class` (fields
+    /// `get#x#fn` and `set#x#fn`).
+    unsafe fn literal_accessors(&self, raw: Raw, class: &tsl_bytecode::Class) -> Props {
+        let mut out = Props::new();
+        for (field, off, ..) in &class.fields {
+            let Some(name) = field.method_of() else {
+                continue;
+            };
+            // SAFETY: the class layout has this field, a function.
+            let f = unsafe { tsl_runtime::read_ref_field(raw, *off as u16) };
+            let (name, get, set) = match (name.getter_of(), name.setter_of()) {
+                (Some(n), _) => (n, f, 0),
+                (_, Some(n)) => (n, 0, f),
+                _ => continue,
+            };
+            match out.iter_mut().find(|(n, _)| n == name) {
+                Some((_, Val::Accessor(g, s))) => (*g, *s) = (*g | get, *s | set),
+                _ => out.push((name.to_string(), Val::Accessor(get, set))),
+            }
+        }
+        out
+    }
+
+    /// The enumerable properties of dynamic object `obj`.
+    unsafe fn dyn_props(&self, obj: Raw) -> Props {
+        // SAFETY: `obj` is a live dynamic object.
+        unsafe {
+            let slots = tsl_runtime::dyn_slots(obj);
+            let slot = |i: u32| array_get(slots, i as i64).unwrap_or(0);
+            let props = self.heap.dyn_props(obj, false).into_iter();
+            let value = |p| match p {
+                DynProp::Data(i) => Val::Ref(slot(i)),
+                DynProp::Accessor { get, set } => {
+                    Val::Accessor(get.map_or(0, slot), set.map_or(0, slot))
+                }
+            };
+            props.map(|(name, p)| (name, value(p))).collect()
+        }
+    }
+
+    /// The properties `raw` was given besides those of its class or its
+    /// elements (its dynamic area, design doc 11.17).
+    unsafe fn added_props(&self, raw: Raw) -> Props {
+        // SAFETY: `raw` is a live object; its area is a dynamic object.
+        unsafe {
+            self.heap
+                .ext_area(raw)
+                .map_or_else(Props::new, |area| self.dyn_props(area))
+        }
+    }
+
+    /// The entries of dictionary `raw`.
+    unsafe fn dict_props(&mut self, raw: Raw) -> Props {
+        // SAFETY: `raw` is a live dictionary.
+        unsafe {
+            let keys = self.heap.dict_keys(raw);
+            let prim = tsl_runtime::dict_value_prim(raw);
+            let entry = |i| {
+                let k = array_get(keys, i).unwrap_or(0);
+                let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
+                let v = if prim == PRIM_REF {
+                    Val::Ref(v)
+                } else {
+                    Val::Prim(prim, v)
+                };
+                (str_ref(k).into_owned(), v)
+            };
+            (0..array_len(keys) as i64).map(entry).collect()
+        }
+    }
+
+    /// The own properties of an instance of `class`.
+    unsafe fn instance_props(&self, raw: Raw, class: &tsl_bytecode::Class) -> Props {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let mut props = self.class_fields(raw, class);
+            if class.kind == ClassKind::ObjectLiteral {
+                props.extend(self.literal_accessors(raw, class));
+            }
+            props.extend(self.added_props(raw));
+            props
+        }
+    }
+
+    /// `key: value` for each property.
+    unsafe fn prop_texts(&mut self, props: Props, recurse: usize, out: &mut Vec<String>) {
+        for (k, v) in props {
+            let key = if is_identifier(&k) {
+                k
+            } else {
+                quote(StrBuilder::from(k.as_str()).units())
+            };
+            // SAFETY: the values were read from a live object.
+            let v = unsafe { self.value(v, recurse) };
+            out.push(format!("{key}: {v}"));
+        }
+    }
+
     /// A `bigint` (an instance of the prelude's `__bigint`: a sign and
     /// base-10^7 digits, least significant first) as `-123n`.
     unsafe fn bigint_text(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
         let text = |v: Val| match v {
             Val::Prim(k, r) => prim(k, r),
-            Val::Ref(_) => String::new(),
+            Val::Ref(_) | Val::Accessor(..) => String::new(),
         };
         // SAFETY: as for `class_fields`.
         let (sign, digits) = unsafe {
@@ -247,6 +351,9 @@ impl<'a> Inspector<'a> {
     unsafe fn value(&mut self, v: Val, recurse: usize) -> String {
         let raw = match v {
             Val::Prim(k, r) => return prim(k, r),
+            Val::Accessor(_, 0) => return "[Getter]".into(),
+            Val::Accessor(0, _) => return "[Setter]".into(),
+            Val::Accessor(..) => return "[Getter/Setter]".into(),
             Val::Ref(r) => r,
         };
         // SAFETY: values read from live objects are 0 or live.
@@ -305,12 +412,12 @@ impl<'a> Inspector<'a> {
             // What kind of object, its braces and its entries.
             enum Shape {
                 Array(Vec<Val>),
-                Props(Vec<(String, Val)>),
+                Props(Props),
                 Map(Vec<(Val, Val)>),
                 Set(Vec<Val>),
             }
             // `index`, `input` and `groups` of a regular expression match.
-            let mut extras: Vec<(String, Val)> = Vec::new();
+            let mut extras: Props = Vec::new();
             let (prefix, shape, constructor) = match kind {
                 ValueKind::Array => {
                     extras = self.match_extras(raw);
@@ -318,31 +425,9 @@ impl<'a> Inspector<'a> {
                 }
                 ValueKind::Object(t) => {
                     if self.heap.is_dyn(raw) {
-                        let shape = tsl_runtime::dyn_shape(raw);
-                        let slots = tsl_runtime::dyn_slots(raw);
-                        let keys: Vec<String> = self.heap.shapes().keys(shape).to_vec();
-                        let props = keys
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, k)| (k, Val::Ref(array_get(slots, i as i64).unwrap_or(0))))
-                            .collect();
-                        (String::new(), Shape::Props(props), "Object")
+                        (String::new(), Shape::Props(self.dyn_props(raw)), "Object")
                     } else if self.heap.is_dict(raw) {
-                        let keys = self.heap.dict_keys(raw);
-                        let vp = tsl_runtime::dict_value_prim(raw);
-                        let mut props = Vec::new();
-                        for i in 0..array_len(keys) as i64 {
-                            let k = array_get(keys, i).unwrap_or(0);
-                            let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
-                            let k = str_ref(k).into_owned();
-                            let v = if vp == PRIM_REF {
-                                Val::Ref(v)
-                            } else {
-                                Val::Prim(vp, v)
-                            };
-                            props.push((k, v));
-                        }
-                        (String::new(), Shape::Props(props), "Object")
+                        (String::new(), Shape::Props(self.dict_props(raw)), "Object")
                     } else if let Some(class) = self.class_of(t) {
                         let name = display_name(&class.name);
                         if self.is_error(class) {
@@ -408,11 +493,11 @@ impl<'a> Inspector<'a> {
                             // An object literal's layout.
                             (
                                 String::new(),
-                                Shape::Props(self.class_fields(raw, class)),
+                                Shape::Props(self.instance_props(raw, class)),
                                 "Object",
                             )
                         } else {
-                            let props = self.class_fields(raw, class);
+                            let props = self.instance_props(raw, class);
                             (format!("{name} "), Shape::Props(props), name)
                         }
                     } else {
@@ -420,6 +505,11 @@ impl<'a> Inspector<'a> {
                     }
                 }
                 _ => unreachable!("an array or object"),
+            };
+            // (Those of an object with its own properties are there already.)
+            let added = match &shape {
+                Shape::Props(_) => Props::new(),
+                _ => self.added_props(raw),
             };
             let len = match &shape {
                 Shape::Array(v) => v.len() + extras.len(),
@@ -433,7 +523,7 @@ impl<'a> Inspector<'a> {
                 Shape::Map(_) => (format!("Map({len}) {{"), "}"),
                 Shape::Set(_) => (format!("Set({len}) {{"), "}"),
             };
-            if len == 0 {
+            if len + added.len() == 0 {
                 return format!("{open}{close}");
             }
             if recurse > DEPTH {
@@ -460,7 +550,7 @@ impl<'a> Inspector<'a> {
                             if more > 1 { "s" } else { "" }
                         ));
                     }
-                    if extras.is_empty() {
+                    if extras.is_empty() && added.is_empty() {
                         values_for_grouping = Some(items);
                     }
                     for (k, v) in std::mem::take(&mut extras) {
@@ -471,17 +561,7 @@ impl<'a> Inspector<'a> {
                         output.push(format!("{k}: {text}"));
                     }
                 }
-                Shape::Props(props) => {
-                    for (k, v) in props {
-                        let key = if is_identifier(&k) {
-                            k
-                        } else {
-                            quote(StrBuilder::from(k.as_str()).units())
-                        };
-                        let v = self.value(v, recurse + 1);
-                        output.push(format!("{key}: {v}"));
-                    }
-                }
+                Shape::Props(props) => self.prop_texts(props, recurse + 1, &mut output),
                 Shape::Map(entries) => {
                     for (k, v) in entries {
                         let k = self.value(k, recurse + 1);
@@ -495,6 +575,7 @@ impl<'a> Inspector<'a> {
                     }
                 }
             }
+            self.prop_texts(added, recurse + 1, &mut output);
             self.indentation -= 2;
             self.seen.pop();
             let entries = output.len();
@@ -509,7 +590,7 @@ impl<'a> Inspector<'a> {
 
     /// `index`, `input` and `groups` of a regular expression match array
     /// (from its extra `__MatchInfo`, C6b), when it has an index.
-    unsafe fn match_extras(&self, raw: Raw) -> Vec<(String, Val)> {
+    unsafe fn match_extras(&self, raw: Raw) -> Props {
         // SAFETY: `raw` is a live array; its extra is 0 or a live object.
         unsafe {
             let info = self.heap.array_extra(raw);
@@ -738,6 +819,7 @@ impl<'a> Inspector<'a> {
     unsafe fn scalar(&self, v: Val) -> Option<(bool, f64)> {
         let (k, raw) = match v {
             Val::Prim(k, r) => (k, r),
+            Val::Accessor(..) => return None,
             // SAFETY: values read from live objects are 0 or live.
             Val::Ref(r) => match unsafe { self.heap.kind_of(r) } {
                 ValueKind::Prim(k) => (k, unsafe { field::<u64>(r, 8) }),
@@ -784,40 +866,19 @@ impl<'a> Inspector<'a> {
         }
     }
 
-    /// The class name (empty for dynamic objects and dictionaries) and own
-    /// properties of an object.
-    unsafe fn obj_props(&mut self, raw: Raw, t: u32) -> Option<(String, Vec<(String, Val)>)> {
+    /// The kind of class (`ObjectLiteral` for dynamic objects and
+    /// dictionaries) and the own properties of an object.
+    unsafe fn obj_props(&mut self, raw: Raw, t: u32) -> Option<(ClassKind, Props)> {
         // SAFETY: `raw` is a live object of type `t`.
         unsafe {
             if self.heap.is_dyn(raw) {
-                let shape = tsl_runtime::dyn_shape(raw);
-                let slots = tsl_runtime::dyn_slots(raw);
-                let keys: Vec<String> = self.heap.shapes().keys(shape).to_vec();
-                let props = keys
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, k)| (k, Val::Ref(array_get(slots, i as i64).unwrap_or(0))))
-                    .collect();
-                return Some((String::new(), props));
+                return Some((ClassKind::ObjectLiteral, self.dyn_props(raw)));
             }
             if self.heap.is_dict(raw) {
-                let keys = self.heap.dict_keys(raw);
-                let vp = tsl_runtime::dict_value_prim(raw);
-                let mut props = Vec::new();
-                for i in 0..array_len(keys) as i64 {
-                    let k = array_get(keys, i).unwrap_or(0);
-                    let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
-                    let v = if vp == PRIM_REF {
-                        Val::Ref(v)
-                    } else {
-                        Val::Prim(vp, v)
-                    };
-                    props.push((str_ref(k).into_owned(), v));
-                }
-                return Some((String::new(), props));
+                return Some((ClassKind::ObjectLiteral, self.dict_props(raw)));
             }
             let class = self.class_of(t)?;
-            Some((class.name.clone(), self.class_fields(raw, class)))
+            Some((class.kind, self.instance_props(raw, class)))
         }
     }
 
@@ -840,8 +901,12 @@ impl<'a> Inspector<'a> {
                 (Some(_), None) | (None, Some(_)) => return false,
                 (None, None) => {}
             }
-            let (Val::Ref(ra), Val::Ref(rb)) = (a, b) else {
-                return false;
+            let (ra, rb) = match (a, b) {
+                (Val::Ref(ra), Val::Ref(rb)) => (ra, rb),
+                // (Equal when they compute the same: getters are not
+                // called.)
+                (Val::Accessor(ga, _), Val::Accessor(gb, _)) => return ga == gb,
+                _ => return false,
             };
             if ra == rb {
                 return true;
@@ -882,26 +947,20 @@ impl<'a> Inspector<'a> {
             else {
                 return false;
             };
-            let kind_of = |n: &str| {
-                if n.starts_with("Map<") {
-                    "Map"
-                } else if n.starts_with("Set<") {
-                    "Set"
-                } else if n == "RegExp" {
-                    "RegExp"
-                } else {
-                    ""
-                }
+            // (Objects of any other two kinds are equal by their properties.)
+            let special = |k| match k {
+                ClassKind::Map | ClassKind::Set | ClassKind::RegExp => Some(k),
+                _ => None,
             };
-            let (sa, sb) = (kind_of(&na), kind_of(&nb));
-            if sa != sb {
+            let kind = special(na);
+            if kind != special(nb) {
                 return false;
             }
             let field = |p: &[(String, Val)], name: &str| {
                 p.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
             };
-            match sa {
-                "RegExp" => {
+            match kind {
+                Some(ClassKind::RegExp) => {
                     for f in ["source", "flags"] {
                         match (field(&pa, f), field(&pb, f)) {
                             (Some(x), Some(y)) if self.deep_eq(x, y, true, depth + 1) => {}
@@ -910,8 +969,8 @@ impl<'a> Inspector<'a> {
                     }
                     true
                 }
-                "Map" | "Set" => {
-                    let (ea, eb) = if sa == "Set" {
+                Some(kind) => {
+                    let (ea, eb) = if kind == ClassKind::Set {
                         let m = |p: &[(String, Val)]| match field(p, "map") {
                             Some(Val::Ref(m)) => m,
                             _ => 0,
@@ -927,7 +986,8 @@ impl<'a> Inspector<'a> {
                         let mut found = false;
                         for (k2, v2) in &eb {
                             if self.same_key(k, *k2)
-                                && (sa == "Set" || self.deep_eq(v, *v2, strict, depth + 1))
+                                && (kind == ClassKind::Set
+                                    || self.deep_eq(v, *v2, strict, depth + 1))
                             {
                                 found = true;
                                 break;
@@ -939,7 +999,7 @@ impl<'a> Inspector<'a> {
                     }
                     true
                 }
-                _ => {
+                None => {
                     if pa.len() != pb.len() {
                         return false;
                     }
@@ -983,7 +1043,8 @@ impl<'a> Inspector<'a> {
     }
 
     /// An error: its stack (or `Name: message` before it is thrown), then
-    /// its `cause` when it has one (`{ [cause]: ... }`, as node prints it).
+    /// its own properties and its `cause`, when it has some
+    /// (`{ code: 1, [cause]: ... }`, on several lines).
     unsafe fn error_text(
         &mut self,
         raw: Raw,
@@ -992,14 +1053,29 @@ impl<'a> Inspector<'a> {
     ) -> String {
         // SAFETY: `raw` is a live instance of `class`.
         unsafe {
-            let text = self.error_head(raw, class);
-            let cause = match self.field_named(raw, class, "cause") {
-                Some(Val::Ref(c)) if self.heap.kind_of(c) == ValueKind::Undefined => None,
-                other => other,
-            };
-            let Some(cause) = cause else { return text };
-            let inner = self.value(cause, recurse + 1).replace('\n', "\n  ");
-            format!("{text} {{\n  [cause]: {inner}\n}}")
+            let indent = format!("\n{}", " ".repeat(self.indentation));
+            let head = self.error_head(raw, class).replace('\n', &indent);
+            let mut props = self.instance_props(raw, class);
+            // (Those of `Error` itself are in the head.)
+            let cause = props.iter().position(|(n, _)| n == "cause");
+            let cause = cause.map(|i| props.remove(i).1);
+            props.retain(|(n, _)| !matches!(n.as_str(), "name" | "message" | "stack"));
+            let mut inner = Vec::new();
+            self.seen.push(raw);
+            self.indentation += 2;
+            self.prop_texts(props, recurse + 1, &mut inner);
+            match cause {
+                Some(Val::Ref(c)) if self.heap.kind_of(c) == ValueKind::Undefined => {}
+                Some(c) => inner.push(format!("[cause]: {}", self.value(c, recurse + 1))),
+                None => {}
+            }
+            self.indentation -= 2;
+            self.seen.pop();
+            if inner.is_empty() {
+                return head;
+            }
+            let inner = inner.join(&format!(",{indent}  "));
+            format!("{head} {{{indent}  {inner}{indent}}}")
         }
     }
 
@@ -1141,7 +1217,7 @@ impl<'a> Inspector<'a> {
         match v {
             // SAFETY: a value read from a live array.
             Val::Ref(r) => matches!(unsafe { self.heap.kind_of(r) }, ValueKind::Prim(k) if k != 5),
-            Val::Prim(..) => false,
+            Val::Prim(..) | Val::Accessor(..) => false,
         }
     }
 }

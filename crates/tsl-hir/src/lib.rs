@@ -1389,6 +1389,19 @@ pub const fn fnv1a(s: &str, mut h: u64) -> u64 {
     h
 }
 
+/// [`fnv1a`] of all `files`, in order.
+pub const fn hash_files(files: &[&str], mut h: u64) -> u64 {
+    let mut i = 0;
+    while i < files.len() {
+        h = fnv1a(files[i], h);
+        i += 1;
+    }
+    h
+}
+
 /// Fingerprint of this crate's definitions that compiled programs store
-/// (`Intrinsic` and friends): changes whenever this file does.
-pub const SCHEMA_HASH: u64 = fnv1a(include_str!("lib.rs"), 0xcbf2_9ce4_8422_2325);
+/// (`Intrinsic` and friends): changes whenever their files do.
+pub const SCHEMA_HASH: u64 = hash_files(
+    &[include_str!("lib.rs"), include_str!("ty.rs")],
+    0xcbf2_9ce4_8422_2325,
+);

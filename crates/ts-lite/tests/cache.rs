@@ -1,9 +1,12 @@
 //! `Vm::load_cached`: a compiled module kept on disk, used until something
 //! it was compiled from changes.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
-use ts_lite::{FileModules, HostModule, Project, Vm};
+use ts_lite::{FileModules, HostModule, Input, Inputs, Project, Vm};
 
 struct Run {
     app: &'static str,
@@ -108,5 +111,51 @@ fn used_until_something_changes() {
     }
     assert_eq!(load(&dir, &source), of(false, "app"));
     assert_eq!(load(&dir, &source), of(true, "app"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The embedder's own list of what a compilation read is filled too.
+#[test]
+fn fills_the_embedders_inputs() {
+    let dir = std::env::temp_dir().join(format!("tsl-cache-inputs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = "export const a = 1;";
+    std::fs::write(dir.join("a.ts"), a).unwrap();
+    let app = dir.join("app.ts").to_string_lossy().replace('\\', "/");
+    let list = Arc::new(Mutex::new(Vec::new()));
+    let mut vm = Vm::new();
+    vm.set_project(Project {
+        inputs: Inputs(Some(list.clone())),
+        ..Default::default()
+    });
+    let source = "import { a } from \"./a\"; export function run(): number { return a; }";
+    let hit = vm.load_cached(&app, source, &dir.join("cache"), "");
+    assert!(!hit.unwrap());
+    let read = list.lock().unwrap();
+    let is_a = |i: &Input| matches!(i, Input::Read(p, t) if p.ends_with("a.ts") && t == a);
+    assert!(read.iter().any(is_a), "{read:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A module compiled while it could import a host module is not used once
+/// it may not.
+#[test]
+fn checks_who_may_import_a_host_module() {
+    let dir = std::env::temp_dir().join(format!("tsl-cache-private-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let load = |importers: Option<&str>| {
+        let mut module = HostModule::new("host:x").func("x", || 1.0);
+        if let Some(name) = importers {
+            module = module.private_to([name]);
+        }
+        let mut vm = Vm::new();
+        vm.register_module(module).unwrap();
+        let source = "import { x } from \"host:x\"; export function run(): number { return x(); }";
+        vm.load_cached("app.ts", source, &dir, "")
+    };
+    assert!(!load(None).unwrap());
+    assert!(load(None).unwrap());
+    assert!(load(Some("other")).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }

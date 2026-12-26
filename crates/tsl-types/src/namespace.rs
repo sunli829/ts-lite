@@ -10,7 +10,7 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir as hir;
 use tsl_syntax::ast;
 
-use crate::{Binding, Checker, FnCtx, FuncId, FuncSource};
+use crate::{hir_build::error_expr, Binding, Checker, FnCtx, FuncId, FuncSource};
 
 /// The namespace of a qualified declaration name (`"A.B"` for `"A.B.f"`
 /// or `"A.B.Box<A.T>"`).
@@ -54,7 +54,7 @@ fn prelude_scoped(ns: String) -> String {
 }
 
 /// The name span of a declaration item.
-fn item_name_span(item: &ast::Item) -> Option<tsl_diagnostics::Span> {
+pub(crate) fn item_name_span(item: &ast::Item) -> Option<tsl_diagnostics::Span> {
     match item {
         ast::Item::Function(f) => Some(f.name.span),
         ast::Item::Class(c) => Some(c.name.span),
@@ -67,8 +67,6 @@ fn item_name_span(item: &ast::Item) -> Option<tsl_diagnostics::Span> {
 }
 
 impl Checker<'_> {
-    /// Looks `name` up in the module scope, from the current namespace
-    /// outwards.
     /// What module `target` re-exports as `name` (`export { name } from`,
     /// `export * from`), followed through further re-exports: for names
     /// looked up before the re-exports are linked (types referring to
@@ -120,6 +118,8 @@ impl Checker<'_> {
         b
     }
 
+    /// Looks `name` up in the module scope, from the current namespace
+    /// outwards.
     pub(crate) fn module_get(&self, name: &str) -> Option<Binding> {
         // The compiler's own references to the prelude (`prelude_ident`).
         if let Some(rest) = name.strip_prefix(PRELUDE_REF) {
@@ -354,7 +354,7 @@ impl Checker<'_> {
                 format!("namespace `{ns}` has only types and cannot be used as a value"),
                 span,
             );
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         }
         let prefix = format!("{ns}.");
         let members: Vec<String> = self
@@ -750,9 +750,4 @@ impl Checker<'_> {
         };
         Some(ast::Expr { kind, span: e.span })
     }
-}
-
-/// [`item_name_span`], for other modules of the crate.
-pub(crate) fn item_name_span_pub(item: &ast::Item) -> Option<tsl_diagnostics::Span> {
-    item_name_span(item)
 }

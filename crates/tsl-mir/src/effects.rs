@@ -59,6 +59,23 @@ impl Inst {
         self.effects_by(|v| f.vars[v.0 as usize].is_ref())
     }
 
+    /// The array and the index of an array access that, once it is done,
+    /// proves that the index is one of the array. (A checked read out of
+    /// range only does when it throws; a checked write past the end appends.)
+    pub fn valid_index(&self) -> Option<(Var, Var)> {
+        match *self {
+            Inst::ArrayGet {
+                array,
+                index,
+                elem,
+                checked,
+                ..
+            } if !checked || !elem.holds_undefined() => Some((array, index)),
+            Inst::ArraySet { array, index, .. } => Some((array, index)),
+            _ => None,
+        }
+    }
+
     /// Whether this instruction may run code of the program or the host.
     pub fn may_call(&self) -> bool {
         self.effects_by(|_| true).calls

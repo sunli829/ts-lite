@@ -137,7 +137,7 @@ impl Desugar {
         for c in children {
             match c {
                 JsxChild::Text { raw, span } => {
-                    if let Some(text) = crate::jsx_text(&raw) {
+                    if let Some(text) = jsx_text(&raw) {
                         items.push(Expr {
                             kind: ExprKind::Str(text),
                             span,
@@ -174,4 +174,82 @@ impl VisitMut for Desugar {
             }
         }
     }
+}
+
+/// JSX text as React and Solid render it (Babel's algorithm): ASCII spaces
+/// and tabs trimmed around line breaks except at the text's ends, lines of
+/// only ASCII spaces/tabs dropped, the rest joined with a space; entities
+/// decoded. Non-ASCII whitespace is preserved. One line keeps its spaces.
+/// `None` when nothing is left.
+pub fn jsx_text(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.split(['\n', '\r']).collect();
+    let last_non_empty = lines
+        .iter()
+        .rposition(|l| l.contains(|c| c != ' ' && c != '\t'))
+        .unwrap_or(0);
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.replace('\t', " ");
+        let mut t: &str = &line;
+        if i != 0 {
+            t = t.trim_start_matches(' ');
+        }
+        if i != lines.len() - 1 {
+            t = t.trim_end_matches(' ');
+        }
+        if t.is_empty() {
+            continue;
+        }
+        out.push_str(t);
+        if i != last_non_empty {
+            out.push(' ');
+        }
+    }
+    (!out.is_empty()).then(|| decode_entities(&out))
+}
+
+/// `&amp;`, `&lt;`, `&#123;`, `&#x7b;` ... in JSX text.
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // Search the bytes: byte 12 may fall inside a character.
+        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }

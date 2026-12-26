@@ -21,6 +21,13 @@ pub trait VisitMut {
     fn visit_class(&mut self, c: &mut ClassDecl) {
         walk_class(self, c);
     }
+    fn visit_ctor(&mut self, c: &mut CtorDecl) {
+        walk_ctor(self, c);
+    }
+    /// (Its decorators are visited before: they are not in its scope.)
+    fn visit_method(&mut self, m: &mut MethodDecl) {
+        walk_method(self, m);
+    }
     fn visit_param(&mut self, p: &mut Param) {
         walk_param(self, p);
     }
@@ -29,6 +36,9 @@ pub trait VisitMut {
     }
     fn visit_stmt(&mut self, s: &mut Stmt) {
         walk_stmt(self, s);
+    }
+    fn visit_catch(&mut self, c: &mut CatchClause) {
+        walk_catch(self, c);
     }
     fn visit_pattern(&mut self, p: &mut Pattern) {
         walk_pattern(self, p);
@@ -80,24 +90,32 @@ pub fn walk_class<V: VisitMut + ?Sized>(v: &mut V, c: &mut ClassDecl) {
         }
     }
     if let Some(ctor) = &mut c.ctor {
-        for p in &mut ctor.params {
-            v.visit_param(&mut p.param);
-        }
-        v.visit_block(&mut ctor.body);
+        v.visit_ctor(ctor);
     }
     for m in &mut c.methods {
         for d in &mut m.decorators {
             v.visit_expr(d);
         }
-        for p in &mut m.params {
-            v.visit_param(p);
-        }
-        if let Some(body) = &mut m.body {
-            v.visit_block(body);
-        }
+        v.visit_method(m);
     }
     for (_, b) in &mut c.static_blocks {
         v.visit_block(b);
+    }
+}
+
+pub fn walk_ctor<V: VisitMut + ?Sized>(v: &mut V, c: &mut CtorDecl) {
+    for p in &mut c.params {
+        v.visit_param(&mut p.param);
+    }
+    v.visit_block(&mut c.body);
+}
+
+pub fn walk_method<V: VisitMut + ?Sized>(v: &mut V, m: &mut MethodDecl) {
+    for p in &mut m.params {
+        v.visit_param(p);
+    }
+    if let Some(body) = &mut m.body {
+        v.visit_block(body);
     }
 }
 
@@ -167,7 +185,7 @@ pub fn walk_stmt<V: VisitMut + ?Sized>(v: &mut V, s: &mut Stmt) {
         } => {
             v.visit_block(body);
             if let Some(c) = catch {
-                v.visit_block(&mut c.body);
+                v.visit_catch(c);
             }
             if let Some(f) = finally {
                 v.visit_block(f);
@@ -204,6 +222,10 @@ pub fn walk_stmt<V: VisitMut + ?Sized>(v: &mut V, s: &mut Stmt) {
         | StmtKind::LocalType { .. }
         | StmtKind::Empty => {}
     }
+}
+
+pub fn walk_catch<V: VisitMut + ?Sized>(v: &mut V, c: &mut CatchClause) {
+    v.visit_block(&mut c.body);
 }
 
 pub fn walk_pattern<V: VisitMut + ?Sized>(v: &mut V, p: &mut Pattern) {

@@ -6,6 +6,7 @@
 use tsl_diagnostics::{
     codes,
     map::{HashMap, HashSet},
+    names::{getter, method_field},
     Diagnostic, Span,
 };
 use tsl_hir::{self as hir, ExprKind, FuncId, Lit, Ty, TyKind};
@@ -13,6 +14,7 @@ use tsl_syntax::ast;
 
 use crate::{
     class::{ClassInfo, ResolveState},
+    hir_build::error_expr,
     iface::IfaceInfo,
     Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource,
 };
@@ -202,6 +204,14 @@ impl Checker<'_> {
     /// infinite generic instantiation recursion (`TSL2023`).
     pub(crate) const MAX_INST_DEPTH: u32 = 64;
 
+    /// Runs `f` with instances nested `depth` deep.
+    pub(crate) fn at_inst_depth<R>(&mut self, depth: u32, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.inst_depth, depth);
+        let r = f(self);
+        self.inst_depth = outer;
+        r
+    }
+
     pub(crate) fn check_inst_depth(&mut self, template_name: &str, span: Span) -> bool {
         if self.inst_depth >= Self::MAX_INST_DEPTH {
             self.diags.push(
@@ -252,16 +262,16 @@ impl Checker<'_> {
             this.type_arguments(&decl.type_params, &args, &decl.name.name, span)
         })?;
         let next_depth = self.inst_depth + 1;
-        let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
-        let (params, ret, pred) = self.with_ns(decl_ns, |this| {
-            this.with_type_env(&env, |this| {
-                let params: Vec<Ty> = this.param_list_types(&decl.params);
-                let ret = decl.ret.as_ref().map(|t| this.resolve_type(t));
-                let pred = this.resolve_predicate(&decl.params, decl.ret.as_ref());
-                (params, ret, pred)
+        let (params, ret, pred) = self.at_inst_depth(next_depth, |this| {
+            this.with_ns(decl_ns, |this| {
+                this.with_type_env(&env, |this| {
+                    let params: Vec<Ty> = this.param_list_types(&decl.params);
+                    let ret = decl.ret.as_ref().map(|t| this.resolve_type(t));
+                    let pred = this.resolve_predicate(&decl.params, decl.ret.as_ref());
+                    (params, ret, pred)
+                })
             })
         });
-        self.inst_depth = prev_depth;
         let id = FuncId(self.funcs.len() as u32);
         if let Some(p) = pred {
             self.predicates.insert(id, p);
@@ -677,6 +687,10 @@ impl Checker<'_> {
                     let t = self.with_ns(sig.ns.clone(), |this| {
                         this.with_type_env(&sig.outer, |this| this.resolve_type(te))
                     });
+                    let t = match sig.params.get(i + offset) {
+                        Some(p) if !p.rest => self.maybe_undefined(ctx, p, t, a, None).unwrap_or(t),
+                        _ => t,
+                    };
                     self.check_expr_coerce(ctx, a, t)
                 }
                 Some(te) if !fixed.is_empty() && !mentions_unbound(te, &vars, &fixed) => {
@@ -1335,13 +1349,10 @@ impl Checker<'_> {
             ns: self.item_ns(item),
         };
         let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         };
         let Some(func) = self.instantiate_fn(template, tys, span) else {
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return crate::expr::error_expr(span);
+            return self.failed_call(ctx, args, span);
         };
         if self.funcs[func.0 as usize].ret.is_none() {
             self.ensure_checked(func, Some(span));
@@ -1415,14 +1426,14 @@ impl Checker<'_> {
                                 decl.name.name
                             )),
                         );
-                        return crate::expr::error_expr(span);
+                        return error_expr(span);
                     }
                 }
             }
             tys
         };
         let Some(func) = self.instantiate_fn(template, tys, span) else {
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         };
         if self.funcs[func.0 as usize].ret.is_none() {
             self.ensure_checked(func, Some(span));
@@ -1963,18 +1974,17 @@ impl Checker<'_> {
             type_args: env,
             template: Some(template),
             generic_methods: Vec::new(),
-            generic_slots: Vec::new(),
-            filler_slots: Vec::new(),
+            late_slots: Vec::new(),
             operators: Vec::new(),
         });
         self.class_instances.insert((template, args), idx);
         let next_depth = self.inst_depth + 1;
         self.class_inst_depth.insert(idx, next_depth);
-        let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
-        self.resolve_class(idx);
-        self.check_class_initializers(idx);
-        self.check_class_implements(idx);
-        self.inst_depth = prev_depth;
+        self.at_inst_depth(next_depth, |this| {
+            this.resolve_class(idx);
+            this.check_class_initializers(idx);
+            this.check_class_implements(idx);
+        });
         Some(idx)
     }
 
@@ -2143,10 +2153,7 @@ impl Checker<'_> {
             index_ty: None,
         });
         self.iface_instances.insert((template, args), ty);
-        let next_depth = self.inst_depth + 1;
-        let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
-        self.resolve_interface(idx);
-        self.inst_depth = prev_depth;
+        self.at_inst_depth(self.inst_depth + 1, |this| this.resolve_interface(idx));
         Some(ty)
     }
 
@@ -2208,12 +2215,11 @@ impl Checker<'_> {
         }
         let env = self.type_arguments(type_params, &args, &name.name, span)?;
         self.resolving_generic_aliases.push(key);
-        let next_depth = self.inst_depth + 1;
-        let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
-        let t = self.with_ns(decl_ns, |this| {
-            this.with_type_env(&env, |this| this.resolve_type(ty))
+        let t = self.at_inst_depth(self.inst_depth + 1, |this| {
+            this.with_ns(decl_ns, |this| {
+                this.with_type_env(&env, |this| this.resolve_type(ty))
+            })
         });
-        self.inst_depth = prev_depth;
         self.resolving_generic_aliases.pop();
         let t = match self.recursive_generic_unions.get(&(item, args.clone())) {
             Some(_) if t == Ty::Error => t,
@@ -2433,9 +2439,6 @@ fn mentions_unbound(
     }
 }
 
-/// Whether a constraint has a tuple type (at the top or as a member of a
-/// union): a type parameter with it is inferred as a tuple from an array
-/// literal.
 /// Whether type expression `te` has a tuple type in it (`[string, V][]`).
 fn deep_tuple(te: &ast::TypeExpr) -> bool {
     match te {
@@ -2462,6 +2465,9 @@ fn tuple_len(te: &ast::TypeExpr) -> Option<usize> {
     }
 }
 
+/// Whether a constraint has a tuple type (at the top or as a member of a
+/// union): a type parameter with it is inferred as a tuple from an array
+/// literal.
 fn has_tuple(te: &ast::TypeExpr) -> bool {
     match te {
         ast::TypeExpr::Tuple(..) => true,
@@ -2498,8 +2504,8 @@ fn recursive_shape(ty: &ast::TypeExpr) -> bool {
 /// field, or the result of its getter (a getter method, see
 /// `accessor_names`, or an object literal's `get name() { ... }`).
 fn prop_read_type(m: &crate::iface::Members, name: &str) -> Option<Ty> {
-    let g = crate::accessor::getter(name);
-    let lit_getter = format!("get#{name}#fn");
+    let g = getter(name);
+    let lit_getter = method_field(&getter(name));
     m.fields
         .iter()
         .find(|f| f.0 == name)

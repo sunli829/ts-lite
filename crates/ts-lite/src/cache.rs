@@ -5,13 +5,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tsl_driver::{Input, Inputs};
-
-use crate::{CompiledModule, LoadTimings, Result, Vm};
+use crate::{CompiledModule, Input, Inputs, LoadTimings, Result, Vm};
 
 const MAGIC: &[u8; 8] = b"TSLCACH1";
 
-/// A 128-bit hash (FNV-1a) of what a cached module depends on.
+/// A 128-bit hash of what a cached module depends on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Hash(u128);
 
@@ -134,12 +132,16 @@ impl Vm {
             return self.load_compiled_inner(module, timings).map(|()| true);
         }
         let inputs = Arc::new(Mutex::new(Vec::new()));
-        self.project.inputs = Inputs(Some(inputs.clone()));
+        let given = std::mem::replace(&mut self.project.inputs, Inputs(Some(inputs.clone())));
         let compiled = self.compile(name, source);
-        self.project.inputs = Inputs::default();
+        self.project.inputs = given;
         let module = compiled?;
         let compile = start.elapsed();
         let inputs = std::mem::take(&mut *inputs.lock().expect("the inputs"));
+        // (The embedder's own list.)
+        if let Some(list) = &self.project.inputs.0 {
+            list.lock().expect("the inputs").extend(inputs.clone());
+        }
         // (Best effort: see above.)
         let _ = write(&file, key, inputs, &module);
         let timings = LoadTimings {
@@ -156,8 +158,7 @@ impl Vm {
         for part in [name, source, options] {
             h.add(part.as_bytes());
         }
-        for i in 0..self.sources.len() {
-            let f = self.sources.file(tsl_diagnostics::FileId(i as u32));
+        for (_, f) in self.sources.iter() {
             h.add(f.name.as_bytes());
             h.add(f.text.as_bytes());
         }
@@ -170,6 +171,10 @@ impl Vm {
         );
         h.add(format!("{settings:?}").as_bytes());
         h.add(&crate::binary::host_sig_hash(&self.host_sigs).to_le_bytes());
+        // (Which modules may import them is not in the hash above.)
+        for sig in &self.host_sigs {
+            h.add(format!("{:?}", sig.allowed_importers).as_bytes());
+        }
         h
     }
 

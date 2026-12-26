@@ -1,4 +1,4 @@
-//! A project's `tsconfig.json` (`tsl check --tsconfig`): the module
+//! A project's `tsconfig.json` (`--tsconfig`): the module
 //! settings tsc resolves imports with. Read are `extends` (a relative
 //! path), `compilerOptions.baseUrl`, `paths`, `jsxImportSource` and
 //! `skipLibCheck`, and `files`. The file may
@@ -36,8 +36,7 @@ fn read(path: &Path, out: &mut Settings, depth: usize) -> Result<(), String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    let JsonVal::Obj(root) =
-        parse_json(&strip_jsonc(&text)).map_err(|e| format!("`{}`: {e}", path.display()))?
+    let JsonVal::Obj(root) = parse_json(&text).map_err(|e| format!("`{}`: {e}", path.display()))?
     else {
         return Err(format!("`{}`: not a JSON object", path.display()));
     };
@@ -113,65 +112,4 @@ fn join(dir: &Path, rel: &str) -> String {
         }
     }
     parts.join("/")
-}
-
-/// The JSON of a JSONC text: comments become spaces and trailing commas go.
-fn strip_jsonc(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-                i = (i + 1).min(b.len());
-                out.extend_from_slice(&b[start..i]);
-            }
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
-                    i += 1;
-                }
-                i = (i + 2).min(b.len());
-            }
-            b',' => {
-                let mut j = i + 1;
-                while j < b.len() && b[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if !matches!(b.get(j), Some(b'}' | b']')) {
-                    out.push(b',');
-                }
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::strip_jsonc;
-
-    #[test]
-    fn comments_and_trailing_commas() {
-        let text = "{\n  // a comment\n  \"a\": \"//x\", /* b */ \"c\": [1, 2,],\n}";
-        assert_eq!(
-            strip_jsonc(text).split_whitespace().collect::<String>(),
-            "{\"a\":\"//x\",\"c\":[1,2]}"
-        );
-    }
 }

@@ -209,11 +209,7 @@ fn seed_kinds(
                 Inst::Copy { .. } => {
                     // Propagated iteratively below.
                 }
-                Inst::UnboxPrim { dst, src } => {
-                    banned[dst.0 as usize] = true;
-                    // `src` is checked against `dst`'s MTy during validation.
-                    let _ = src;
-                }
+                Inst::UnboxPrim { dst, .. } => banned[dst.0 as usize] = true,
                 Inst::CheckedCast { dst, src, target } => {
                     banned[dst.0 as usize] = true;
                     if !matches!(casts.get(target as usize), Some(CastTarget::Prim(_))) {

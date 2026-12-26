@@ -77,17 +77,11 @@ fn fold_function(f: &mut Function) {
                             lhs,
                             rhs: k,
                         };
-                        block.insts.insert(
-                            i,
-                            Inst::Const {
-                                dst: k,
-                                value: Const::F64(r),
-                            },
-                        );
-                        if !block.locs.is_empty() {
-                            let loc = block.loc_at(i);
-                            block.locs.insert(i, loc);
-                        }
+                        let reciprocal = Inst::Const {
+                            dst: k,
+                            value: Const::F64(r),
+                        };
+                        block.insert(i, reciprocal, block.loc_at(i));
                     }
                 }
             }

@@ -41,6 +41,15 @@ pub struct ElemLayout {
 /// [`ElemLayout::prim`] of arrays of references.
 pub const PRIM_REF: u8 = 0xff;
 
+impl ElemLayout {
+    /// Elements that are references: objects, strings, values in boxes.
+    pub const REFS: ElemLayout = ElemLayout {
+        size: 8,
+        is_ref: true,
+        prim: PRIM_REF,
+    };
+}
+
 /// The element layout of an array.
 ///
 /// # Safety

@@ -3220,7 +3220,6 @@ version = "0.1.0"
 dependencies = [
  "ts-lite",
  "tsl-doc",
- "tsl-hir",
  "tsl-std-crypto",
  "tsl-std-fs",
  "tsl-std-net",
@@ -3278,6 +3277,7 @@ version = "0.1.0"
 dependencies = [
  "stacker",
  "tsl-bytecode",
+ "tsl-diagnostics",
  "tsl-mir",
  "tsl-runtime",
 ]

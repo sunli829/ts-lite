@@ -5,11 +5,10 @@
 use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
 
-use crate::{expr::error_expr, Binding, Checker};
-
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
+use crate::{
+    hir_build::{error_expr, mk},
+    Binding, Checker,
+};
 
 impl Checker<'_> {
     /// The `bigint` type, when the program uses it.

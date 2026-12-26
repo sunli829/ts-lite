@@ -5,12 +5,11 @@
 use std::borrow::Cow;
 
 use tsl_bytecode::Program;
+use tsl_diagnostics::names::is_hidden_field;
 use tsl_mir::{ClassKind, ElemKind};
-use tsl_runtime::{
-    array_get, array_len, array_prim, str_ref, DynProp, Heap, Raw, ValueKind, PRIM_REF,
-};
+use tsl_runtime::{array_get, array_len, array_prim, str_ref, Heap, Raw, ValueKind, PRIM_REF};
 
-use crate::field;
+use crate::fields::field;
 
 /// What [`own_fields`] found `raw` to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,15 +57,6 @@ unsafe fn read(raw: Raw, off: u32, elem: ElemKind) -> Raw {
     }
 }
 
-/// The class of `raw`, an instance of the program's.
-///
-/// # Safety
-///
-/// `raw` must be a live object of `heap` that is no string or array.
-unsafe fn class_of(prog: &Program, first_class: u32, t: u32) -> Option<&tsl_bytecode::Class> {
-    prog.classes.get(t.checked_sub(first_class)? as usize)
-}
-
 /// Visits the own enumerable data properties of object `raw` in order
 /// (those of its class that are `undefined` are left out: an optional
 /// property an object literal omits is one).
@@ -84,21 +74,7 @@ pub(crate) unsafe fn own_fields(
     // SAFETY: guaranteed by the caller; the offsets are of its class.
     unsafe {
         if heap.is_dyn(raw) {
-            let slots = tsl_runtime::dyn_slots(raw);
-            for (i, k) in heap.dyn_keys(raw).iter().enumerate() {
-                // (Accessors and properties that are not enumerable.)
-                if [
-                    tsl_runtime::GETTER_KEY,
-                    tsl_runtime::SETTER_KEY,
-                    tsl_runtime::HIDDEN_KEY,
-                ]
-                .iter()
-                .any(|p| k.starts_with(*p))
-                {
-                    continue;
-                }
-                f(k, ElemKind::Ref, array_get(slots, i as i64).unwrap_or(0));
-            }
+            heap.each_dyn_data(raw, &mut |k, v| f(k, ElemKind::Ref, v));
             return Own::Object;
         }
         if heap.is_dict(raw) {
@@ -116,7 +92,7 @@ pub(crate) unsafe fn own_fields(
         let ValueKind::Object(t) = heap.kind_of(raw) else {
             return Own::Other;
         };
-        let Some(class) = class_of(prog, first_class, t) else {
+        let Some(class) = prog.class_of_type(t, first_class) else {
             return Own::Other;
         };
         match class.kind {
@@ -150,7 +126,7 @@ pub(crate) unsafe fn own_fields(
                 let mut items: Vec<_> = class
                     .fields
                     .iter()
-                    .filter(|f| !tsl_bytecode::is_hidden_field(&f.0))
+                    .filter(|f| !is_hidden_field(&f.0))
                     .collect();
                 items.sort_by_key(|f| f.0.parse::<usize>().unwrap_or(usize::MAX));
                 for (name, off, elem, _) in items {
@@ -168,7 +144,7 @@ pub(crate) unsafe fn own_fields(
                         ElemKind::F64 => v == tsl_runtime::UNDEFINED_F64,
                         e => e.is_ref() && v == tsl_runtime::UNDEFINED,
                     };
-                    if !absent && !tsl_bytecode::is_hidden_field(name) {
+                    if !absent && !is_hidden_field(name) {
                         f(name, *elem, v);
                     }
                 }
@@ -178,12 +154,11 @@ pub(crate) unsafe fn own_fields(
         // doc 11.17: `const o: any = {}; o.k = v`), in the order they were
         // added.
         if let Some(d) = heap.ext_area(raw) {
-            for (name, p) in heap.dyn_props(d, false) {
-                if matches!(p, DynProp::Data(_)) && !class.fields.iter().any(|f| f.0 == name) {
-                    let v = heap.dyn_slot_value(d, &name).unwrap_or(0);
-                    f(&name, ElemKind::Ref, v);
+            heap.each_dyn_data(d, &mut |name, v| {
+                if !class.fields.iter().any(|f| f.0 == name) {
+                    f(name, ElemKind::Ref, v);
                 }
-            }
+            });
         }
         Own::Object
     }
@@ -256,7 +231,7 @@ impl<'a> ValueRef<'a> {
         // SAFETY: a live value (see `new`).
         unsafe {
             match self.heap.kind_of(self.object()) {
-                ValueKind::Object(t) => class_of(self.prog, self.first_class, t),
+                ValueKind::Object(t) => self.prog.class_of_type(t, self.first_class),
                 _ => None,
             }
         }
@@ -312,11 +287,9 @@ impl<'a> ValueRef<'a> {
             }
         }
         match self.class() {
-            Some(c) if c.kind == ClassKind::Tuple => c
-                .fields
-                .iter()
-                .filter(|f| !tsl_bytecode::is_hidden_field(&f.0))
-                .count(),
+            Some(c) if c.kind == ClassKind::Tuple => {
+                c.fields.iter().filter(|f| !is_hidden_field(&f.0)).count()
+            }
             _ => 0,
         }
     }

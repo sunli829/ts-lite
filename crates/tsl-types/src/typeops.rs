@@ -9,7 +9,11 @@
 //! discriminated unions. Tuples are object types with fields `"0"`, `"1"`,
 //! ...
 
-use tsl_diagnostics::{codes, Span};
+use tsl_diagnostics::{
+    codes,
+    names::{getter, MemberName},
+    Span,
+};
 use tsl_hir::{Const, FuncId, Lit, Ty, TyKind};
 use tsl_syntax::ast;
 
@@ -179,7 +183,7 @@ impl Checker<'_> {
             m.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
         if m.ctor.is_none() {
             for (n, _, ret) in &m.methods {
-                if let Some(prop) = n.strip_prefix("get#") {
+                if let Some(prop) = n.getter_of() {
                     if !fields.iter().any(|(f, _)| f == prop) {
                         fields.push((prop.to_string(), *ret));
                     }
@@ -514,9 +518,7 @@ impl Checker<'_> {
                     && self.members_of(t).is_some_and(|m| {
                         m.ctor.is_none()
                             && m.generic.is_empty()
-                            && m.methods
-                                .iter()
-                                .all(|f| f.0.starts_with("get#") || f.0.starts_with("set#"))
+                            && m.methods.iter().all(|f| f.0.is_accessor())
                     });
                 match self.fields_of(t) {
                     Some(fields) if props_only && !fields.is_empty() => {
@@ -1476,7 +1478,7 @@ impl Checker<'_> {
         if members.len() < 2 {
             return None;
         }
-        let getter = crate::accessor::getter(name);
+        let getter = getter(name);
         let mut tys = Vec::new();
         for m in members {
             if !m.is_structural() || m.elem().is_some() || m.dict_value().is_some() {
@@ -1529,8 +1531,6 @@ impl Checker<'_> {
         (!common.is_empty()).then(|| Ty::object(common))
     }
 
-    /// Built-in generic types; `None` when `name` is not one of them (or is
-    /// shadowed by a declaration).
     /// Whether `name` is the builtin type `builtin`: spelled so with no
     /// declaration in scope (a module binding or a type parameter)
     /// shadowing it, or the compiler's `#prelude.` reference to it.
@@ -1543,6 +1543,8 @@ impl Checker<'_> {
             && self.type_param(&name.name).is_none()
     }
 
+    /// Built-in generic types; `None` when `name` is not one of them (or is
+    /// shadowed by a declaration).
     pub(crate) fn builtin_generic(
         &mut self,
         name: &ast::Ident,

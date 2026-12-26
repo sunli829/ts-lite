@@ -1,0 +1,20 @@
+console.log: true true true false [ 'a', 'x' ] 1
+console.log: true true true
+console.log: { y: [Setter] } undefined [ 'y' ]
+console.log: true true true true [ 'a', 'k' ]
+console.log: {
+  "a": [
+    1,
+    {
+      "c": null
+    }
+  ],
+  "d": "x"
+} {"b":2} undefined [
+--1
+]
+console.log: { a: 1, x: [Getter] }
+console.log: { a: 1, x: 1 } false [ [ 'a', 1 ], [ 'x', 1 ] ]
+console.log: a
+console.log: x
+console.log: {"a":1} 2

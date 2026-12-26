@@ -812,6 +812,24 @@ class Promise<T> extends __AnyPromise {
     );
     return p;
   }
+  /** `from` as a promise of another type of values: settled as `from` is, its
+   * value converted (the compiler's conversion of what an overriding method
+   * returns to what the overridden one does). */
+  private static converted<F, T>(from: Promise<F>, convert: (value: F) => T): Promise<T> {
+    const p = new Promise<T>();
+    from.onSettled((): void => {
+      if (from.state === 2) {
+        p.fail(from.reason!);
+        return;
+      }
+      try {
+        p.fulfill(convert(from.value));
+      } catch (e) {
+        p.fail(e);
+      }
+    });
+    return p;
+  }
   /** `x` as `V` when `V` is `unknown` or `any` (a value of a promise whose
    * type argument is not known statically). */
   private static ofUnknown<V>(x: unknown): V {

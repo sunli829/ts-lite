@@ -25,7 +25,7 @@ pub(crate) use crate::resumable::Mode;
 use crate::{
     closure,
     destructure::{e, ident, member, name_expr},
-    expr::error_expr,
+    hir_build::error_expr,
     namespace::prelude_ident,
     resumable::Glue,
     Binding, CheckState, Checker, FnCtx, FuncSource, RetMode,
@@ -191,10 +191,6 @@ impl Checker<'_> {
         fields.into_iter().find(|f| f.0 == "value").map(|f| f.1)
     }
 
-    /// The type of the values `for...of` over a value of type `ty` gives:
-    /// array and tuple elements, the characters of a string, the values
-    /// of a generator, an object with `[Symbol.iterator]()` or an iterator
-    /// with `next()`.
     /// The protocol of an iteration-protocol interface instance and its
     /// element type: an interface whose only member is `[Symbol.iterator]()`
     /// (the prelude's `Iterable<T>`) or `[Symbol.asyncIterator]()`
@@ -292,6 +288,10 @@ impl Checker<'_> {
                 .is_some_and(|m| m.methods.iter().any(|x| x.0 == name))
     }
 
+    /// The type of the values `for...of` over a value of type `ty` gives:
+    /// array and tuple elements, the characters of a string, the values
+    /// of a generator, an object with `[Symbol.iterator]()` or an iterator
+    /// with `next()`.
     pub(crate) fn iter_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
         if let Some(t) = ty.elem().or_else(|| crate::typeops::tuple_union(ty)) {
             return Some(t);
@@ -701,7 +701,7 @@ impl Checker<'_> {
         }
         let step_id = FuncId(self.funcs.len() as u32);
         let (outer, step) = crate::resumable::lower(f, &glue, step_id);
-        self.push_synth_func(crate::SynthFunc {
+        self.push_synth_func(crate::synth::SynthFunc {
             name: step.name.clone(),
             params: gen.map(|_| vec![ret]).unwrap_or_default(),
             ret: Some(step.ret),
@@ -710,13 +710,6 @@ impl Checker<'_> {
             class_scope: ctx.class_scope,
         });
         Some(outer)
-    }
-
-    pub(crate) fn has_errors_since(&self, start: usize) -> bool {
-        self.diags
-            .iter()
-            .skip(start)
-            .any(|d| d.severity == tsl_diagnostics::Severity::Error)
     }
 
     /// Checks a generator or async function (see the module
@@ -785,7 +778,7 @@ impl Checker<'_> {
         let before = self.diags.len();
         let (mut ctx, params, body, ret_ty) = loop {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
-            ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
+            ctx.boxed_names = closure::boxed_names(&fbody.stmts);
             ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
             ctx.assigned_names = Some(crate::narrow::assigned_paths(&fbody.stmts).0);
             let mut params: Vec<LocalId> = if this_class.is_some() {

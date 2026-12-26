@@ -1,0 +1,38 @@
+console.log: A512 A562 A567
+console.log: B5 B5 B5
+console.log: A51 A56 A51
+console.log: B5undefined B56 B5undefined
+console.log: C53z C56z C53z
+console.log: B10 B30 B10
+console.log: C15 C30 C15
+console.log: B52 B56 k19 k12 k19
+console.log: B52C53 k19
+console.log: false 1 11 null
+console.log: true 3 12 m
+console.log: true 8 13 K3
+console.log: 2 3 1
+console.log: 1 11 2
+console.log: A51 As7
+console.log: B52 Bs7
+console.log: A1
+console.log: A9
+console.log: AA A1a1 AtrueA
+console.log: AZ A1z AtrueZ
+console.log: B2
+console.log: B9
+console.log: BB B1b1 BtrueB
+console.log: BZ B1z BtrueZ
+console.log: A5 As
+console.log: B53 Bs3
+console.log: C54 Cs4
+console.log: B53 B56 B53
+console.log: C54 C56 C54
+console.log: A51 A56 A56p,q A51p
+console.log: B52 B56 B56p,q B52p
+console.log: null s null
+console.log: 5 s true
+console.log: 5 s true
+console.log: 7.0 1/undefined/3 a/2/3 a/undefined/3
+console.log: A50 A52 1
+console.log: BA50 BA52 1
+console.log: DBA52 DBA52 1

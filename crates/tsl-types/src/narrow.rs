@@ -9,12 +9,16 @@
 use tsl_diagnostics::{
     codes,
     map::{HashMap, HashSet},
+    names::{getter, setter},
     Diagnostic, Span,
 };
 use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind, TypeTest};
 use tsl_syntax::ast;
 
-use crate::{Binding, Checker, FnCtx};
+use crate::{
+    hir_build::{error_expr, mk, seq},
+    Binding, Checker, FnCtx,
+};
 
 /// Whether a non-union type has a given property or method name (for `in`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,10 +52,6 @@ pub(crate) enum Base {
 }
 
 pub(crate) type Facts = Vec<(NKey, Ty)>;
-
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
 
 /// Whether values of the type are stored as they are in a union (all
 /// references); numbers and booleans are boxed.
@@ -108,14 +108,7 @@ impl Checker<'_> {
                 // type, a checked cast, keeps it.)
                 if !matches!(e.kind, ExprKind::Load(_) | ExprKind::Const(_)) {
                     let span = e.span;
-                    return Ok(mk(
-                        ExprKind::Seq {
-                            stmts: Vec::new(),
-                            value: Box::new(e),
-                        },
-                        target,
-                        span,
-                    ));
+                    return Ok(seq(Vec::new(), e, target, span));
                 }
                 let mut e = e;
                 e.ty = target;
@@ -148,14 +141,7 @@ impl Checker<'_> {
             // The expression keeps its own type: lowering may depend on it
             // (a new array needs its element type, a conversion its result
             // type).
-            Ok(mk(
-                ExprKind::Seq {
-                    stmts: Vec::new(),
-                    value: Box::new(e),
-                },
-                target,
-                span,
-            ))
+            Ok(seq(Vec::new(), e, target, span))
         } else {
             let mut e = e;
             e.ty = target;
@@ -260,14 +246,12 @@ impl Checker<'_> {
         }
     }
 
-    /// Gives `e` (whose static type is a union, or nullable) the narrowed
-    /// type `to`.
     /// `undefined` in the representation of `t`: the value of a variable
     /// declared without one (`let x: number;`). The extension types, which
     /// cannot hold it, get their zero.
     pub(crate) fn missing_value(&mut self, t: Ty, span: Span) -> hir::Expr {
         if t.is_reference() || !t.holds_missing() {
-            return crate::zero_value(t, span);
+            return crate::stmt::zero_value(t, span);
         }
         let undefined = mk(
             ExprKind::Const(hir::Const::Undefined),
@@ -277,6 +261,8 @@ impl Checker<'_> {
         self.narrow_expr(undefined, t)
     }
 
+    /// Gives `e` (whose static type is a union, or nullable) the narrowed
+    /// type `to`.
     pub(crate) fn narrow_expr(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
         if e.ty == to || to == Ty::Error {
             return e;
@@ -311,15 +297,9 @@ impl Checker<'_> {
         // returning `any`.)
         if e.ty == Ty::Any && to == Ty::Void {
             let span = e.span;
-            return crate::expr::mk(
-                ExprKind::Seq {
-                    stmts: vec![hir::Stmt::Expr(e)],
-                    value: Box::new(crate::expr::mk(
-                        ExprKind::Const(hir::Const::Undefined),
-                        Ty::Undefined,
-                        span,
-                    )),
-                },
+            return seq(
+                vec![hir::Stmt::Expr(e)],
+                mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span),
                 Ty::Undefined,
                 span,
             );
@@ -332,7 +312,7 @@ impl Checker<'_> {
                 format!("cannot convert `{}` to `{to}`", e.ty),
                 span,
             );
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         }
         if e.ty == to || to == Ty::Error || e.ty.is_dynamic() {
             return self.narrow_expr(e, to);
@@ -507,7 +487,7 @@ impl Checker<'_> {
             let test = if i + 1 < n {
                 let id = self.iface_id(m);
                 let v = self.check_expr(ctx, x, None);
-                Some(crate::expr::mk(
+                Some(mk(
                     hir::ExprKind::TypeTest {
                         expr: Box::new(v),
                         test: hir::TypeTest::Iface(id),
@@ -597,7 +577,7 @@ impl Checker<'_> {
                         .field(&property.name)
                         .map(|(_, f)| f.ty)
                         .or_else(|| {
-                            let g = crate::accessor::getter(&property.name);
+                            let g = getter(&property.name);
                             let m = self.classes[c].method(&g)?;
                             self.funcs[m.func.0 as usize].ret
                         })?
@@ -608,7 +588,7 @@ impl Checker<'_> {
                         .find(|f| f.0 == property.name)
                         .map(|f| f.1)
                         .or_else(|| {
-                            let g = crate::accessor::getter(&property.name);
+                            let g = getter(&property.name);
                             m.methods.iter().find(|x| x.0 == g).map(|x| x.2)
                         })?
                 } else {
@@ -1093,12 +1073,8 @@ impl Checker<'_> {
         if let Some(c) = self.class_index(ty) {
             if self.classes[c].field(prop).is_some()
                 || self.classes[c].method(prop).is_some()
-                || self.classes[c]
-                    .method(&crate::accessor::getter(prop))
-                    .is_some()
-                || self.classes[c]
-                    .method(&crate::accessor::setter(prop))
-                    .is_some()
+                || self.classes[c].method(&getter(prop)).is_some()
+                || self.classes[c].method(&setter(prop)).is_some()
                 || self.classes[c]
                     .generic_methods
                     .iter()
@@ -1109,7 +1085,7 @@ impl Checker<'_> {
             return PropPresence::Never;
         }
         if let Some(m) = self.members_of(ty) {
-            let (g, s) = (crate::accessor::getter(prop), crate::accessor::setter(prop));
+            let (g, s) = (getter(prop), setter(prop));
             if m.methods
                 .iter()
                 .any(|f| f.0 == prop || f.0 == g || f.0 == s)
@@ -1600,7 +1576,7 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let x = self.check_maybe_missing(ctx, other, None);
         if x.ty == Ty::Error {
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         }
         let loose = op.strict() != op;
         let equal = op.strict() == ast::BinaryOp::Eq;
@@ -1618,15 +1594,9 @@ impl Checker<'_> {
         // Decided by the type (TypeScript allows the comparison): a `void`
         // result is `undefined`, integers are never null or undefined.
         let result = (x.ty == Ty::Void && matches(Ty::Undefined)) == equal;
-        mk(
-            ExprKind::Seq {
-                stmts: vec![hir::Stmt::Expr(x)],
-                value: Box::new(mk(
-                    ExprKind::Const(hir::Const::Bool(result)),
-                    Ty::Bool,
-                    span,
-                )),
-            },
+        seq(
+            vec![hir::Stmt::Expr(x)],
+            mk(ExprKind::Const(hir::Const::Bool(result)), Ty::Bool, span),
             Ty::Bool,
             span,
         )
@@ -1669,15 +1639,9 @@ impl Checker<'_> {
             Some(Binding::Class(c)) if self.classes[*c].ty == e.ty);
         if self.is_bigint(e.ty) || symbol {
             let tag = if symbol { "symbol" } else { "bigint" };
-            return mk(
-                ExprKind::Seq {
-                    stmts: vec![hir::Stmt::Expr(e)],
-                    value: Box::new(mk(
-                        ExprKind::Const(hir::Const::Str(tag.into())),
-                        Ty::Str,
-                        span,
-                    )),
-                },
+            return seq(
+                vec![hir::Stmt::Expr(e)],
+                mk(ExprKind::Const(hir::Const::Str(tag.into())), Ty::Str, span),
                 Ty::Str,
                 span,
             );
@@ -1689,11 +1653,9 @@ impl Checker<'_> {
         }
         let tag = self.typeof_tag_of(e.ty).to_string();
         // Evaluate the operand for its side effects, then the constant.
-        mk(
-            ExprKind::Seq {
-                stmts: vec![hir::Stmt::Expr(e)],
-                value: Box::new(mk(ExprKind::Const(hir::Const::Str(tag)), Ty::Str, span)),
-            },
+        seq(
+            vec![hir::Stmt::Expr(e)],
+            mk(ExprKind::Const(hir::Const::Str(tag)), Ty::Str, span),
             Ty::Str,
             span,
         )
@@ -1728,7 +1690,7 @@ impl Checker<'_> {
         let l = self.check_maybe_missing(ctx, lhs, None);
         self.keep_literals = false;
         if l.ty == Ty::Error {
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         }
         if !l.ty.is_nullable() && !l.ty.holds_missing() {
             // Never null: the right-hand side is not evaluated (checked as a
@@ -1742,14 +1704,7 @@ impl Checker<'_> {
             // the right-hand side.
             let r = self.check_expr(ctx, rhs, expected);
             let ty = r.ty;
-            return mk(
-                ExprKind::Seq {
-                    stmts: vec![hir::Stmt::Expr(l)],
-                    value: Box::new(r),
-                },
-                ty,
-                span,
-            );
+            return seq(vec![hir::Stmt::Expr(l)], r, ty, span);
         }
         let mut stmts = Vec::new();
         let tmp = self.temp(ctx, l, &mut stmts);
@@ -1784,23 +1739,21 @@ impl Checker<'_> {
             Some(t) if present.ty != r.ty => (self.coerce(present, t), self.coerce(r, t), t),
             _ => match self.unify_branches(present, r, span) {
                 Some(v) => v,
-                None => return crate::expr::error_expr(span),
+                None => return error_expr(span),
             },
         };
         let test = self.null_compare(tmp, TypeTest::Nullish, true, span);
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(mk(
-                    ExprKind::Cond {
-                        cond: Box::new(test),
-                        then: Box::new(b),
-                        else_: Box::new(a),
-                    },
-                    ty,
-                    span,
-                )),
-            },
+        seq(
+            stmts,
+            mk(
+                ExprKind::Cond {
+                    cond: Box::new(test),
+                    then: Box::new(b),
+                    else_: Box::new(a),
+                },
+                ty,
+                span,
+            ),
             ty,
             span,
         )
@@ -1874,21 +1827,15 @@ impl Checker<'_> {
         let subject = chain_link(link).expect("optional link").0;
         let obj = self.check_maybe_missing(ctx, subject, None);
         if obj.ty == Ty::Error {
-            return crate::expr::error_expr(e.span);
+            return error_expr(e.span);
         }
         let span = e.span;
         if obj.ty.is_nullish() {
             // Always `null` / `undefined` (e.g. narrowed by an assignment):
             // the rest of the chain is never evaluated.
-            return mk(
-                ExprKind::Seq {
-                    stmts: vec![hir::Stmt::Expr(obj)],
-                    value: Box::new(mk(
-                        ExprKind::Const(hir::Const::Undefined),
-                        Ty::Undefined,
-                        span,
-                    )),
-                },
+            return seq(
+                vec![hir::Stmt::Expr(obj)],
+                mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span),
                 Ty::Undefined,
                 span,
             );
@@ -1914,14 +1861,7 @@ impl Checker<'_> {
                 .filter(|t| *t != Ty::Never && !t.is_dynamic());
             let value = this.optional_chain(ctx, &rest, rest_expected, true);
             let ty = value.ty;
-            mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(value),
-                },
-                ty,
-                span,
-            )
+            seq(stmts, value, ty, span)
         })
     }
 
@@ -1964,14 +1904,7 @@ impl Checker<'_> {
         } else {
             // (An integer result cannot be `undefined`.)
             let ty = value.ty;
-            return mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(value),
-                },
-                ty,
-                span,
-            );
+            return seq(stmts, value, ty, span);
         };
         let value = if result_ty == Ty::Void || !nullable {
             value
@@ -1982,11 +1915,9 @@ impl Checker<'_> {
             }
         };
         let null = if result_ty == Ty::Void {
-            mk(
-                ExprKind::Seq {
-                    stmts: Vec::new(),
-                    value: Box::new(mk(ExprKind::Const(hir::Const::Bool(false)), Ty::Bool, span)),
-                },
+            seq(
+                Vec::new(),
+                mk(ExprKind::Const(hir::Const::Bool(false)), Ty::Bool, span),
                 Ty::Void,
                 span,
             )
@@ -2001,19 +1932,17 @@ impl Checker<'_> {
             self.narrow_expr(undefined, result_ty)
         };
         let test = self.null_compare(tmp, TypeTest::Nullish, true, span);
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(mk(
-                    ExprKind::Cond {
-                        cond: Box::new(test),
-                        then: Box::new(null),
-                        else_: Box::new(value),
-                    },
-                    result_ty,
-                    span,
-                )),
-            },
+        seq(
+            stmts,
+            mk(
+                ExprKind::Cond {
+                    cond: Box::new(test),
+                    then: Box::new(null),
+                    else_: Box::new(value),
+                },
+                result_ty,
+                span,
+            ),
             result_ty,
             span,
         )
@@ -2200,7 +2129,6 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
     (locals, fields)
 }
 
-/// The type of a `null` or `undefined` literal.
 /// `ty` without the literal values `lits` (`never` when nothing is left).
 pub(crate) fn without_lits(ty: Ty, lits: &[hir::Lit]) -> Ty {
     let kept: Vec<Ty> = ty
@@ -2222,6 +2150,7 @@ pub(crate) fn without_lits(ty: Ty, lits: &[hir::Lit]) -> Ty {
     }
 }
 
+/// The type of a `null` or `undefined` literal.
 pub(crate) fn nullish_literal(e: &ast::Expr) -> Option<Ty> {
     match &e.kind {
         ast::ExprKind::Null => Some(Ty::Null),

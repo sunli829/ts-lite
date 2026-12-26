@@ -162,11 +162,21 @@ impl Shapes {
     /// The properties of objects of `shape` in the order they were added
     /// (with `hidden`, also those that are not enumerable).
     pub fn props(&self, shape: u32, hidden: bool) -> Vec<(String, DynProp)> {
-        let mut out: Vec<(String, DynProp)> = Vec::new();
+        let mut out = Vec::new();
+        self.each_prop(shape, hidden, &mut |name, p| {
+            out.push((name.to_string(), p))
+        });
+        out
+    }
+
+    /// Calls `f` with each of [`Shapes::props`].
+    pub fn each_prop(&self, shape: u32, hidden: bool, f: &mut dyn FnMut(&str, DynProp)) {
         let keys = self.keys(shape);
         if self.list[shape as usize].plain {
-            let slots = (0..).map(DynProp::Data);
-            return keys.iter().cloned().zip(slots).collect();
+            for (slot, name) in keys.iter().enumerate() {
+                f(name, DynProp::Data(slot as u32));
+            }
+            return;
         }
         for (slot, k) in keys.iter().enumerate() {
             if k.starts_with(HIDDEN_KEY) {
@@ -183,11 +193,10 @@ impl Shapes {
                 // (An accessor is where its first function is.)
                 Some(DynProp::Accessor { get, set })
                     if get.into_iter().chain(set).min() != Some(slot as u32) => {}
-                Some(p) => out.push((name.to_string(), p)),
+                Some(p) => f(name, p),
                 None => {}
             }
         }
-        out
     }
 }
 
@@ -248,14 +257,14 @@ pub unsafe fn dyn_slots(obj: Raw) -> Raw {
 }
 
 impl Heap {
-    /// The keys of dynamic object `obj`, by slot (as `Shapes::keys`).
+    /// Property `key` of dynamic object `obj`, enumerable or not.
     ///
     /// # Safety
     ///
-    /// `obj` must be a live dynamic object.
-    pub unsafe fn dyn_keys(&self, obj: Raw) -> &[String] {
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn dyn_prop(&self, obj: Raw, key: &str) -> Option<DynProp> {
         // SAFETY: guaranteed by the caller.
-        self.shapes.keys(unsafe { dyn_shape(obj) })
+        self.shapes.prop(unsafe { dyn_shape(obj) }, key)
     }
 
     /// The properties of dynamic object `obj` in the order they were added
@@ -267,6 +276,24 @@ impl Heap {
     pub unsafe fn dyn_props(&self, obj: Raw, hidden: bool) -> Vec<(String, DynProp)> {
         // SAFETY: guaranteed by the caller.
         self.shapes.props(unsafe { dyn_shape(obj) }, hidden)
+    }
+
+    /// Calls `f` with the name and value of each enumerable data property
+    /// of dynamic object `obj`, in the order they were added.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn each_dyn_data(&self, obj: Raw, f: &mut dyn FnMut(&str, Raw)) {
+        // SAFETY: guaranteed by the caller.
+        let (shape, slots) = unsafe { (dyn_shape(obj), dyn_slots(obj)) };
+        self.shapes.each_prop(shape, false, &mut |name, p| {
+            if let DynProp::Data(slot) = p {
+                // SAFETY: a slot of the object.
+                let value = unsafe { crate::array_get(slots, slot as i64) };
+                f(name, value.unwrap_or(0));
+            }
+        });
     }
 
     /// The value of slot `key` of dynamic object `obj` (a data property,

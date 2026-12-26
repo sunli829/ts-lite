@@ -107,15 +107,12 @@ impl<T: 'static> HostClass<T> {
     pub fn constructor<M>(mut self, f: impl IntoHostCtor<T, M>) -> Self {
         let ty = self.def.ty;
         self.last_ctor = true;
-        self.def.ctor = Some(HostFnDef {
-            name: "constructor".to_string(),
-            params: f.params(),
-            ret: ty,
-            f: f.into_host_fn(),
-            param_names: Vec::new(),
-            doc: None,
-            is_async: false,
-        });
+        self.def.ctor = Some(HostFnDef::new(
+            "constructor",
+            f.params(),
+            ty,
+            f.into_host_fn(),
+        ));
         self
     }
 
@@ -149,15 +146,9 @@ impl<T: 'static> HostClass<T> {
         let mut params = vec![self.def.ty];
         params.extend(f.params());
         self.last_ctor = false;
-        self.def.methods.push(HostFnDef {
-            name: name.to_string(),
-            params,
-            ret: f.ret(),
-            f: f.into_host_fn(),
-            param_names: Vec::new(),
-            doc: None,
-            is_async: false,
-        });
+        self.def
+            .methods
+            .push(HostFnDef::new(name, params, f.ret(), f.into_host_fn()));
         self
     }
 }

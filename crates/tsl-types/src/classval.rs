@@ -10,21 +10,21 @@
 //! interfaces so subclasses and compatible constructors work seamlessly
 //! through the existing itable dispatch (and devirtualize when monomorphic).
 
-use tsl_diagnostics::{codes, Span};
+use tsl_diagnostics::{
+    codes,
+    names::{getter, setter, MemberName},
+    Span,
+};
 use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, LocalId, Place, Ty};
 use tsl_syntax::ast::{self, Access};
 
 use crate::{
-    accessor::{getter, setter},
     class::{ClassInfo, MethodInfo, ResolveState, StaticMember},
-    expr::error_expr,
+    hir_build::{error_expr, mk},
     iface::{CtorSig, IfaceInfo, Members},
+    synth::Params,
     Checker, FnCtx, GlobalInfo, RetMode,
 };
-
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
 
 /// The user-facing class name without internal `#mK.` / `#localK.` / namespace
 /// prefixes.
@@ -235,13 +235,10 @@ impl Checker<'_> {
                     if access != Access::Public {
                         continue;
                     }
-                    if name == "name" || name == "get#name" {
+                    if name.getter_of().unwrap_or(&name) == "name" {
                         has_name = true;
                     }
-                    if let Some(prop) = name
-                        .strip_prefix("get#")
-                        .or_else(|| name.strip_prefix("set#"))
-                    {
+                    if let Some(prop) = name.accessor_of() {
                         self.accessor_names.insert(prop.to_string());
                     }
                     let params = self.funcs[func.0 as usize].params.clone();
@@ -346,27 +343,9 @@ impl Checker<'_> {
         let comp = self.classes.len();
 
         // Default empty constructor for the zero-field companion class.
-        let comp_ctor = FuncId(self.funcs.len() as u32);
-        self.push_synth_func(crate::SynthFunc {
-            name: format!("{comp_name}.constructor"),
-            params: Vec::new(),
-            ret: Some(Ty::Void),
-            hir: Some(hir::Function {
-                name: format!("{comp_name}.constructor"),
-                params: vec![LocalId(0)],
-                ret: Ty::Void,
-                locals: vec![hir::Local {
-                    name: "this".into(),
-                    ty: comp_ty,
-                    boxed: false,
-                }],
-                body: Vec::new(),
-                span: Span::default(),
-                captures: None,
-            }),
-            this_class: Some(comp),
-            class_scope: Some(comp),
-        });
+        let params = Params::method(comp, comp_ty, &[]);
+        let name = format!("{comp_name}.constructor");
+        let comp_ctor = self.build_func(name, params, Ty::Void, Vec::new(), &[]);
 
         let mut methods: Vec<MethodInfo> = Vec::new();
         let mut vtable: Vec<FuncId> = Vec::new();
@@ -377,38 +356,8 @@ impl Checker<'_> {
                           params: Vec<Ty>,
                           ret: Ty,
                           body: Vec<hir::Stmt>| {
-            let mut locals = vec![hir::Local {
-                name: "this".into(),
-                ty: comp_ty,
-                boxed: false,
-            }];
-            let mut param_ids = vec![LocalId(0)];
-            for (i, &pt) in params.iter().enumerate() {
-                let id = LocalId((i + 1) as u32);
-                locals.push(hir::Local {
-                    name: format!("#p{i}"),
-                    ty: pt,
-                    boxed: false,
-                });
-                param_ids.push(id);
-            }
-            let func = FuncId(this.funcs.len() as u32);
-            this.push_synth_func(crate::SynthFunc {
-                name: format!("{comp_name}.{name}"),
-                params,
-                ret: Some(ret),
-                hir: Some(hir::Function {
-                    name: format!("{comp_name}.{name}"),
-                    params: param_ids,
-                    ret,
-                    locals,
-                    body,
-                    span: Span::default(),
-                    captures: None,
-                }),
-                this_class: Some(comp),
-                class_scope: Some(comp),
-            });
+            let params = Params::method(comp, comp_ty, &params);
+            let func = this.build_func(format!("{comp_name}.{name}"), params, ret, body, &[]);
             let slot = vtable.len() as u32;
             vtable.push(func);
             methods.push(MethodInfo {
@@ -544,7 +493,7 @@ impl Checker<'_> {
                     if access != Access::Public {
                         continue;
                     }
-                    if name == "name" || name == "get#name" {
+                    if name.getter_of().unwrap_or(&name) == "name" {
                         has_name = true;
                     }
                     let params = self.funcs[func.0 as usize].params.clone();
@@ -613,8 +562,7 @@ impl Checker<'_> {
             type_args: Vec::new(),
             template: None,
             generic_methods: Vec::new(),
-            generic_slots: Vec::new(),
-            filler_slots: Vec::new(),
+            late_slots: Vec::new(),
             operators: Vec::new(),
         });
 
@@ -670,10 +618,7 @@ impl Checker<'_> {
         }
         let callee = self.check_expr(ctx, callee_expr, None);
         if callee.ty == Ty::Error {
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return error_expr(span);
+            return self.failed_call(ctx, args, span);
         }
         let (dispatch_ty, ctor) = if let Some(c) = self.ctor_sig_of(callee.ty) {
             (callee.ty, c)
@@ -717,10 +662,7 @@ impl Checker<'_> {
                     format!("`{}` is not constructible with `new`", callee.ty),
                     callee_expr.span,
                 );
-                for a in args {
-                    self.check_expr(ctx, a, None);
-                }
-                return error_expr(span);
+                return self.failed_call(ctx, args, span);
             }
         } else {
             self.error(
@@ -728,10 +670,7 @@ impl Checker<'_> {
                 format!("`{}` is not constructible with `new`", callee.ty),
                 callee_expr.span,
             );
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return error_expr(span);
+            return self.failed_call(ctx, args, span);
         };
         if ctor.is_abstract {
             self.error(
@@ -739,10 +678,7 @@ impl Checker<'_> {
                 format!("cannot create an instance of abstract type `{}`", callee.ty),
                 span,
             );
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return error_expr(span);
+            return self.failed_call(ctx, args, span);
         }
         let Some(members) = self.members_of(dispatch_ty) else {
             return error_expr(span);

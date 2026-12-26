@@ -1,9 +1,7 @@
-//! Runtime support shared by the execution engines: strings, number
-//! formatting and conversions, runtime errors.
-//!
-//! In this first version strings live in a VM-owned arena ([`Heap`]) and
-//! are freed when the VM is dropped; the garbage-collected heap (design doc
-//! section 4) replaces it in a later stage.
+//! Runtime support shared by the execution engines: the values of the
+//! garbage-collected heap ([`Heap`], design doc section 4: strings, arrays,
+//! dictionaries, dynamic objects), number formatting and conversions,
+//! runtime errors.
 
 mod array;
 pub mod bytes;

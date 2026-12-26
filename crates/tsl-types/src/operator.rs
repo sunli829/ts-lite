@@ -27,13 +27,9 @@ use crate::{
     accessor::Write,
     class::MethodInfo,
     destructure::{e, ident, member, number},
-    expr::error_expr,
+    hir_build::{error_expr, mk, seq},
     Binding, Checker, FnCtx, FuncSource,
 };
-
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
 
 /// An operator a class implements.
 #[derive(Debug, Clone)]
@@ -217,16 +213,9 @@ impl Checker<'_> {
         for (a, p) in args.into_iter().zip(params) {
             all.push(self.coerce(a, p));
         }
-        let kind = if self.is_virtual(class, m.slot) {
-            ExprKind::CallVirtual {
-                slot: m.slot,
-                args: all,
-            }
-        } else {
-            ExprKind::Call {
-                func: self.direct_func(class, m.slot, m.func),
-                args: all,
-            }
+        let kind = ExprKind::CallVirtual {
+            slot: m.slot,
+            args: all,
         };
         mk(kind, ret, span)
     }
@@ -438,20 +427,15 @@ impl Checker<'_> {
                     target.span,
                 );
                 let value = match write {
-                    Write::Assign(op, v) => self.assign(ctx, op, &target, v, span),
+                    Write::Assign(op, v) => {
+                        self.assign(ctx, op.map(ast::AssignOp::Binary), &target, v, span)
+                    }
                     Write::Update { increment, prefix } => {
                         self.update(ctx, &target, increment, prefix, span)
                     }
                 };
                 let ty = value.ty;
-                return Some(mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(value),
-                    },
-                    ty,
-                    span,
-                ));
+                return Some(seq(stmts, value, ty, span));
             }
         };
         if self.class_op(ty, "[]=", 2).is_none() && self.class_op(ty, "[]", 1).is_none() {
@@ -543,14 +527,7 @@ impl Checker<'_> {
         stmts.push(hir::Stmt::Expr(call));
         let result = self.check_expr(ctx, &old.unwrap_or(value), None);
         let ty = result.ty;
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(result),
-            },
-            ty,
-            span,
-        )
+        seq(stmts, result, ty, span)
     }
 
     /// `place` with its object (and index) held in temporaries, so that it
@@ -633,14 +610,7 @@ impl Checker<'_> {
             return error_expr(span);
         };
         let next = self.store_next(ctx, place, ty, next, &mut stmts, span);
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(if prefix { next } else { old }),
-            },
-            ty,
-            span,
-        )
+        seq(stmts, if prefix { next } else { old }, ty, span)
     }
 
     /// `x op= v` on a variable or element of type `ty`, whose class
@@ -666,13 +636,6 @@ impl Checker<'_> {
             return next;
         }
         let next = self.store_next(ctx, place, ty, next, &mut stmts, span);
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(next),
-            },
-            ty,
-            span,
-        )
+        seq(stmts, next, ty, span)
     }
 }

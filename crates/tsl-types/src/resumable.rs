@@ -41,7 +41,10 @@ use tsl_diagnostics::{
 };
 use tsl_hir::{self as hir, CmpOp, Const, ExprKind, FuncId, LabelId, LocalId, Place, Stmt, Ty};
 
-use crate::hirwalk::{expr_suspends, stmt_suspends};
+use crate::{
+    hir_build::{mk, seq},
+    hirwalk::{expr_suspends, stmt_suspends},
+};
 
 /// Generator, async function, or async generator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,10 +146,6 @@ struct Lower<'g> {
     locals: Vec<hir::Local>,
 }
 
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
-
 fn int(n: i64, span: Span) -> hir::Expr {
     mk(ExprKind::Const(Const::I32(n as i32)), Ty::I32, span)
 }
@@ -180,11 +179,9 @@ fn subst(mut e: hir::Expr, local: LocalId, value: &hir::Expr) -> hir::Expr {
 /// An expression that is never evaluated for its value (a void `?:` whose
 /// branches became statements).
 fn nothing(span: Span) -> hir::Expr {
-    mk(
-        ExprKind::Seq {
-            stmts: Vec::new(),
-            value: Box::new(mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)),
-        },
+    seq(
+        Vec::new(),
+        mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span),
         Ty::Void,
         span,
     )
@@ -1328,7 +1325,7 @@ pub(crate) fn try_lower_sync_async(f: &mut hir::Function, glue: &Glue) -> bool {
     try_body.push(fulfill_and_return(None, fulfill, p_local, ret, span));
     let mut outer_body = vec![Stmt::Let {
         local: p_local,
-        init: crate::zero_value(ret, span),
+        init: crate::stmt::zero_value(ret, span),
     }];
     outer_body.extend(glue.prologue.iter().cloned());
     if can_throw {
@@ -1696,7 +1693,7 @@ pub(crate) fn lower(
         let init = if l == glue.handler {
             int(-1, span)
         } else {
-            crate::zero_value(ty, span)
+            crate::stmt::zero_value(ty, span)
         };
         outer_body.push(Stmt::Let { local: l, init });
     }

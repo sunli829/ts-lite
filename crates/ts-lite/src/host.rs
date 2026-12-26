@@ -56,6 +56,21 @@ pub(crate) struct HostFnDef {
     pub is_async: bool,
 }
 
+impl HostFnDef {
+    /// A function that is not async, without names or documentation.
+    pub(crate) fn new(name: &str, params: Vec<Type>, ret: Type, f: HostFn) -> Self {
+        Self {
+            name: name.to_string(),
+            params,
+            ret,
+            f,
+            param_names: Vec::new(),
+            doc: None,
+            is_async: false,
+        }
+    }
+}
+
 impl HostModule {
     /// An empty module. By convention host module names start with
     /// `host:`.
@@ -83,15 +98,8 @@ impl HostModule {
     /// Rust types that map to TypeScript types ([`TsValue`], plus `()` and
     /// `Result` results); the closure may take `&mut HostCx` first.
     pub fn func<M>(mut self, name: &str, f: impl IntoHostFn<M>) -> Self {
-        self.funcs.push(HostFnDef {
-            name: name.to_string(),
-            params: f.params(),
-            ret: f.ret(),
-            f: f.into_host_fn(),
-            param_names: Vec::new(),
-            doc: None,
-            is_async: false,
-        });
+        self.funcs
+            .push(HostFnDef::new(name, f.params(), f.ret(), f.into_host_fn()));
         self
     }
 
@@ -130,13 +138,8 @@ impl HostModule {
     /// ```
     pub fn async_func<M>(mut self, name: &str, f: impl crate::IntoAsyncHostFn<M>) -> Self {
         self.funcs.push(HostFnDef {
-            name: name.to_string(),
-            params: f.params(),
-            ret: f.ret(),
-            f: f.into_host_fn(),
-            param_names: Vec::new(),
-            doc: None,
             is_async: true,
+            ..HostFnDef::new(name, f.params(), f.ret(), f.into_host_fn())
         });
         self
     }
@@ -149,15 +152,8 @@ impl HostModule {
         ret: Type,
         f: impl Fn(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError> + 'static,
     ) -> Self {
-        self.funcs.push(HostFnDef {
-            name: name.to_string(),
-            params: params.to_vec(),
-            ret,
-            f: Box::new(f),
-            param_names: Vec::new(),
-            doc: None,
-            is_async: false,
-        });
+        self.funcs
+            .push(HostFnDef::new(name, params.to_vec(), ret, Box::new(f)));
         self
     }
 
@@ -170,14 +166,14 @@ impl HostModule {
         f: impl Fn(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError> + 'static,
     ) -> Self {
         self.funcs.push(HostFnDef {
-            name: name.to_string(),
-            params: params.to_vec(),
-            ret,
-            f: Box::new(f),
-            param_names: Vec::new(),
-            doc: None,
             is_async: true,
+            ..HostFnDef::new(name, params.to_vec(), ret, Box::new(f))
         });
+        self
+    }
+
+    pub(crate) fn raw_def(mut self, f: HostFnDef) -> Self {
+        self.funcs.push(f);
         self
     }
 

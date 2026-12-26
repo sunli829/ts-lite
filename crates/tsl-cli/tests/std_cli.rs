@@ -230,3 +230,38 @@ main();
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn every_command_resolves_imports_with_tsconfig() {
+    let dir = std::env::temp_dir().join(format!("tsl_cli_tsconfig_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("库")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write("库/util.ts", "export const n: number = 42;\n");
+    write(
+        "tsconfig.json",
+        r#"{ /* aliases */ "compilerOptions": { "paths": { "@lib/*": ["./库/*"], } } }"#,
+    );
+    write(
+        "main.ts",
+        "import { n } from \"@lib/util\";\nexport function get(): number { return n; }\nconsole.log(n);\n",
+    );
+    let tsl = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tsl"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let config = ["--tsconfig", "tsconfig.json"];
+    let with = |cmd: &[&str], rest: &[&str]| tsl(&[cmd, &config, rest, &["main.ts"]].concat());
+    with(&["check"], &[]);
+    assert_eq!(with(&["run"], &[]), "42\n");
+    with(&["build"], &["-o", "main.tslc"]);
+    assert_eq!(tsl(&["run", "main.tslc"]), "42\n");
+    with(&["build", "--target", "js"], &["-o", "js"]);
+    assert!(with(&["bindgen"], &[]).contains("pub struct Main"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

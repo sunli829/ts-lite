@@ -14,7 +14,10 @@
 
 use tsl_diagnostics::map::{HashMap, HashSet};
 
-use crate::{par, Block, Function, Inst, Program, Var};
+use crate::{
+    cfg::{def_counts, use_counts},
+    par, Function, Inst, Program, Var,
+};
 
 /// Propagates copies in every function.
 pub fn propagate_copies(prog: &mut Program) {
@@ -60,49 +63,15 @@ fn forward(f: &mut Function) {
     }
 }
 
-/// How many times each variable is read.
-fn use_counts(f: &Function) -> Vec<u32> {
-    let mut uses = vec![0u32; f.vars.len()];
-    for block in &f.blocks {
-        for inst in &block.insts {
-            inst.uses(|v| uses[v.0 as usize] += 1);
-        }
-        block.term.uses(|v| uses[v.0 as usize] += 1);
-    }
-    uses
-}
-
-/// Removes the instructions of `block` for which `dead` holds (with their
-/// source locations).
-fn retain(block: &mut Block, mut dead: impl FnMut(usize, &Inst) -> bool) -> bool {
-    let n = block.insts.len();
-    let keep: Vec<bool> = block
-        .insts
-        .iter()
-        .enumerate()
-        .map(|(i, inst)| !dead(i, inst))
-        .collect();
-    if keep.iter().all(|&k| k) {
-        return false;
-    }
-    let mut it = keep.iter();
-    block.insts.retain(|_| *it.next().expect("parallel"));
-    if block.locs.len() == n {
-        let mut it = keep.iter();
-        block.locs.retain(|_| *it.next().expect("parallel"));
-    }
-    true
-}
-
 /// Step 2.
 fn remove_dead(f: &mut Function) -> bool {
     let uses = use_counts(f);
     let mut changed = false;
     for block in &mut f.blocks {
-        changed |= retain(block, |_, inst| match inst {
-            Inst::Copy { dst, src } => dst == src || uses[dst.0 as usize] == 0,
-            Inst::Const { dst, .. } => uses[dst.0 as usize] == 0,
-            _ => false,
+        changed |= block.retain(|_, inst| match inst {
+            Inst::Copy { dst, src } => dst != src && uses[dst.0 as usize] > 0,
+            Inst::Const { dst, .. } => uses[dst.0 as usize] > 0,
+            _ => true,
         });
     }
     changed
@@ -111,17 +80,7 @@ fn remove_dead(f: &mut Function) -> bool {
 /// Step 3.
 fn coalesce(f: &mut Function) -> bool {
     let uses = use_counts(f);
-    let mut defs = vec![0u32; f.vars.len()];
-    for block in &f.blocks {
-        for inst in &block.insts {
-            if let Some(d) = inst.def() {
-                defs[d.0 as usize] += 1;
-            }
-        }
-    }
-    // Variables written outside instructions.
-    let mut special: HashSet<Var> = f.params.iter().copied().collect();
-    special.extend(f.blocks.iter().filter_map(|b| b.handler.map(|(_, v)| v)));
+    let defs = def_counts(f);
     let vars = &f.vars;
     let mut changed = false;
     for block in &mut f.blocks {
@@ -136,7 +95,6 @@ fn coalesce(f: &mut Function) -> bool {
                 || prev.def() != Some(t)
                 || defs[t.0 as usize] != 1
                 || uses[t.0 as usize] != 1
-                || special.contains(&t)
                 || vars[t.0 as usize] != vars[v.0 as usize]
             {
                 continue;
@@ -162,7 +120,7 @@ fn coalesce(f: &mut Function) -> bool {
             gone.insert(i);
         }
         if !gone.is_empty() {
-            retain(block, |i, _| gone.contains(&i));
+            block.retain(|i, _| !gone.contains(&i));
             changed = true;
         }
     }

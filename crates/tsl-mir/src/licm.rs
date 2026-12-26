@@ -161,12 +161,7 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                     continue;
                 }
                 let block = &mut f.blocks[b];
-                let mut inst = block.insts.remove(i);
-                let loc = if i < block.locs.len() {
-                    block.locs.remove(i)
-                } else {
-                    crate::SourceLoc::NONE
-                };
+                let (mut inst, loc) = block.remove(i);
                 if let Some(d) = inst.def() {
                     in_loop.remove(&d);
                 }
@@ -176,28 +171,20 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                         *object = match addrs.get(&src) {
                             Some(&a) => a,
                             None => {
-                                let a = Var(f.vars.len() as u32);
-                                f.vars.push(MTy::I64);
-                                let pre_block = &mut f.blocks[pre];
-                                if pre_block.locs.len() == pre_block.insts.len() {
-                                    pre_block.locs.push(crate::SourceLoc::NONE);
-                                }
-                                pre_block.insts.push(Inst::Convert {
+                                let a = f.new_var(MTy::I64);
+                                let addr = Inst::Convert {
                                     dst: a,
                                     op: ConvOp::NullSafeAddr,
                                     src,
-                                });
+                                };
+                                f.blocks[pre].push(addr, crate::SourceLoc::NONE);
                                 addrs.insert(src, a);
                                 a
                             }
                         };
                     }
                 }
-                let pre_block = &mut f.blocks[pre];
-                if pre_block.locs.len() == pre_block.insts.len() {
-                    pre_block.locs.push(loc);
-                }
-                pre_block.insts.push(inst);
+                f.blocks[pre].push(inst, loc);
                 progress = true;
                 moved = true;
             }

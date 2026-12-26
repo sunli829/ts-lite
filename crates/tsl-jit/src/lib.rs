@@ -420,7 +420,7 @@ impl Jit {
                 .declare_function(&format!("x_{}", h.symbol()), Linkage::Local, &sig)
                 .map_err(|e| JitError(format!("declaring a stub: {e}")))?;
             sctx.func.signature = sig;
-            translate::exit_stub(&mut module, &mut sctx.func, &mut sfctx, id);
+            translate::stubs::exit_stub(&mut module, &mut sctx.func, &mut sfctx, id);
             let defined = module
                 .define_function(stub, &mut sctx)
                 .map_err(|e| JitError(format!("compiling a stub: {e:?}")));
@@ -503,11 +503,11 @@ impl Jit {
             self.ids[i] = Some(id);
             self.callable[i] = true;
             self.helpers.func_sigs[i] = func_sig(f);
-            self.helpers.no_fail[i] = !self.helpers.limits && translate::is_no_fail(f);
+            self.helpers.no_fail[i] = !self.helpers.limits && translate::analysis::is_no_fail(f);
         }
         if !self.helpers.limits {
             let no_gc = &mut self.helpers.no_gc;
-            translate::compute_no_gc(&batch, &self.callable, no_gc);
+            translate::analysis::compute_no_gc(&batch, &self.callable, no_gc);
         }
         let result = self.define_batch(&batch, None);
         if result.is_err() {
@@ -665,7 +665,7 @@ impl Jit {
                 .declare_anonymous_function(&tsig)
                 .map_err(|e| JitError(format!("declaring a trampoline: {e}")))?;
             ctx.func.signature = tsig;
-            translate::trampoline(module, &mut ctx.func, fctx, f, id);
+            translate::stubs::trampoline(module, &mut ctx.func, fctx, f, id);
             let defined = module
                 .define_function(tid, ctx)
                 .map_err(|e| JitError(format!("compiling a trampoline: {e:?}")));

@@ -17,8 +17,11 @@
 //! its shadow everywhere (converted back where a `number` is wanted), so its
 //! floating-point definitions become dead and are removed.
 //!
-//! A successful array access `a[ToIndex(x)]` also narrows the range of `x`
-//! (when already known to be an integer) to valid indices.
+//! An array access `a[ToIndex(x)]` that proves its index valid
+//! ([`Inst::valid_index`]) also narrows the range of `x` (when already known
+//! to be an integer) to valid indices, and so does a comparison with an
+//! element, such as `a[ToIndex(x)] < y`, where it holds: that of `undefined`
+//! never does.
 //!
 //! A call whose arguments for the integer parameters of the callee's
 //! integer version ([`crate::version_int_params`]) are known `i32` integers
@@ -27,7 +30,7 @@
 use tsl_diagnostics::map::{HashMap, HashSet};
 
 use crate::{
-    par, BinOp, Const, ConvOp, FuncId, Function, Inst, IntVersion, MTy, Program, UnOp, Var,
+    par, BinOp, CmpOp, Const, ConvOp, FuncId, Function, Inst, IntVersion, MTy, Program, UnOp, Var,
 };
 
 /// Largest valid array index (lengths are `i32`).
@@ -152,6 +155,9 @@ struct Defs {
     /// `ToIndex(x)` -> the id of a pseudo-definition of `x` after it (the
     /// same value, now known to be a valid index).
     refine: HashMap<(usize, usize), usize>,
+    /// Block -> the ids of such pseudo-definitions where the condition it
+    /// ends with holds.
+    refine_then: HashMap<usize, Vec<usize>>,
     /// Variable -> its definition ids.
     of_var: HashMap<Var, Vec<usize>>,
     /// Number of 64-bit words of a set of definitions.
@@ -183,9 +189,14 @@ impl Defs {
         }
         let n_entry = var.len();
         let mut refine = HashMap::default();
+        let mut refine_then: HashMap<usize, Vec<usize>> = HashMap::default();
+        let mut valid_then: Vec<(usize, Vec<Var>)> = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
             // `ToIndex` results of this block -> their sources.
             let mut index_of: HashMap<Var, Var> = HashMap::default();
+            // Elements read in this block, which may be `undefined`, and
+            // comparisons that only hold when they are not -> those sources.
+            let mut read_at: HashMap<Var, Vec<Var>> = HashMap::default();
             for (ii, inst) in b.insts.iter().enumerate() {
                 let def = inst.def();
                 if let Some(d) = def {
@@ -195,10 +206,7 @@ impl Defs {
                         var.push(d);
                     }
                 }
-                let index = match inst {
-                    Inst::ArrayGet { index, .. } | Inst::ArraySet { index, .. } => Some(*index),
-                    _ => None,
-                };
+                let index = inst.valid_index().map(|(_, index)| index);
                 if let Some(&x) = index.and_then(|t| index_of.get(&t)) {
                     if def != Some(x) {
                         refine.insert((bi, ii), var.len());
@@ -206,15 +214,45 @@ impl Defs {
                         var.push(x);
                     }
                 }
+                let read = match *inst {
+                    Inst::ArrayGet { index, .. } => index_of.get(&index).map(|&x| vec![x]),
+                    Inst::Compare {
+                        op,
+                        ty: MTy::F64,
+                        lhs,
+                        rhs,
+                        ..
+                    } if !matches!(op, CmpOp::Eq | CmpOp::Ne) => {
+                        let of = |v| read_at.get(&v).into_iter().flatten().copied();
+                        Some(of(lhs).chain(of(rhs)).collect())
+                    }
+                    _ => None,
+                };
                 if let Some(d) = def {
                     index_of.remove(&d);
                     index_of.retain(|_, x| *x != d);
+                    read_at.remove(&d);
+                    read_at.values_mut().for_each(|xs| xs.retain(|x| *x != d));
+                    if let Some(mut xs) = read {
+                        xs.retain(|x| *x != d);
+                        read_at.insert(d, xs);
+                    }
                 }
                 if let Inst::ToIndex { dst, src } = *inst {
                     if f.vars[src.0 as usize] == MTy::F64 {
                         index_of.insert(dst, src);
                     }
                 }
+            }
+            if let crate::Terminator::Branch { cond, .. } = b.term {
+                valid_then.extend(read_at.remove(&cond).map(|xs| (bi, xs)));
+            }
+        }
+        for (bi, xs) in valid_then {
+            for x in xs {
+                refine_then.entry(bi).or_default().push(var.len());
+                of_var.entry(x).or_default().push(var.len());
+                var.push(x);
             }
         }
         if var.len() == n_entry || var.len() - n_entry > MAX_DEFS {
@@ -230,6 +268,7 @@ impl Defs {
                 var,
                 at,
                 refine,
+                refine_then,
                 of_var,
                 words,
                 n_entry,
@@ -279,7 +318,11 @@ impl Defs {
             match f.blocks[b].term {
                 crate::Terminator::Jump(t) => flow(t.0 as usize, &s, &mut work),
                 crate::Terminator::Branch { then, else_, .. } => {
-                    flow(then.0 as usize, &s, &mut work);
+                    let mut holds = s.clone();
+                    for &d in self.refine_then.get(&b).into_iter().flatten() {
+                        self.assign(&mut holds, d);
+                    }
+                    flow(then.0 as usize, &holds, &mut work);
                     flow(else_.0 as usize, &s, &mut work);
                 }
                 _ => {}
@@ -337,6 +380,23 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
         }
         loop {
             let mut changed = false;
+            // Joins `range` into that of definition `d`.
+            let mut join = |ranges: &mut [Range], d: usize, range: Range| {
+                let new = ranges[d].join(range);
+                if new != ranges[d] {
+                    changes[d] = changes[d].saturating_add(1);
+                    ranges[d] = if changes[d] > 4 { Range::Top } else { new };
+                    changed = true;
+                }
+            };
+            // The value of `v` in `s`, now known to be a valid index.
+            let valid = |s: &Set, v: Var, ranges: &[Range]| match defs.range(s, v, ranges) {
+                Range::Int(a, b) if a.max(0.0) <= b.min(MAX_INDEX) => {
+                    Range::Int(a.max(0.0), b.min(MAX_INDEX))
+                }
+                Range::Int(..) | Range::Bottom => Range::Bottom,
+                Range::Top => Range::Top,
+            };
             for (bi, b) in f.blocks.iter().enumerate() {
                 let mut s = ins[bi].clone();
                 for (ii, inst) in b.insts.iter().enumerate() {
@@ -346,25 +406,16 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
                                 let r = |v: Var| defs.range(&s, v, &ranges);
                                 transfer(inst, &r, &f.vars)
                             } else {
-                                // A valid index: the same value in
-                                // `0..=MAX_INDEX`.
-                                match defs.range(&s, defs.var[d], &ranges) {
-                                    Range::Int(a, b) if a.max(0.0) <= b.min(MAX_INDEX) => {
-                                        Range::Int(a.max(0.0), b.min(MAX_INDEX))
-                                    }
-                                    Range::Int(..) | Range::Bottom => Range::Bottom,
-                                    Range::Top => Range::Top,
-                                }
+                                valid(&s, defs.var[d], &ranges)
                             };
-                            let new = ranges[d].join(range);
-                            if new != ranges[d] {
-                                changes[d] = changes[d].saturating_add(1);
-                                ranges[d] = if changes[d] > 4 { Range::Top } else { new };
-                                changed = true;
-                            }
+                            join(&mut ranges, d, range);
                         }
                         defs.assign(&mut s, d);
                     }
+                }
+                for &d in defs.refine_then.get(&bi).into_iter().flatten() {
+                    let range = valid(&s, defs.var[d], &ranges);
+                    join(&mut ranges, d, range);
                 }
             }
             if !changed {
@@ -379,8 +430,7 @@ fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
     let mut shadow: HashMap<Var, Var> = HashMap::default();
     for (d, r) in ranges.iter().enumerate() {
         if matches!(r, Range::Int(..)) && !shadow.contains_key(&defs.var[d]) {
-            let s = Var(f.vars.len() as u32);
-            f.vars.push(MTy::I64);
+            let s = f.new_var(MTy::I64);
             shadow.insert(defs.var[d], s);
         }
     }
@@ -682,12 +732,8 @@ fn is_pure(inst: &Inst) -> bool {
 /// Removes pure definitions of variables nothing reads.
 fn remove_dead(f: &mut Function) {
     loop {
-        let mut uses = vec![0u32; f.vars.len()];
+        let mut uses = crate::cfg::use_counts(f);
         for b in &f.blocks {
-            for inst in &b.insts {
-                inst.uses(|v| uses[v.0 as usize] += 1);
-            }
-            b.term.uses(|v| uses[v.0 as usize] += 1);
             if let Some((_, c)) = b.handler {
                 uses[c.0 as usize] += 1;
             }
@@ -697,24 +743,10 @@ fn remove_dead(f: &mut Function) {
         }
         let mut removed = false;
         for b in &mut f.blocks {
-            let keep: Vec<bool> = b
-                .insts
-                .iter()
-                .map(|inst| match inst.def() {
-                    Some(d) if is_pure(inst) => uses[d.0 as usize] > 0,
-                    _ => true,
-                })
-                .collect();
-            if keep.iter().all(|&k| k) {
-                continue;
-            }
-            removed = true;
-            let mut k = keep.iter();
-            b.insts.retain(|_| *k.next().unwrap());
-            if !b.locs.is_empty() {
-                let mut k = keep.iter();
-                b.locs.retain(|_| *k.next().unwrap());
-            }
+            removed |= b.retain(|_, inst| match inst.def() {
+                Some(d) if is_pure(inst) => uses[d.0 as usize] > 0,
+                _ => true,
+            });
         }
         if !removed {
             break;

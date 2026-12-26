@@ -46,6 +46,11 @@ pub fn generate_rust_bindings(struct_name: &str, module: &CompiledModule) -> Str
             continue;
         };
         let rust_name = to_snake_case(exp.name);
+        if let Some((_, other, ..)) = fields.iter().find(|f| f.0 == rust_name) {
+            let reason = format!("the same Rust name as `{other}`");
+            skipped.push((exp.name.to_string(), reason));
+            continue;
+        }
         fields.push((rust_name, exp.name.to_string(), params, ret));
     }
 
@@ -84,7 +89,7 @@ pub fn generate_rust_bindings(struct_name: &str, module: &CompiledModule) -> Str
             let _ = write!(sig_args, ", arg{i}: {ty}");
             call_args.push(format!("arg{i}"));
         }
-        let call_tuple = format_arg_tuple(&call_args);
+        let call_tuple = format_tuple(&call_args);
         let _ = writeln!(
             out,
             "    pub fn {rust_name}({sig_args}) -> ts_lite::Result<{ret}> {{"
@@ -97,32 +102,23 @@ pub fn generate_rust_bindings(struct_name: &str, module: &CompiledModule) -> Str
     out
 }
 
+/// The Rust type whose [`crate::TsValue::ts_type`] is `ty`.
 fn rust_param_type(ty: Type) -> Option<String> {
-    match ty {
-        Type::F64 => Some("f64".into()),
-        Type::F32 => Some("f32".into()),
-        Type::I32 => Some("i32".into()),
-        Type::I64 => Some("i64".into()),
-        Type::U8 => Some("u8".into()),
-        Type::Bool => Some("bool".into()),
-        Type::Str => Some("String".into()),
-        _ => {
-            if let Some(elem) = ty.elem() {
-                return Some(format!("Vec<{}>", rust_param_type(elem)?));
+    Some(match ty {
+        Type::F64 => "f64".into(),
+        Type::U8 => "u8".into(),
+        Type::Bool => "bool".into(),
+        Type::Str => "String".into(),
+        _ if ty.is_union() => {
+            // (`Option<T>` is `T | null`, not `T | undefined`.)
+            let inner = ty.members().into_iter().find(|&m| m != Type::Null)?;
+            if ty != Type::union([inner, Type::Null]) {
+                return None;
             }
-            if ty.is_union() {
-                let members: Vec<Type> = ty
-                    .members()
-                    .into_iter()
-                    .filter(|&m| m != Type::Null && m != Type::Undefined)
-                    .collect();
-                if members.len() == 1 && ty.members().contains(&Type::Null) {
-                    return Some(format!("Option<{}>", rust_param_type(members[0])?));
-                }
-            }
-            None
+            format!("Option<{}>", rust_param_type(inner)?)
         }
-    }
+        _ => format!("Vec<{}>", rust_param_type(ty.elem()?)?),
+    })
 }
 
 fn rust_ret_type(ty: Type) -> Option<String> {
@@ -134,67 +130,38 @@ fn rust_ret_type(ty: Type) -> Option<String> {
 }
 
 fn format_tuple(items: &[String]) -> String {
-    match items.len() {
-        0 => "()".into(),
-        1 => format!("({},)", items[0]),
+    match items {
+        [one] => format!("({one},)"),
         _ => format!("({})", items.join(", ")),
     }
 }
 
-fn format_arg_tuple(items: &[String]) -> String {
-    match items.len() {
-        0 => "()".into(),
-        1 => format!("({},)", items[0]),
-        _ => format!("({})", items.join(", ")),
-    }
-}
-
-fn to_snake_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for (i, ch) in s.chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if i > 0 {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
+/// The Rust method for export `name`: in snake case, with a `_` appended to
+/// what cannot name one (`self`; `bind` is the wrapper's constructor).
+fn to_snake_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() && i > 0 {
+            out.push('_');
         }
+        out.push(match ch {
+            '$' => '_',
+            ch => ch.to_ascii_lowercase(),
+        });
     }
-    if matches!(
-        out.as_str(),
-        "type"
-            | "match"
-            | "fn"
-            | "let"
-            | "mut"
-            | "ref"
-            | "self"
-            | "Self"
-            | "loop"
-            | "move"
-            | "use"
-            | "mod"
-            | "pub"
-            | "struct"
-            | "enum"
-            | "impl"
-            | "trait"
-            | "where"
-            | "async"
-            | "await"
-            | "in"
-            | "as"
-            | "break"
-            | "continue"
-            | "return"
-            | "if"
-            | "else"
-            | "for"
-            | "while"
-    ) {
-        format!("r#{out}")
-    } else {
-        out
+    match out.as_str() {
+        "self" | "super" | "crate" | "_" | "bind" => out + "_",
+        name if KEYWORDS.contains(&name) => format!("r#{out}"),
+        _ => out,
     }
 }
+
+/// Rust's keywords (all editions, reserved ones too) that can be raw
+/// identifiers.
+const KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
+    "virtual", "where", "while", "yield",
+];

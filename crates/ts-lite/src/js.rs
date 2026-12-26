@@ -5,11 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
+use tsl_diagnostics::{codes, Diagnostic, Diagnostics, Span};
 use tsl_js::Program;
 pub use tsl_js::{Jsx, RUNTIME as JS_RUNTIME};
 
-use crate::{render_errors_first, Error, Result, Vm};
+use crate::{Error, Result, Vm};
 
 /// How [`Vm::compile_js`] emits a program.
 #[derive(Clone, Debug)]
@@ -150,7 +150,7 @@ impl Vm {
         // (What is slow in ts-lite's own VM is not in the engine's.)
         let mut modules = checked.map_err(|mut d| {
             d.retain(|d| !d.is_perf());
-            self.compile_error(d)
+            Error::compile(&self.sources, d)
         })?;
         modules.warnings.retain(|d| !d.is_perf());
         self.warnings = modules.warnings;
@@ -161,10 +161,7 @@ impl Vm {
             .collect();
         // (Every module's names: what is only a type may come from any.)
         let sources = &self.sources;
-        let all = (0..sources.len()).map(|i| {
-            let f = sources.file(FileId(i as u32));
-            (f.name.as_str(), f.text.as_str())
-        });
+        let all = (sources.iter()).map(|(_, f)| (f.name.as_str(), f.text.as_str()));
         // (The embedder's modules hold what they declare.)
         let host = |path: &str| !modules.files.iter().any(|f| sources.file(*f).name == path);
         let program = Program::with_hosts(all, &host, &|from, spec| {
@@ -236,18 +233,11 @@ impl Vm {
             }
         }
         if diags.has_errors() {
-            return Err(self.compile_error(diags));
+            return Err(Error::compile(&self.sources, diags));
         }
         Ok(JsProgram {
             modules: out,
             runtime: options.runtime.clone(),
         })
-    }
-
-    fn compile_error(&self, diagnostics: Diagnostics) -> Error {
-        Error::Compile {
-            rendered: render_errors_first(&self.sources, &diagnostics),
-            diagnostics,
-        }
     }
 }

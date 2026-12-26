@@ -11,7 +11,7 @@ use tsl_syntax::ast;
 
 use crate::{
     class::StaticMember,
-    expr::{error_expr, mk},
+    hir_build::{error_expr, mk},
     Binding, CheckState, Checker, FnCtx, RetMode,
 };
 
@@ -451,7 +451,7 @@ impl Checker<'_> {
                         "`__isType` takes 1 type argument and 1 argument",
                         span,
                     );
-                    return crate::expr::error_expr(span);
+                    return error_expr(span);
                 };
                 let target = self.resolve_type_in(ctx, t);
                 let x = self.check_expr(ctx, arg, None);
@@ -472,11 +472,11 @@ impl Checker<'_> {
             IntrinsicFn::IsArray | IntrinsicFn::IsIterable => {
                 let [arg] = args else {
                     self.error(codes::ARG_COUNT, "this intrinsic takes 1 argument", span);
-                    return crate::expr::error_expr(span);
+                    return error_expr(span);
                 };
                 let x = self.check_expr(ctx, arg, None);
                 if x.ty == Ty::Error {
-                    return crate::expr::error_expr(span);
+                    return error_expr(span);
                 }
                 let t = x.ty;
                 let known = |v: bool, x: hir::Expr| hir::Expr {
@@ -527,7 +527,7 @@ impl Checker<'_> {
                 "`__sameType` takes 1 type argument and 1 argument",
                 span,
             );
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         };
         let target = self.resolve_type_in(ctx, t);
         let x = self.check_expr(ctx, arg, None);
@@ -550,7 +550,7 @@ impl Checker<'_> {
         hir::Expr {
             kind: hir::ExprKind::Seq {
                 stmts,
-                value: Box::new(crate::zero_value(target, span)),
+                value: Box::new(crate::stmt::zero_value(target, span)),
             },
             ty: target,
             span,

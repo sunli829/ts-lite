@@ -8,7 +8,7 @@ use std::{
 use ts_lite::Vm;
 use tsl_doc::{generate_docs, write_html_site, DocConfig, ModuleCategory, ModuleInput, Theme};
 
-use crate::new_vm;
+use crate::{args::Settings, read_text, CommandResult, Failure};
 
 pub(crate) const DOC_USAGE: &str = "\
 usage: tsl doc [options] [file.ts | dir]...
@@ -28,121 +28,55 @@ options:
   --ext-dir <dir>       Include TS modules from extensions in a directory
   -h, --help            Show this help message";
 
-pub(crate) fn run_doc(args: &[String]) -> ExitCode {
+pub(crate) fn run_doc(args: &[String]) -> CommandResult {
     let mut out_dir = PathBuf::from("docs-html");
     let mut title: Option<String> = None;
     let mut theme = Theme::Auto;
     let mut include_std = true;
     let mut include_prelude = true;
     let mut excludes: Vec<String> = Vec::new();
-    let mut custom_css_path: Option<String> = None;
+    let mut custom_css: Option<String> = None;
     let mut exts: Vec<String> = Vec::new();
     let mut ext_dirs: Vec<String> = Vec::new();
     let mut inputs: Vec<String> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
+    let usage = |message: String| Failure::Usage(Some(message), DOC_USAGE);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            let value = args.next().cloned();
+            value.ok_or_else(|| usage(format!("option `{arg}` needs a value")))
+        };
+        match arg.as_str() {
             "-h" | "--help" => {
                 println!("{DOC_USAGE}");
-                return ExitCode::SUCCESS;
+                return Ok(ExitCode::SUCCESS);
             }
             "--no-std" | "--no-stdlib" => {
                 include_std = false;
                 include_prelude = false;
-                i += 1;
             }
-            "--no-prelude" => {
-                include_prelude = false;
-                i += 1;
-            }
-            "-o" | "--out" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `{a}` requires a directory path\n{DOC_USAGE}");
-                    return ExitCode::from(2);
-                }
-                out_dir = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--title" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `--title` requires a value\n{DOC_USAGE}");
-                    return ExitCode::from(2);
-                }
-                title = Some(args[i + 1].clone());
-                i += 2;
-            }
+            "--no-prelude" => include_prelude = false,
+            "-o" | "--out" => out_dir = PathBuf::from(value()?),
+            "--title" => title = Some(value()?),
             "--theme" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `--theme` requires a theme name\n{DOC_USAGE}");
-                    return ExitCode::from(2);
-                }
-                match Theme::parse(&args[i + 1]) {
-                    Some(t) => theme = t,
-                    None => {
-                        eprintln!(
-                            "error: unknown theme `{}` (expected: auto, light, dark, tokyo-night, solarized, forest)",
-                            args[i + 1]
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 2;
+                let name = value()?;
+                theme = Theme::parse(&name).ok_or_else(|| {
+                    Failure::Setup(format!(
+                        "unknown theme `{name}` (expected: auto, light, dark, tokyo-night, solarized, forest)"
+                    ))
+                })?;
             }
-            "--exclude" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `--exclude` requires a pattern\n{DOC_USAGE}");
-                    return ExitCode::from(2);
-                }
-                excludes.push(args[i + 1].to_ascii_lowercase());
-                i += 2;
-            }
-            "--custom-css" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `--custom-css` requires a file path\n{DOC_USAGE}");
-                    return ExitCode::from(2);
-                }
-                custom_css_path = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--ext" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `--ext` requires a module path\n{DOC_USAGE}");
-                    return ExitCode::from(2);
-                }
-                exts.push(args[i + 1].clone());
-                i += 2;
-            }
-            "--ext-dir" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `--ext-dir` requires a directory path\n{DOC_USAGE}");
-                    return ExitCode::from(2);
-                }
-                ext_dirs.push(args[i + 1].clone());
-                i += 2;
-            }
+            "--exclude" => excludes.push(value()?.to_ascii_lowercase()),
+            "--custom-css" => custom_css = Some(read_text(value()?)?),
+            "--ext" => exts.push(value()?),
+            "--ext-dir" => ext_dirs.push(value()?),
             other if other.starts_with('-') => {
-                eprintln!("error: unknown option `{other}`\n{DOC_USAGE}");
-                return ExitCode::from(2);
+                return Err(usage(format!("unknown option `{other}`")));
             }
-            _ => {
-                inputs.push(args[i].clone());
-                i += 1;
-            }
+            _ => inputs.push(arg.clone()),
         }
     }
-
-    let custom_css = match custom_css_path {
-        Some(path) => match std::fs::read_to_string(&path) {
-            Ok(css) => Some(css),
-            Err(e) => {
-                eprintln!("error: cannot read custom CSS `{path}`: {e}");
-                return ExitCode::from(2);
-            }
-        },
-        None => None,
-    };
 
     let is_excluded = |name: &str, label: Option<&str>| -> bool {
         if excludes.is_empty() {
@@ -161,14 +95,11 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
     for raw in &inputs {
         let path = Path::new(raw);
         if !path.exists() {
-            eprintln!("error: path `{raw}` does not exist");
-            return ExitCode::from(2);
+            return Err(Failure::Setup(format!("path `{raw}` does not exist")));
         }
         let mut files = Vec::new();
-        if let Err(e) = collect_ts_files(path, &mut files) {
-            eprintln!("error: cannot scan `{raw}`: {e}");
-            return ExitCode::FAILURE;
-        }
+        collect_ts_files(path, &mut files)
+            .map_err(|e| Failure::Other(format!("cannot scan `{raw}`: {e}")))?;
         files.sort();
         let base_dir = if path.is_dir() {
             Some(path)
@@ -188,13 +119,7 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
             if is_excluded(&mod_name, Some(&full_label)) {
                 continue;
             }
-            let source = match std::fs::read_to_string(&file) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: cannot read `{}`: {e}", file.display());
-                    return ExitCode::FAILURE;
-                }
-            };
+            let source = read_text(&file)?;
             modules.push(ModuleInput {
                 name: mod_name,
                 category: ModuleCategory::Project,
@@ -208,20 +133,13 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
     // 2. Standard library & loaded extensions' TS modules (never Rust host
     //    modules)
     if include_std || !exts.is_empty() || !ext_dirs.is_empty() {
-        let vm = match new_vm(
-            false,
-            include_std,
-            Default::default(),
-            &exts,
-            &ext_dirs,
-            Vec::new(),
-        ) {
-            Ok(vm) => vm,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
+        let settings = Settings {
+            enable_std: include_std,
+            exts,
+            ext_dirs,
+            ..Settings::default()
         };
+        let vm = settings.vm(false, Vec::new())?;
         for (name, src) in vm.ts_modules() {
             if !include_std && ts_lite::Vm::is_builtin_std_module(name) {
                 continue;
@@ -279,13 +197,12 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
     );
 
     let total_symbols: usize = site.modules.iter().map(|m| m.items.len()).sum();
-    if let Err(e) = write_html_site(&site, &out_dir) {
-        eprintln!(
-            "error: failed to write documentation to `{}`: {e}",
+    write_html_site(&site, &out_dir).map_err(|e| {
+        Failure::Other(format!(
+            "failed to write documentation to `{}`: {e}",
             out_dir.display()
-        );
-        return ExitCode::FAILURE;
-    }
+        ))
+    })?;
 
     println!(
         "Generated documentation for {} module(s) ({} symbol(s)) -> {} (theme: {})",
@@ -294,7 +211,7 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
         out_dir.join("index.html").display(),
         theme.as_str()
     );
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
 fn collect_ts_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {

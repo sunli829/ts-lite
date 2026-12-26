@@ -8,6 +8,7 @@
 use std::fmt::{self, Write as _};
 
 pub mod map;
+pub mod names;
 pub mod timing;
 
 /// Identifies a file inside a [`SourceMap`].
@@ -272,6 +273,16 @@ impl SourceMap {
         &self.files[id.0 as usize]
     }
 
+    /// The files and their ids.
+    pub fn iter(&self) -> impl Iterator<Item = (FileId, &SourceFile)> {
+        (self.files.iter().enumerate()).map(|(i, f)| (FileId(i as u32), f))
+    }
+
+    /// The first file of this name.
+    pub fn find(&self, name: &str) -> Option<FileId> {
+        self.iter().find(|(_, f)| f.name == name).map(|(id, _)| id)
+    }
+
     /// Renders one diagnostic in a rustc-like layout.
     pub fn render(&self, d: &Diagnostic) -> String {
         let mut out = String::new();
@@ -374,8 +385,6 @@ pub mod codes {
     pub const REFLECTION: &str = "TSL1007";
     pub const IMPLICIT_ANY: &str = "TSL1008";
     pub const PROTOTYPE: &str = "TSL1010";
-    /// The `any` type (not supported: design doc 11.14).
-    pub const ANY: &str = "TSL1011";
     /// Intersection types that cannot be merged (classes, unions).
     pub const INTERSECTION: &str = "TSL1012";
     /// What a JavaScript build cannot express.

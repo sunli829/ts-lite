@@ -7,10 +7,7 @@
 use tsl_hir::Intrinsic;
 
 use crate::{
-    array::{ElemLayout, PRIM_REF},
-    num, str_ref,
-    string::MAX_LENGTH,
-    Heap, Raw, RuntimeError, StrBuilder, Units,
+    array::ElemLayout, num, str_ref, string::MAX_LENGTH, Heap, Raw, RuntimeError, StrBuilder, Units,
 };
 
 /// Where `console.log` / `console.error` write (host data of the VM; when
@@ -445,11 +442,7 @@ fn length_error() -> RuntimeError {
 
 impl Heap {
     fn str_array(&mut self, parts: &[Raw]) -> Raw {
-        let layout = ElemLayout {
-            size: 8,
-            is_ref: true,
-            prim: PRIM_REF,
-        };
+        let layout = ElemLayout::REFS;
         let arr = self.alloc_array(layout, parts.len() as u32);
         for (i, &p) in parts.iter().enumerate() {
             // SAFETY: `arr` was just allocated with this many elements.

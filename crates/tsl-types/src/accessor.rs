@@ -6,36 +6,31 @@
 //! read through the getter first). Reading a method without calling it
 //! creates a closure capturing the receiver.
 
-use tsl_diagnostics::{codes, map::HashMap, Span};
-use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty};
+use tsl_diagnostics::{
+    codes,
+    map::HashMap,
+    names::{getter, setter},
+    Span,
+};
+use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
 use tsl_syntax::ast;
 
 use crate::{
     class::MethodInfo,
     destructure::{e, ident, member, name_expr},
-    expr::error_expr,
+    hir_build::{error_expr, mk, seq},
+    synth::{return_call, Params},
     Binding, Checker, FnCtx,
 };
 
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
-
-/// A write through an accessor.
+/// A write to a place that is no variable or field: through an accessor or
+/// an index operator, or to a property of an `any`.
 #[derive(Clone, Copy)]
 pub(crate) enum Write<'e> {
     /// `o.x = v` or `o.x op= v`.
     Assign(Option<ast::BinaryOp>, &'e ast::Expr),
     /// `o.x++` and friends.
     Update { increment: bool, prefix: bool },
-}
-
-pub(crate) fn getter(name: &str) -> String {
-    format!("get#{name}")
-}
-
-pub(crate) fn setter(name: &str) -> String {
-    format!("set#{name}")
 }
 
 /// Bound-method adapters, by class and method name.
@@ -177,21 +172,16 @@ impl Checker<'_> {
                 let value = match self.accessor_write(ctx, &target, write, span) {
                     Some(v) => v,
                     None => match write {
-                        Write::Assign(op, v) => self.assign(ctx, op, &target, v, span),
+                        Write::Assign(op, v) => {
+                            self.assign(ctx, op.map(ast::AssignOp::Binary), &target, v, span)
+                        }
                         Write::Update { increment, prefix } => {
                             self.update(ctx, &target, increment, prefix, span)
                         }
                     },
                 };
                 let ty = value.ty;
-                return Some(mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(value),
-                    },
-                    ty,
-                    span,
-                ));
+                return Some(seq(stmts, value, ty, span));
             }
         };
         // `length` of a string (read-only) or an array (shortens it).
@@ -314,14 +304,7 @@ impl Checker<'_> {
         stmts.push(hir::Stmt::Expr(call));
         let result = self.check_expr(ctx, &old.unwrap_or(value), None);
         let ty = result.ty;
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(result),
-            },
-            ty,
-            span,
-        )
+        seq(stmts, result, ty, span)
     }
 
     /// `o.method` without a call: a closure capturing `o` that calls the
@@ -335,12 +318,12 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let ret = self.method_ret(m.func, span);
         let params = self.funcs[m.func.0 as usize].params.clone();
-        let fty = Ty::func(params.clone(), ret);
+        let fty = Ty::func(params, ret);
         let key = (class, m.name.clone());
         let w = match self.bound_methods.get(&key) {
             Some(&w) => w,
             None => {
-                let w = self.bound_adapter(class, m, &params, ret, fty, span);
+                let w = self.bound_adapter(class, m, fty, span);
                 self.bound_methods.insert(key, w);
                 w
             }
@@ -355,65 +338,23 @@ impl Checker<'_> {
         )
     }
 
+    /// The function of closures of type `fty` that call method `m` of the
+    /// object of `class` they capture.
     pub(crate) fn bound_adapter(
         &mut self,
         class: usize,
         m: &MethodInfo,
-        params: &[Ty],
-        ret: Ty,
         fty: Ty,
         span: Span,
     ) -> FuncId {
+        let (_, ret) = fty.signature().expect("a function type");
         let recv_ty = self.classes[class].ty;
-        let mut locals = vec![hir::Local {
-            name: "<closure>".into(),
-            ty: fty,
-            boxed: false,
-        }];
-        let mut args = vec![mk(ExprKind::Load(Place::Capture(0)), recv_ty, span)];
-        for (i, &ty) in params.iter().enumerate() {
-            locals.push(hir::Local {
-                name: format!("<arg{i}>"),
-                ty,
-                boxed: false,
-            });
-            args.push(mk(
-                ExprKind::Load(Place::Local(LocalId(i as u32 + 1))),
-                ty,
-                span,
-            ));
-        }
-        let kind = if self.is_virtual(class, m.slot) {
-            ExprKind::CallVirtual { slot: m.slot, args }
-        } else {
-            ExprKind::Call {
-                func: self.direct_func(class, m.slot, m.func),
-                args,
-            }
-        };
-        let call = mk(kind, ret, span);
-        let body = crate::return_call(call, ret);
+        let params = Params::closure(fty, span);
+        let mut args = vec![params.captured(recv_ty)];
+        args.extend(params.args());
+        let kind = ExprKind::CallVirtual { slot: m.slot, args };
+        let body = return_call(mk(kind, ret, span), ret);
         let name = format!("<bound {}.{}>", self.classes[class].name, m.name);
-        let w = FuncId(self.funcs.len() as u32);
-        self.push_synth_func(crate::SynthFunc {
-            name: name.clone(),
-            params: params.to_vec(),
-            ret: Some(ret),
-            hir: Some(hir::Function {
-                name,
-                params: (0..locals.len() as u32).map(LocalId).collect(),
-                ret,
-                locals,
-                body,
-                span,
-                captures: Some(vec![hir::Capture {
-                    ty: recv_ty,
-                    boxed: false,
-                }]),
-            }),
-            this_class: None,
-            class_scope: None,
-        });
-        w
+        self.build_func(name, params, ret, body, &[recv_ty])
     }
 }

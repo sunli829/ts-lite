@@ -1110,14 +1110,6 @@ pub struct ITable {
     pub methods: Vec<u32>,
 }
 
-/// Whether a class field is not a property of the object (not listed by
-/// `Object.keys`, `JSON.stringify`, `console.log`): a private field `#x`,
-/// or a field the compiler adds (`m#fn` for methods and accessors of
-/// object literals, `x#cap` for variables captured by local classes).
-pub fn is_hidden_field(name: &str) -> bool {
-    name.starts_with('#') || name.ends_with("#fn") || name.ends_with("#cap")
-}
-
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Class {
     pub name: String,
@@ -1190,6 +1182,12 @@ pub struct Program {
 }
 
 impl Program {
+    /// The class of objects of GC type `type_id`, when the types of the
+    /// classes start at `first_class`.
+    pub fn class_of_type(&self, type_id: u32, first_class: u32) -> Option<&Class> {
+        self.classes.get(type_id.checked_sub(first_class)? as usize)
+    }
+
     /// Appends the frames of function `func` at `loc`, innermost first: one
     /// per function inlined there, then `func` itself (see
     /// [`Self::format_frame`]).
@@ -1224,5 +1222,8 @@ impl Program {
 
 /// Fingerprint of the bytecode and MIR definitions, stored by precompiled
 /// binaries so that one built by another version is rejected rather than
-/// misread: changes whenever this file or `tsl_mir`'s does.
-pub const SCHEMA_HASH: u64 = tsl_mir::fnv1a(include_str!("lib.rs"), tsl_mir::SCHEMA_HASH);
+/// misread: changes whenever this crate's files with them or `tsl_mir`'s do.
+pub const SCHEMA_HASH: u64 = tsl_mir::hash_files(
+    &[include_str!("lib.rs"), include_str!("itable_index.rs")],
+    tsl_mir::SCHEMA_HASH,
+);

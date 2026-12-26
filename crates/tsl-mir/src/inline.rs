@@ -890,13 +890,7 @@ fn inlinable_cfg(f: &Function, fi: usize, leaves: &[bool]) -> Option<CfgBody> {
         .enumerate()
         .map(|(bi, b)| {
             if color[bi] == 0 {
-                Block {
-                    insts: Vec::new(),
-                    locs: Vec::new(),
-                    term: Terminator::Unreachable,
-                    term_loc: SourceLoc::NONE,
-                    handler: None,
-                }
+                Block::empty(Terminator::Unreachable, SourceLoc::NONE)
             } else {
                 b.clone()
             }

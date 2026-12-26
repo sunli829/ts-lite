@@ -1,0 +1,25 @@
+console.log: HttpError: nope
+    at x {
+  status: 404
+}
+console.log: {
+  e: HttpError: nope
+      at x {
+    status: 404
+  }
+}
+console.log: Error: out
+    at y {
+  code: 'E1',
+  [cause]: 'why'
+}
+console.log: {
+  d: Error: deep
+      at z {
+    list: [ [Object] ],
+    [cause]: HttpError: inner
+        at w {
+      status: 404
+    }
+  }
+}

@@ -26,7 +26,7 @@ pub(crate) fn rewrite(
     options: &Options<'_>,
 ) -> Result<Edits, Vec<Error>> {
     // Mapped expressions are made to parse, with every place as it was.
-    let (parsable, mapped) = tsl_syntax::mapped_rewrites(text);
+    let (parsable, mapped) = tsl_syntax::mapped_rewrites(path, text);
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &parsable, source_type(path)).parse();
     if !parsed.diagnostics.is_empty() {

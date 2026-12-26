@@ -27,7 +27,8 @@ pub fn eliminate_bounds_checks(prog: &mut Program) {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct Facts {
-    /// Variables proven `>= 0` (`I32`) or `>= 0.0` (non-NaN `F64`).
+    /// Variables proven to be `>= 0` and, for `F64`, whole numbers (or
+    /// infinite): an index of another number is that of no element.
     non_neg: HashSet<Var>,
     /// Variables whose exact value is `array.length` (either `I32` from
     /// `ArrayLen`, or `F64` from `Convert(I32 -> F64)` of one).
@@ -193,7 +194,6 @@ impl Facts {
 
     fn apply_inst(
         &mut self,
-        f: &Function,
         bi: usize,
         ii: usize,
         inst: &Inst,
@@ -207,7 +207,7 @@ impl Facts {
                         self.non_neg.insert(dst);
                         self.const_i32.insert(dst, k);
                     }
-                    Const::F64(x) if x >= 0.0 && x.is_finite() => {
+                    Const::F64(x) if x >= 0.0 && x.is_finite() && x.fract() == 0.0 => {
                         self.non_neg.insert(dst);
                         self.const_f64.insert(dst, x.to_bits());
                     }
@@ -238,9 +238,9 @@ impl Facts {
                 }
             }
             Inst::ToIndex { dst, src } => {
-                // If `ToIndex` succeeds, `(dst as f64) == src`, so all
-                // non-negativity and `< arr.len` facts transfer to `dst`.
-                let nn = self.non_neg.contains(&src);
+                // `dst` is `src`, or -1 when that is not a possible index: it
+                // is below what `src` is below. It is not negative when `src`
+                // is a whole number that is small enough (below a length).
                 let lt: Vec<Var> = self
                     .lt_len
                     .iter()
@@ -253,6 +253,7 @@ impl Facts {
                     .filter(|&&(x, _)| x == src)
                     .map(|&(_, a)| a)
                     .collect();
+                let nn = self.non_neg.contains(&src) && !(lt.is_empty() && le.is_empty());
                 self.kill_var(dst);
                 if nn {
                     self.non_neg.insert(dst);
@@ -314,14 +315,10 @@ impl Facts {
                     self.cmps.insert(dst, (op, ty, lhs, rhs));
                 }
             }
-            Inst::ArrayGet {
-                dst, array, index, ..
-            } => {
-                // If `ArrayGet` succeeds, `0 <= index < array.length` is proven
-                // for subsequent accesses unless `dst` overwrites `array` or
-                // `index`.
+            Inst::ArrayGet { dst, .. } => {
                 self.kill_var(dst);
-                if dst != array && dst != index {
+                let valid = inst.valid_index();
+                if let Some((array, index)) = valid.filter(|&(a, i)| dst != a && dst != i) {
                     self.non_neg.insert(index);
                     self.lt_len.insert((index, array));
                     self.le_len.insert((index, array));
@@ -359,9 +356,12 @@ impl Facts {
                 self.invalidate_lengths();
             }
             _ => {
-                let _ = f;
                 if let Some(d) = inst.def() {
                     self.kill_var(d);
+                }
+                // (Such as reading a property through an accessor.)
+                if inst.may_call() {
+                    self.invalidate_lengths();
                 }
             }
         }
@@ -369,7 +369,7 @@ impl Facts {
 
     fn refine_branch(&self, cond: Var, taken: bool) -> Facts {
         let mut out = self.clone();
-        let Some(&(op, _ty, lhs, rhs)) = self.cmps.get(&cond) else {
+        let Some(&(op, ty, lhs, rhs)) = self.cmps.get(&cond) else {
             return out;
         };
         let eff = if taken {
@@ -404,8 +404,9 @@ impl Facts {
                     out.lt_len.insert((a, arr));
                     out.le_len.insert((a, arr));
                 }
-                // If `a >= 0`, then `b >= 0` (in fact `> 0`).
-                if self.non_neg.contains(&a) {
+                // If `a >= 0`, then `b >= 0` (in fact `> 0`; but an `F64` may
+                // be no whole number).
+                if ty == MTy::I32 && self.non_neg.contains(&a) {
                     out.non_neg.insert(b);
                 }
             }
@@ -431,7 +432,7 @@ impl Facts {
                 for arr in lt_arrs {
                     out.lt_len.insert((a, arr));
                 }
-                if self.non_neg.contains(&a) {
+                if ty == MTy::I32 && self.non_neg.contains(&a) {
                     out.non_neg.insert(b);
                 }
             }
@@ -460,7 +461,7 @@ fn run_dataflow(
             };
             let block = &f.blocks[bi];
             for (ii, inst) in block.insts.iter().enumerate() {
-                cur.apply_inst(f, bi, ii, inst, assumed_in_bounds_sets);
+                cur.apply_inst(bi, ii, inst, assumed_in_bounds_sets);
             }
             let mut propagate = |target: usize, facts: Facts| match &mut in_facts[target] {
                 None => {
@@ -538,7 +539,7 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
                     }
                     break;
                 }
-                cur.apply_inst(f, bi, k, inst, &assumed_sets);
+                cur.apply_inst(bi, k, inst, &assumed_sets);
             }
         }
         if to_remove.is_empty() {
@@ -554,10 +555,8 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
         let Some(mut cur) = in_facts[bi].clone() else {
             continue;
         };
-        let n_insts = f.blocks[bi].insts.len();
-        for ii in 0..n_insts {
-            let inst = f.blocks[bi].insts[ii].clone();
-            match &mut f.blocks[bi].insts[ii] {
+        for (ii, inst) in f.blocks[bi].insts.iter_mut().enumerate() {
+            match inst {
                 Inst::ArrayGet {
                     array,
                     index,
@@ -576,7 +575,7 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
                 }
                 _ => {}
             }
-            cur.apply_inst(f, bi, ii, &inst, &assumed_sets);
+            cur.apply_inst(bi, ii, inst, &assumed_sets);
         }
     }
 
@@ -623,23 +622,14 @@ fn version_counted_loops(f: &mut Function) {
         let head_fast_id = clone_fast_loop(f, &cand);
 
         let slow_head = BlockId(cand.head as u32);
-        let new_var = |f: &mut Function, ty: MTy| -> Var {
-            let v = Var(f.vars.len() as u32);
-            f.vars.push(ty);
-            v
-        };
-
         // Helper to append a guard block: checks `cond`; if true continues to
         // next block, else branches to `slow_head`.
         let mut cur_bb = cand.pre;
         let emit_guard = |f: &mut Function, cur: &mut usize, insts: Vec<Inst>, cond: Var| {
             let next_id = BlockId(f.blocks.len() as u32);
             let loc = f.blocks[*cur].term_loc;
-            let n = insts.len();
-            f.blocks[*cur].insts.extend(insts);
-            if !f.blocks[*cur].locs.is_empty() {
-                let new_len = f.blocks[*cur].locs.len() + n;
-                f.blocks[*cur].locs.resize(new_len, loc);
+            for inst in insts {
+                f.blocks[*cur].push(inst, loc);
             }
             f.blocks[*cur].term = Terminator::Branch {
                 cond,
@@ -647,18 +637,15 @@ fn version_counted_loops(f: &mut Function) {
                 else_: slow_head,
             };
             f.blocks.push(Block {
-                insts: Vec::new(),
-                locs: Vec::new(),
-                term: Terminator::Jump(head_fast_id),
-                term_loc: loc,
                 handler,
+                ..Block::empty(Terminator::Jump(head_fast_id), loc)
             });
             *cur = next_id.0 as usize;
         };
 
         // Guard 1: `idx >= 0`.
-        let v_zero = new_var(f, MTy::I32);
-        let c_nn = new_var(f, MTy::Bool);
+        let v_zero = f.new_var(MTy::I32);
+        let c_nn = f.new_var(MTy::Bool);
         emit_guard(
             f,
             &mut cur_bb,
@@ -681,7 +668,7 @@ fn version_counted_loops(f: &mut Function) {
         // Guard 2 & 3: `step > 0` and `limit <= i32::MAX - step` (prevents
         // signed overflow on `idx + step`).
         if let Some(sv) = cand.step_var {
-            let c_pos = new_var(f, MTy::Bool);
+            let c_pos = f.new_var(MTy::Bool);
             emit_guard(
                 f,
                 &mut cur_bb,
@@ -694,9 +681,9 @@ fn version_counted_loops(f: &mut Function) {
                 }],
                 c_pos,
             );
-            let v_max = new_var(f, MTy::I32);
-            let v_cap = new_var(f, MTy::I32);
-            let c_no_ovf = new_var(f, MTy::Bool);
+            let v_max = f.new_var(MTy::I32);
+            let v_cap = f.new_var(MTy::I32);
+            let c_no_ovf = f.new_var(MTy::Bool);
             emit_guard(
                 f,
                 &mut cur_bb,
@@ -723,8 +710,8 @@ fn version_counted_loops(f: &mut Function) {
                 c_no_ovf,
             );
         } else if let Some(k) = cand.step_const {
-            let v_cap = new_var(f, MTy::I32);
-            let c_no_ovf = new_var(f, MTy::Bool);
+            let v_cap = f.new_var(MTy::I32);
+            let c_no_ovf = f.new_var(MTy::Bool);
             emit_guard(
                 f,
                 &mut cur_bb,
@@ -749,8 +736,8 @@ fn version_counted_loops(f: &mut Function) {
         // arr.length` (if `<`).
         let cmp_op = if cand.inclusive { CmpOp::Lt } else { CmpOp::Le };
         for arr in cand.arrays {
-            let v_len = new_var(f, MTy::I32);
-            let c_len = new_var(f, MTy::Bool);
+            let v_len = f.new_var(MTy::I32);
+            let c_len = f.new_var(MTy::Bool);
             emit_guard(
                 f,
                 &mut cur_bb,
@@ -778,8 +765,8 @@ fn version_counted_loops(f: &mut Function) {
 
 /// A canonical counted loop found by [`find_counted_loop`].
 struct CountedLoop {
-    pre: usize,
-    head: usize,
+    pub(super) pre: usize,
+    pub(super) head: usize,
     body: usize,
     cont: usize,
     exit: usize,
@@ -1085,7 +1072,7 @@ mod tests {
     use super::*;
     use crate::{Block, BlockId, ElemKind};
 
-    fn make_loop_func(with_push: bool) -> Function {
+    fn make_loop_func(with_push: bool, elem: ElemKind) -> Function {
         // v0: arr (Ref), v1: i (I32), v2: n (I32), v3: cond (Bool),
         // v4: one (I32), v5: val (F64), v6: sum (F64), v7: next (I32)
         let vars = vec![
@@ -1103,14 +1090,14 @@ mod tests {
                 dst: Var(5),
                 array: Var(0),
                 index: Var(1),
-                elem: ElemKind::F64,
+                elem,
                 checked: true,
             },
             Inst::ArraySet {
                 array: Var(0),
                 index: Var(1),
                 value: Var(5),
-                elem: ElemKind::F64,
+                elem,
                 checked: true,
                 ty: 0,
             },
@@ -1120,7 +1107,7 @@ mod tests {
                 dst: None,
                 array: Var(0),
                 value: Var(5),
-                elem: ElemKind::F64,
+                elem,
                 ty: 0,
             });
         }
@@ -1213,7 +1200,7 @@ mod tests {
 
     #[test]
     fn eliminates_checked_loop_get_and_set() {
-        let mut f = make_loop_func(false);
+        let mut f = make_loop_func(false, ElemKind::F64);
         eliminate_in_func(&mut f, true);
         assert!(matches!(
             f.blocks[2].insts[0],
@@ -1227,7 +1214,7 @@ mod tests {
 
     #[test]
     fn keeps_checks_when_loop_mutates_length() {
-        let mut f = make_loop_func(true);
+        let mut f = make_loop_func(true, ElemKind::I32);
         eliminate_in_func(&mut f, true);
         // `ArrayPush` invalidates length across loop iterations, so the first
         // `ArrayGet` must remain checked; the immediately following `ArraySet`
@@ -1242,7 +1229,7 @@ mod tests {
         ));
         // If `ArrayPush` happens between `ArrayGet` and `ArraySet`, the set
         // must also stay checked.
-        let mut f2 = make_loop_func(true);
+        let mut f2 = make_loop_func(true, ElemKind::I32);
         let push = f2.blocks[2].insts.remove(2);
         f2.blocks[2].insts.insert(1, push);
         eliminate_in_func(&mut f2, true);
@@ -1253,6 +1240,38 @@ mod tests {
         assert!(matches!(
             f2.blocks[2].insts[2],
             Inst::ArraySet { checked: true, .. }
+        ));
+    }
+
+    #[test]
+    fn reading_undefined_proves_no_index() {
+        // Out of range, the get gives `undefined`: the set still appends.
+        let mut f = make_loop_func(true, ElemKind::F64);
+        eliminate_in_func(&mut f, true);
+        assert!(matches!(
+            f.blocks[2].insts[1],
+            Inst::ArraySet { checked: true, .. }
+        ));
+    }
+
+    #[test]
+    fn accessors_may_change_the_length() {
+        let mut f = make_loop_func(false, ElemKind::F64);
+        let object = Var(f.vars.len() as u32);
+        f.vars.extend([MTy::Ref, MTy::Ref]);
+        f.blocks[2].insts.insert(
+            0,
+            Inst::DynGet {
+                dst: Var(object.0 + 1),
+                object,
+                name: crate::StrId(0),
+                ic: 0,
+            },
+        );
+        eliminate_in_func(&mut f, true);
+        assert!(matches!(
+            f.blocks[2].insts[1],
+            Inst::ArrayGet { checked: true, .. }
         ));
     }
 }

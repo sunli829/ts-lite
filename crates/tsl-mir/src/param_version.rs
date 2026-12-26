@@ -89,7 +89,7 @@ fn int_version(f: &Function, ps: &[Var]) -> Function {
     let mut g = f.clone();
     let mut as_f64: HashMap<Var, Var> = HashMap::default();
     for &p in ps {
-        let v = new_var(&mut g, MTy::F64);
+        let v = g.new_var(MTy::F64);
         g.vars[p.0 as usize] = MTy::I32;
         as_f64.insert(p, v);
     }
@@ -112,7 +112,7 @@ fn int_version(f: &Function, ps: &[Var]) -> Function {
     let old_entry = g.blocks[0].clone();
     g.blocks.push(old_entry);
     for block in &mut g.blocks[1..=n] {
-        remap(block, &|t| if t == 0 { n } else { t });
+        block.map_targets(|t| if t == 0 { n } else { t });
     }
     let term_loc = g.blocks[0].term_loc;
     g.blocks[0] = Block {
@@ -215,37 +215,6 @@ fn candidates(f: &Function, skip: &HashSet<usize>) -> Vec<Var> {
     out
 }
 
-fn new_var(f: &mut Function, ty: MTy) -> Var {
-    f.vars.push(ty);
-    Var(f.vars.len() as u32 - 1)
-}
-
-fn new_block(f: &mut Function, term_loc: crate::SourceLoc) -> usize {
-    f.blocks.push(Block {
-        insts: Vec::new(),
-        locs: Vec::new(),
-        term: Terminator::Unreachable,
-        term_loc,
-        handler: None,
-    });
-    f.blocks.len() - 1
-}
-
-fn remap(b: &mut Block, map: &dyn Fn(usize) -> usize) {
-    let re = |t: &mut BlockId| *t = BlockId(map(t.0 as usize) as u32);
-    match &mut b.term {
-        Terminator::Jump(t) => re(t),
-        Terminator::Branch { then, else_, .. } => {
-            re(then);
-            re(else_);
-        }
-        _ => {}
-    }
-    if let Some((h, _)) = &mut b.handler {
-        re(h);
-    }
-}
-
 /// Splits `f` into a guarded integer copy and an unchanged fallback.
 fn guard(f: &mut Function, ps: &[Var]) {
     let n = f.blocks.len();
@@ -260,7 +229,7 @@ fn guard(f: &mut Function, ps: &[Var]) {
                 Var(v as u32)
             } else {
                 let ty = f.vars[v];
-                let nv = new_var(f, ty);
+                let nv = f.new_var(ty);
                 if f.is_non_null(Var(v as u32)) {
                     f.set_non_null(nv);
                 }
@@ -281,7 +250,7 @@ fn guard(f: &mut Function, ps: &[Var]) {
         if let Some((_, v)) = &mut b.handler {
             rename(v);
         }
-        remap(&mut b, &|t| n + t);
+        b.map_targets(|t| n + t);
         f.blocks.push(b);
     }
     // The integer copy keeps blocks `1..n`; its entry moves to `2n`.
@@ -290,36 +259,35 @@ fn guard(f: &mut Function, ps: &[Var]) {
     f.blocks.push(entry);
     let to_fast = |t: usize| if t == 0 { fast_entry } else { t };
     for k in (1..n).chain([fast_entry]) {
-        remap(&mut f.blocks[k], &to_fast);
+        f.blocks[k].map_targets(to_fast);
     }
 
     // Guards in the entry block: each parameter converts to `i32` and back
     // unchanged, and is not `-0` (`1 / p` is `-Infinity` only for `-0`; only
     // checked when the `i32` value is 0).
     let term_loc = f.blocks[0].term_loc;
-    f.blocks[0] = Block {
-        insts: Vec::new(),
-        locs: Vec::new(),
-        term: Terminator::Unreachable,
-        term_loc,
-        handler: None,
-    };
+    f.blocks[0] = Block::empty(Terminator::Unreachable, term_loc);
     let slow = BlockId(n as u32);
     let mut cur = 0;
     let mut reassign = Vec::new();
+    let new_block = |f: &mut Function| {
+        f.blocks
+            .push(Block::empty(Terminator::Unreachable, term_loc));
+        f.blocks.len() - 1
+    };
     for &p in ps {
-        let t = new_var(f, MTy::I32);
-        let back = new_var(f, MTy::F64);
-        let ok = new_var(f, MTy::Bool);
-        let zero = new_var(f, MTy::I32);
-        let nz = new_var(f, MTy::Bool);
-        let one = new_var(f, MTy::F64);
-        let ninf = new_var(f, MTy::F64);
-        let r = new_var(f, MTy::F64);
-        let pos = new_var(f, MTy::Bool);
-        let nz_block = new_block(f, term_loc);
-        let neg_zero_block = new_block(f, term_loc);
-        let next = new_block(f, term_loc);
+        let t = f.new_var(MTy::I32);
+        let back = f.new_var(MTy::F64);
+        let ok = f.new_var(MTy::Bool);
+        let zero = f.new_var(MTy::I32);
+        let nz = f.new_var(MTy::Bool);
+        let one = f.new_var(MTy::F64);
+        let ninf = f.new_var(MTy::F64);
+        let r = f.new_var(MTy::F64);
+        let pos = f.new_var(MTy::Bool);
+        let nz_block = new_block(f);
+        let neg_zero_block = new_block(f);
+        let next = new_block(f);
         f.blocks[cur].insts.extend([
             Inst::Convert {
                 dst: t,

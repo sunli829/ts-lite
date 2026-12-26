@@ -1,0 +1,33 @@
+console.log: 5 null
+console.log: 6 -4
+console.log: null
+console.log: 6
+console.log: 5
+console.log: 5 null
+console.log: 6 -4
+console.log: null
+console.log: 4
+console.log: B.m
+console.log: after
+console.log: abstract
+console.log: C 3
+console.log: C 4
+console.log: 1
+console.log: undefined 1 1
+console.log: 2 2 b
+console.log: 3 3 c
+console.log: 3 1
+console.log: null null
+console.log: 5 s
+console.log: 8
+console.log: A51 A56
+console.log: B52 B56
+console.log: 6 11
+console.log: 10 30
+console.log: A1 pq
+console.log: B10 Bp-q
+console.log: 4 -4 p4 12.5 4.5 12.5
+console.log: 3 ci-3 cip3 6 3 6
+console.log: -4 4
+console.log: ci-3 3
+console.log: [ 12.5, 6 ] [ 'z4', 'ciz3' ]

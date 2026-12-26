@@ -158,7 +158,7 @@ go();
     // Drive it with a hand-written executor loop over `poll_pending`.
     let waker = std::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
-    let mut fut = Box::pin(vm.run_until_idle());
+    let mut fut = std::pin::pin!(vm.run_until_idle());
     let mut polls = 0;
     let result = loop {
         polls += 1;

@@ -17,11 +17,11 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, Ty};
 use tsl_syntax::ast;
 
-use crate::{expr::error_expr, prelude::PreludeClass, Binding, Checker, FnCtx};
-
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
-    hir::Expr { kind, ty, span }
-}
+use crate::{
+    hir_build::{error_expr, mk, seq},
+    prelude::PreludeClass,
+    Binding, Checker, FnCtx,
+};
 
 /// The flags of a regular expression literal (lowered to
 /// `new RegExp("p", "f")`) or of `new RegExp(p, "f")` / `new RegExp(p)`.
@@ -160,14 +160,7 @@ impl Checker<'_> {
                 ty,
                 span,
             );
-            return Ok(mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(val),
-                },
-                ty,
-                span,
-            ));
+            return Ok(seq(stmts, val, ty, span));
         }
         // `exec` results always have `index` and `input`.
         if exec && !matches!(property.name.as_str(), "groups" | "indices") && field.ty.is_nullable()
@@ -375,13 +368,6 @@ impl Checker<'_> {
             }
         };
         let ty = value.ty;
-        PatternCall::Done(mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(value),
-            },
-            ty,
-            span,
-        ))
+        PatternCall::Done(seq(stmts, value, ty, span))
     }
 }

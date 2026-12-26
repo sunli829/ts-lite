@@ -453,24 +453,15 @@ where
         12 => dispatch_gcm_nonce!(gcm_decrypt_sized, C, U12, key, iv, data, aad, tag),
         4 | 8 => {
             use subtle::ConstantTimeEq as _;
-            // NIST SP 800-38D truncated tag verification: re-compute expected
-            // tag and CTR-decrypt only if prefix matches.
-            let (expected_pt, full_tag) = {
-                // Decrypt CTR stream by encrypting data? Wait: GCM ciphertext
-                // is AES-CTR(J0+1) XOR pt, and GHASH is over (aad, ciphertext)!
-                // So compute expected tag by encrypting dummy? No: AES-GCM
-                // encrypts plaintext then GHASHes ciphertext. To verify short
-                // tag cleanly, check GHASH directly or reject if tag length <
-                // 12 unless verified! Wait: in AES-GCM, encrypting `data` with
-                // same (key, iv) produces `pt` (since CTR is involutive),
-                // then encrypting `pt` produces `(data, expected_tag)`!
-                let (pt, _) = dispatch_gcm_nonce!(gcm_encrypt_sized, C, U16, key, iv, data, aad)?;
-                let (_, expected_tag) =
-                    dispatch_gcm_nonce!(gcm_encrypt_sized, C, U16, key, iv, &pt, aad)?;
-                (pt, expected_tag)
-            };
+            // Truncated tags (NIST SP 800-38D), which the library does not
+            // check. GCM encrypts with CTR mode, its own inverse: encrypting
+            // the ciphertext gives the plaintext, and encrypting that the
+            // full tag.
+            let (plain, _) = dispatch_gcm_nonce!(gcm_encrypt_sized, C, U16, key, iv, data, aad)?;
+            let (_, full_tag) =
+                dispatch_gcm_nonce!(gcm_encrypt_sized, C, U16, key, iv, &plain, aad)?;
             if bool::from(full_tag[..tag.len()].ct_eq(tag)) {
-                Ok(expected_pt)
+                Ok(plain)
             } else {
                 Err(HostError::msg(
                     "Unsupported state or unable to authenticate data",

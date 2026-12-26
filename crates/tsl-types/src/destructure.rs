@@ -11,11 +11,11 @@
 //! in array literals pushes their elements; spreading objects in object
 //! literals copies their fields.
 
-use tsl_diagnostics::{codes, Span};
+use tsl_diagnostics::{codes, names::MemberName, Span};
 use tsl_hir::{self as hir, ExprKind, Ty};
 use tsl_syntax::ast;
 
-use crate::{Binding, Checker, FnCtx};
+use crate::{hir_build::error_expr, Binding, Checker, FnCtx};
 
 /// Whether parts of a pattern are declared or assigned.
 #[derive(Clone, Copy)]
@@ -733,7 +733,7 @@ impl Checker<'_> {
         self.members_of(ty).map(|m| {
             let mut names: Vec<String> = m.fields.iter().map(|f| f.0.clone()).collect();
             for (n, _, _) in &m.methods {
-                if let Some(p) = n.strip_prefix("get#") {
+                if let Some(p) = n.getter_of() {
                     if !names.iter().any(|x| x == p) {
                         names.push(p.to_string());
                     }
@@ -743,8 +743,6 @@ impl Checker<'_> {
         })
     }
 
-    /// An array literal with spread elements: a new array, then each part
-    /// pushed in order.
     /// `array.push(a, ...xs, b)` (`obj` the array, of elements `elem`): the
     /// arguments evaluated first, then pushed in order, the spread ones one
     /// by one; the new length.
@@ -834,6 +832,8 @@ impl Checker<'_> {
         }
     }
 
+    /// An array literal with spread elements: a new array, then each part
+    /// pushed in order.
     pub(crate) fn spread_array(
         &mut self,
         ctx: &mut FnCtx,
@@ -845,7 +845,7 @@ impl Checker<'_> {
         // the items (the element types of spread items).
         let mut stmts = Vec::new();
         let from_expected = expected
-            .map(crate::expr::one_array_of)
+            .map(crate::expr::literal::one_array_of)
             .and_then(|t| t.elem());
         let elem_ty = match from_expected {
             Some(t) => t,
@@ -887,7 +887,7 @@ impl Checker<'_> {
             }
         };
         if elem_ty == Ty::Error {
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         }
         let array_ty = Ty::array(elem_ty);
         self.temps += 1;
@@ -1045,7 +1045,7 @@ impl Checker<'_> {
                             format!("spreading a value of type `{ty}` is not implemented yet"),
                             v.span,
                         );
-                        return crate::expr::error_expr(span);
+                        return error_expr(span);
                     }
                 }
                 ast::ObjEntry::Named(k, v) => {
@@ -1072,7 +1072,7 @@ impl Checker<'_> {
             }
         }
         let Some(vty) = val_ty.filter(|t| *t != Ty::Error) else {
-            return crate::expr::error_expr(span);
+            return error_expr(span);
         };
         let dict_ty = Ty::dict(vty);
         self.temps += 1;
@@ -1211,10 +1211,6 @@ impl Checker<'_> {
         }
     }
 
-    /// The properties of an object literal with spread elements (named
-    /// `...` in the property list): each spread value is copied field by
-    /// field (later properties win). Returns the plain property list and
-    /// the statements evaluating the spread values.
     /// The expected type of spread operand `value` (object literals, also
     /// as branches of conditionals) in an object literal of expected type
     /// `t`: the properties of `t` the literals give, all optional.
@@ -1271,6 +1267,10 @@ impl Checker<'_> {
         Some(Ty::object(props))
     }
 
+    /// The properties of an object literal with spread elements (named
+    /// `...` in the property list): each spread value is copied field by
+    /// field (later properties win). Returns the plain property list and
+    /// the statements evaluating the spread values.
     pub(crate) fn expand_object_spread(
         &mut self,
         ctx: &mut FnCtx,
@@ -1403,9 +1403,9 @@ impl Checker<'_> {
                                 // Accessors and methods of a literal's
                                 // shape (`get#x#fn`, `m#fn`): the getter's
                                 // value, the method; setters copy nothing.
-                                match n.strip_suffix("#fn") {
-                                    Some(s) if s.starts_with("set#") => None,
-                                    Some(s) => match s.strip_prefix("get#") {
+                                match n.method_of() {
+                                    Some(s) if s.is_setter() => None,
+                                    Some(s) => match s.getter_of() {
                                         Some(p) => {
                                             let ret = t.signature().map(|(_, r)| r)?;
                                             Some((p.to_string(), ret))

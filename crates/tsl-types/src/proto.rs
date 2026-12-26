@@ -11,7 +11,12 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
 use tsl_syntax::ast;
 
-use crate::{expr::error_expr, generics::GenericSig, Checker, FnCtx, FuncSource};
+use crate::{
+    generics::GenericSig,
+    hir_build::{error_expr, mk},
+    synth::{return_call, Params},
+    Checker, FnCtx, FuncSource,
+};
 
 /// The built-in constructors whose prototypes can be given methods.
 pub(crate) const PROTO_CLASSES: [&str; 4] = ["String", "Number", "Boolean", "Array"];
@@ -96,65 +101,30 @@ impl Checker<'_> {
             return id;
         }
         let span = Span::default();
-        let mk = |kind, ty| hir::Expr { kind, ty, span };
-        let this = mk(ExprKind::Load(hir::Place::Local(hir::LocalId(0))), recv);
-        let mut locals = vec![hir::Local {
-            name: "this".into(),
-            ty: recv,
-            boxed: false,
-        }];
-        let (params, ret, body) = if setter {
-            locals.push(hir::Local {
-                name: "v".into(),
-                ty: Ty::F64,
-                boxed: false,
-            });
-            let v = mk(ExprKind::Load(hir::Place::Local(hir::LocalId(1))), Ty::F64);
-            let set = mk(
-                ExprKind::Intrinsic {
-                    op: hir::Intrinsic::SetLength,
-                    args: vec![this, v],
-                },
-                Ty::Void,
-            );
-            (
-                vec![Ty::F64],
-                Ty::Void,
-                vec![hir::Stmt::Expr(set), hir::Stmt::Return(None)],
-            )
-        } else {
-            let len = if recv == Ty::Str {
-                ExprKind::StrLen(Box::new(this))
-            } else {
-                ExprKind::ArrayLen(Box::new(this))
+        let written = if setter { &[Ty::F64][..] } else { &[] };
+        let params = Params::proto_method(recv, written);
+        let (ret, body) = if setter {
+            let set = ExprKind::Intrinsic {
+                op: hir::Intrinsic::SetLength,
+                args: params.args(),
             };
-            let len = mk(ExprKind::Convert(Box::new(mk(len, Ty::I32))), Ty::F64);
-            (Vec::new(), Ty::F64, vec![hir::Stmt::Return(Some(len))])
+            (Ty::Void, return_call(mk(set, Ty::Void, span), Ty::Void))
+        } else {
+            let of = Box::new(params.arg(0));
+            let len = if recv == Ty::Str {
+                ExprKind::StrLen(of)
+            } else {
+                ExprKind::ArrayLen(of)
+            };
+            let len = ExprKind::Convert(Box::new(mk(len, Ty::I32, span)));
+            (Ty::F64, return_call(mk(len, Ty::F64, span), Ty::F64))
         };
         let name = format!(
             "{}.prototype.{}#length",
             proto_class(recv).unwrap_or("Array"),
             if setter { "set" } else { "get" }
         );
-        let id = FuncId(self.funcs.len() as u32);
-        let mut all = vec![recv];
-        all.extend(params.iter().copied());
-        self.push_synth_func(crate::SynthFunc {
-            name: name.clone(),
-            params: all,
-            ret: Some(ret),
-            hir: Some(hir::Function {
-                name,
-                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
-                ret,
-                locals,
-                body,
-                span,
-                captures: None,
-            }),
-            this_class: None,
-            class_scope: None,
-        });
+        let id = self.build_func(name, params, ret, body, &[]);
         self.length_thunks.insert((recv, setter), id);
         id
     }
