@@ -17,9 +17,7 @@
 //!                                         }
 //! ```
 
-use tsl_diagnostics::map::HashMap;
-
-use tsl_diagnostics::{codes, Span};
+use tsl_diagnostics::{codes, map::HashMap, Span};
 use tsl_hir::{self as hir, FuncId, LocalId, Ty};
 use tsl_syntax::ast;
 

@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::codec::{decode, encode};
-use crate::{Function, Program};
+use crate::{
+    codec::{decode, encode},
+    Function, Program,
+};
 
 /// A program, its functions packed.
 #[derive(Debug, Clone, Serialize, Deserialize)]

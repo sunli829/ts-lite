@@ -7,9 +7,11 @@
 //! into the closure when it is created. Which names are boxed is decided
 //! by a conservative syntactic analysis of the function body.
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
-use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_diagnostics::{
+    codes,
+    map::{HashMap, HashSet},
+    Diagnostic, Span,
+};
 use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty};
 use tsl_syntax::ast;
 

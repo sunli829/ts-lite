@@ -1434,8 +1434,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         }
         loop {
             debug_assert!(pc < code.len());
-            // SAFETY: bytecode always terminates with Ret/RetVoid/Throw/Unreachable
-            // and all jump targets are validated at codegen time.
+            // SAFETY: bytecode always terminates with
+            // Ret/RetVoid/Throw/Unreachable and all jump targets are validated
+            // at codegen time.
             let op = unsafe { *code.get_unchecked(pc) };
             pc += 1;
             match op {
@@ -1749,8 +1750,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 Op::FSetRef { o, off, v } => {
                     let obj = obj!(o);
                     let val = r!(v);
-                    // SAFETY: the object and the stored value are live (or `null` /
-                    // `undefined`).
+                    // SAFETY: the object and the stored value are live (or
+                    // `null` / `undefined`).
                     unsafe { heap.write_barrier(obj, val) };
                     unsafe { write_ref_field(obj, off, val) }
                 }

@@ -1,8 +1,9 @@
 //! Lowering from typed HIR to MIR.
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
-use tsl_diagnostics::{FileId, SourceMap, Span};
+use tsl_diagnostics::{
+    map::{HashMap, HashSet},
+    FileId, SourceMap, Span,
+};
 use tsl_hir::{self as hir, ExprKind, LabelId, Place, Ty};
 
 use crate::*;

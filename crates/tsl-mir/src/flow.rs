@@ -37,8 +37,7 @@
 //! them: what follows the check that it does not is cut, and so is what
 //! runs only when it passes a type test ([`Flow::ends`], [`impossible`]).
 
-use std::collections::VecDeque;
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 use tsl_diagnostics::map::{HashMap, HashSet};
 
@@ -1239,8 +1238,8 @@ impl<'p> Flow<'p> {
     /// The join of what `each` gives for every origin of the values of
     /// `s` (nothing for one that no value there can have: the types checked
     /// at compile time and by casts rule it out, as reading a field of a
-    /// string); when some are unknown, or `each` cannot tell (`None`), `args` are
-    /// lost and the result may be unknown too.
+    /// string); when some are unknown, or `each` cannot tell (`None`), `args`
+    /// are lost and the result may be unknown too.
     fn each(
         &mut self,
         s: Set,

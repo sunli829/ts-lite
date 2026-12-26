@@ -7,10 +7,9 @@ use std::{
 
 use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
 use tsl_js::Program;
+pub use tsl_js::{Jsx, RUNTIME as JS_RUNTIME};
 
 use crate::{render_errors_first, Error, Result, Vm};
-
-pub use tsl_js::{Jsx, RUNTIME as JS_RUNTIME};
 
 /// How [`Vm::compile_js`] emits a program.
 #[derive(Clone, Debug)]

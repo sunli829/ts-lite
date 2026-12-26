@@ -6,9 +6,11 @@
 //! join points; a branch that cannot complete (return, break, ...) does
 //! not contribute. Loops drop the facts about paths assigned in the loop.
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
-use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_diagnostics::{
+    codes,
+    map::{HashMap, HashSet},
+    Diagnostic, Span,
+};
 use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind, TypeTest};
 use tsl_syntax::ast;
 

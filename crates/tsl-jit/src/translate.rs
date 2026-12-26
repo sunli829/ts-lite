@@ -9,8 +9,6 @@
 //! does not move objects, so the copies in machine registers stay valid
 //! and nothing is reloaded after a call.
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
 use cranelift_codegen::ir::{
     self,
     condcodes::{FloatCC, IntCC},
@@ -20,6 +18,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
+use tsl_diagnostics::map::{HashMap, HashSet};
 use tsl_mir::{
     self as mir, BinOp, CmpOp, Const, ConvOp, ElemKind, Inst, MTy, PrimKind, Terminator, TypeTest,
     UnOp,

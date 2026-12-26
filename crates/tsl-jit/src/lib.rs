@@ -15,8 +15,6 @@
 
 mod translate;
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
 use cranelift_codegen::{
     ir::{types, AbiParam, Signature},
     isa::CallConv,
@@ -24,6 +22,7 @@ use cranelift_codegen::{
 };
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
+use tsl_diagnostics::map::{HashMap, HashSet};
 use tsl_mir::{self as mir, Inst, MTy, Packed, PackedFuncs};
 use tsl_runtime::native::{
     Arg, Compiled, Compiler, Helper, HelperTable, NativeCode, NativeFn, StackMap,
@@ -719,8 +718,7 @@ fn place_name(f: &mir::Function, files: &[String]) -> String {
 /// With `TSL_PERF_MAP` set, names the code at `at` for profilers (samply,
 /// `perf`): a line of `/tmp/perf-<process id>.map`.
 fn perf_map(at: *const u8, len: usize, name: impl FnOnce() -> String) {
-    use std::io::Write;
-    use std::sync::OnceLock;
+    use std::{io::Write, sync::OnceLock};
     static MAP: OnceLock<Option<std::fs::File>> = OnceLock::new();
     let map = MAP.get_or_init(|| {
         std::env::var_os("TSL_PERF_MAP")?;

@@ -1,6 +1,7 @@
-//! Functions the program cannot call: dropped before the other passes (the checker creates functions it does not use in the end:
-//! closures of lambdas checked once more in another context, and the
-//! accessors of the object literals among them).
+//! Functions the program cannot call: dropped before the other passes (the
+//! checker creates functions it does not use in the end: closures of lambdas
+//! checked once more in another context, and the accessors of the object
+//! literals among them).
 
 use crate::{
     Block, ClassKind, DynRet, DynSig, FuncId, Function, Inst, Program, SourceLoc, Terminator,

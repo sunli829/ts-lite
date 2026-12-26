@@ -1,9 +1,11 @@
 //! Overload resolution for functions, instance methods, static methods, and
 //! generic functions/methods.
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
-use tsl_diagnostics::{codes, Diagnostic, Severity, Span};
+use tsl_diagnostics::{
+    codes,
+    map::{HashMap, HashSet},
+    Diagnostic, Severity, Span,
+};
 use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
 use tsl_syntax::ast;
 

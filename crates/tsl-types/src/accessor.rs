@@ -6,9 +6,7 @@
 //! read through the getter first). Reading a method without calling it
 //! creates a closure capturing the receiver.
 
-use tsl_diagnostics::map::HashMap;
-
-use tsl_diagnostics::{codes, Span};
+use tsl_diagnostics::{codes, map::HashMap, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty};
 use tsl_syntax::ast;
 

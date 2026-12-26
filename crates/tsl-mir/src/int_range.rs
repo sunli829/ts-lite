@@ -13,6 +13,7 @@
 //! unlocking downstream bounds-check elimination and fused `i32` loop opcodes.
 
 use std::collections::VecDeque;
+
 use tsl_diagnostics::map::{HashMap, HashSet};
 
 use crate::{

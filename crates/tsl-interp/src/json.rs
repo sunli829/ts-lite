@@ -9,8 +9,10 @@ use tsl_runtime::{
     StrBuilder, Units, ValueKind, NULL, PRIM_REF,
 };
 
-use crate::field;
-use crate::read::{own_fields, Own};
+use crate::{
+    field,
+    read::{own_fields, Own},
+};
 
 /// A string as a JSON string literal; unpaired surrogates are escaped.
 fn quote(s: Units<'_>, out: &mut String) {

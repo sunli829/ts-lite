@@ -34,11 +34,13 @@ mod resumable;
 mod stdlib;
 mod typeops;
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
 use class::ClassInfo;
 use iface::IfaceInfo;
-use tsl_diagnostics::{codes, Diagnostic, Diagnostics, Span};
+use tsl_diagnostics::{
+    codes,
+    map::{HashMap, HashSet},
+    Diagnostic, Diagnostics, Span,
+};
 use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, HostFnId, HostSig, LabelId, LocalId, Ty};
 use tsl_syntax::ast;
 

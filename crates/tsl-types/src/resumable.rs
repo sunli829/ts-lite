@@ -35,9 +35,10 @@
 //! expression's (known) type. Variables used in a single state stay local
 //! to the step function; the others are captured in boxes.
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
-use tsl_diagnostics::Span;
+use tsl_diagnostics::{
+    map::{HashMap, HashSet},
+    Span,
+};
 use tsl_hir::{self as hir, CmpOp, Const, ExprKind, FuncId, LabelId, LocalId, Place, Stmt, Ty};
 
 use crate::hirwalk::{expr_suspends, stmt_suspends};

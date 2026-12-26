@@ -12,9 +12,10 @@
 //! the code generators from the final code, so allocations in inlined
 //! bodies need no special care.
 
-use tsl_diagnostics::map::{HashMap, HashSet};
-
-use tsl_diagnostics::timing::part;
+use tsl_diagnostics::{
+    map::{HashMap, HashSet},
+    timing::part,
+};
 
 use crate::{
     par, Block, BlockId, Const, FuncId, Function, InlineLoc, Inst, MTy, Program, SourceLoc,
