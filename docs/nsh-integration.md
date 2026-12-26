@@ -6,11 +6,10 @@ what a better fix looks like. Remove an entry when it is fixed.
 
 ## Where things are
 
-- ts-lite side: worktree `conformance-gaps`, branch `nsh-support`
+- ts-lite side: `main` (`nsh-support`, worktree `conformance-gaps`, is merged)
   (`crates/nsh-jsx`: nsh's JSX compiler as a ts-lite syntax transform).
-- nsh side: worktree `.worktree/tsl-integration` of the nsh checkout beside
-  ts-lite's (`E:/work/nsh`, `~/work/nsh`: nsh-tsl names ts-lite's crates by
-  a relative path between the two worktrees), branch `tsl-integration`
+- nsh side: worktree `.worktree/tsl-integration` of the nsh checkout
+  (`E:/work/nsh`, `~/work/nsh`), branch `tsl-integration`
   (on nsh main `92c6396d6`, 2026-12-24):
   - `crates/nsh-tsl`: the runtime. TypeScript sources in `runtime/`
     (`reactive.ts` the graph, `rt.ts` the renderer `nsh:rt`, `nsh.ts`,
@@ -491,9 +490,23 @@ scrolling and input, Windows, mobile.
 
 ## Build and packaging
 
-- **Absolute-ish path dependency.** `nsh-tsl` depends on ts-lite and nsh-jsx
-  by a relative path into the ts-lite worktree. Fix: publish ts-lite crates
-  or use a git dependency; move nsh-jsx into nsh.
+- **Git dependency.** `crates/nsh-tsl/Cargo.toml` names ts-lite, nsh-jsx and
+  three `tsl-std-*` crates by one commit of `main`. For a newer
+  ts-lite: push it, then change the five `rev`s and run `cargo metadata` for
+  `Cargo.lock`. To try unpushed changes, build nsh with a patch file, which
+  is not committed (`cargo --config <file> …`; it changes `Cargo.lock`:
+  restore it afterwards):
+
+  ```toml
+  [patch."https://github.com/sunli829/ts-lite"]
+  ts-lite = { path = "/path/to/ts-lite/crates/ts-lite" }
+  nsh-jsx = { path = "/path/to/ts-lite/crates/nsh-jsx" }
+  tsl-std-path = { path = "/path/to/ts-lite/crates/tsl-std-path" }
+  tsl-std-crypto = { path = "/path/to/ts-lite/crates/tsl-std-crypto" }
+  tsl-std-zlib = { path = "/path/to/ts-lite/crates/tsl-std-zlib" }
+  ```
+
+  Fix: publish ts-lite's crates; move nsh-jsx into nsh.
 - **`tsl` and `js-core` exclude each other.** With both, the QuickJS
   `Script` is used and a ts-lite bundle reports a load error. Fix: make
   `Script` an enum over both VMs.
