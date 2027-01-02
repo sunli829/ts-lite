@@ -208,6 +208,7 @@ const ADDED: usize = OWN_ADDED as usize;
 /// # Safety
 ///
 /// As for [`each_own_field`].
+#[inline(always)]
 pub(crate) unsafe fn with_added<T>(
     heap: &Heap,
     class: &Class,

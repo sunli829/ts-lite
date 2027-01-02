@@ -1058,25 +1058,33 @@ impl Ty {
     }
 
     /// The element type of an array type.
+    #[inline]
     pub fn elem(self) -> Option<Ty> {
         match self.kind() {
             TyKind::Array(e) | TyKind::ReadonlyArray(e) => Some(*e),
+            TyKind::MatchArray(_)
+            | TyKind::MatchGroups
+            | TyKind::MatchIndices(_)
+            | TyKind::TemplateStrings
+            | TyKind::Ext(..) => self.rare_elem(),
+            _ => None,
+        }
+    }
+
+    /// [`Ty::elem`] of the less common arrays. (On its own: that is asked
+    /// everywhere, and inlined.)
+    #[cold]
+    #[inline(never)]
+    fn rare_elem(self) -> Option<Ty> {
+        match self.kind() {
             TyKind::MatchArray(_) | TyKind::MatchGroups => {
                 Some(Ty::union([Ty::Str, Ty::Undefined]))
             }
             TyKind::MatchIndices(e) => Some(*e),
             TyKind::TemplateStrings => Some(Ty::Str),
-            TyKind::Ext(base, _) => Ty::elem_of_base(*base),
+            TyKind::Ext(base, _) => base.elem(),
             _ => None,
         }
-    }
-
-    /// (Of few types. On its own so that [`Ty::elem`], asked everywhere, does
-    /// not call itself and is inlined.)
-    #[cold]
-    #[inline(never)]
-    fn elem_of_base(base: Ty) -> Option<Ty> {
-        base.elem()
     }
 
     /// The array type and the properties of a [`TyKind::Ext`] type of an
