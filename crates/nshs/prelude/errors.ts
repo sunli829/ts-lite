@@ -189,7 +189,12 @@ class AggregateError extends Error {
   constructor(errors: Iterable<any>, message?: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "AggregateError";
-    this.errors = [...errors];
+    // (A spread would have every program check what spreads iterators.)
+    const all: any[] = [];
+    for (const e of errors) {
+      all.push(e);
+    }
+    this.errors = all;
   }
 }
 
