@@ -469,6 +469,41 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             }
         }
         Inst::Intrinsic {
+            op: mir::Intrinsic::BytesGrow,
+            args,
+            ..
+        } => {
+            let (bytes, count) = (c.get(args[0]), c.get(args[1]));
+            c.rt(Helper::BytesGrow, &[ctx, bytes, count]);
+            c.check_pending();
+        }
+        Inst::Intrinsic {
+            op: op @ (mir::Intrinsic::BytesCopy | mir::Intrinsic::BytesRepeat),
+            args,
+            ..
+        } => {
+            let v: Vec<_> = args.iter().map(|&a| c.get(a)).collect();
+            let done = match op {
+                mir::Intrinsic::BytesCopy => {
+                    c.rt1(Helper::BytesCopy, &[v[0], v[2], v[1], v[3], v[4]])
+                }
+                _ => c.rt1(Helper::BytesRepeat, &v),
+            };
+            // (The runtime reports the error.)
+            let err = c.b.create_block();
+            let next = c.b.create_block();
+            c.b.ins().brif(done, next, NO_ARGS, err, NO_ARGS);
+            c.b.set_cold_block(err);
+            c.b.switch_to_block(err);
+            let addr = c.raw_array(args);
+            let k = c.i32c(*op as i64);
+            let n = c.i32c(args.len() as i64);
+            c.rt1(Helper::Intrinsic, &[ctx, k, addr, n]);
+            let loc = c.i32c(c.cur_loc as i64);
+            c.b.ins().jump(c.err, &[ir::BlockArg::Value(loc)]);
+            c.b.switch_to_block(next);
+        }
+        Inst::Intrinsic {
             dst: Some(d),
             op: mir::Intrinsic::BytesElemSlot,
             args,

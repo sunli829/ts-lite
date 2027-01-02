@@ -5,7 +5,7 @@
 use crate::{
     gc::HEADER_SIZE,
     hir::Intrinsic,
-    runtime::{array::array_len, Raw, RuntimeError},
+    runtime::{array::array_len, Heap, Raw, RuntimeError},
 };
 
 /// The number of bytes `op` reads or writes.
@@ -104,6 +104,93 @@ pub unsafe fn bytes_op(op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
                 0
             }
         })
+    }
+}
+
+/// The intrinsics on ranges of bytes.
+///
+/// # Safety
+///
+/// `a` must be the arguments of `op`, its arrays live `u8[]`s of `heap`.
+#[inline(never)]
+pub unsafe fn range_op(heap: &mut Heap, op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
+    let int = |i: usize| a[i] as u32 as i32;
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match op {
+            Intrinsic::BytesCopy => copy(a[0], a[2], [int(1), int(3), int(4)])?,
+            Intrinsic::BytesRepeat => repeat(a[0], [int(1), int(2), int(3)])?,
+            _ => heap.bytes_grow(a[0], int(1))?,
+        }
+    }
+    Ok(0)
+}
+
+/// Copies `count` bytes of the `u8[]` `source` from `from` on to `to` in
+/// `bytes` (`BytesCopy`); the ranges may overlap.
+///
+/// # Safety
+///
+/// `bytes` and `source` must be live `u8[]`s, or one of them both.
+pub unsafe fn copy(bytes: Raw, source: Raw, at: [i32; 3]) -> Result<(), RuntimeError> {
+    let [to, from, count] = at.map(i64::from);
+    // SAFETY: guaranteed by the caller.
+    let (len, source_len) = unsafe { (array_len(bytes), array_len(source)) };
+    let fits = |at: i64, len: u32| at >= 0 && count >= 0 && at + count <= i64::from(len);
+    if !fits(to, len) || !fits(from, source_len) {
+        return Err(RuntimeError::range("offset is out of bounds"));
+    }
+    if count > 0 {
+        // SAFETY: in bounds (a non-empty array has a buffer).
+        unsafe {
+            std::ptr::copy(byte_ptr(source, from), byte_ptr(bytes, to), count as usize);
+        }
+    }
+    Ok(())
+}
+
+/// Fills the bytes `from..end` of the `u8[]` `bytes` with the first `size` of
+/// them, over and over (`BytesRepeat`).
+///
+/// # Safety
+///
+/// `bytes` must be a live `u8[]`.
+pub unsafe fn repeat(bytes: Raw, at: [i32; 3]) -> Result<(), RuntimeError> {
+    let [from, end, size] = at.map(i64::from);
+    // SAFETY: guaranteed by the caller.
+    let len = i64::from(unsafe { array_len(bytes) });
+    if from < 0 || size <= 0 || from + size > end || end > len {
+        return Err(RuntimeError::range("offset is out of bounds"));
+    }
+    let (size, count) = (size as usize, (end - from) as usize);
+    // SAFETY: in bounds (the array is not empty, so it has a buffer), and no
+    // range overlaps the one before it that it is copied from.
+    unsafe {
+        let first = byte_ptr(bytes, from);
+        if size == 1 {
+            std::ptr::write_bytes(first, *first, count);
+            return Ok(());
+        }
+        let mut done = size;
+        while done < count {
+            let n = done.min(count - done);
+            std::ptr::copy_nonoverlapping(first, first.add(done), n);
+            done += n;
+        }
+    }
+    Ok(())
+}
+
+/// The address of byte `i`.
+///
+/// # Safety
+///
+/// `array` must be a live `u8[]` with a buffer, and `i` at most its length.
+unsafe fn byte_ptr(array: Raw, i: i64) -> *mut u8 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let buffer = *(array as *const Raw).add(1) as *mut u8;
+        buffer.add(HEADER_SIZE + i as usize)
     }
 }
 

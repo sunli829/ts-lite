@@ -733,6 +733,32 @@ impl Heap {
         }
     }
 
+    /// Appends `count` zeros to a `u8[]` (`BytesGrow`).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live `u8[]` of this heap.
+    pub unsafe fn bytes_grow(&mut self, arr: Raw, count: i32) -> Result<(), RuntimeError> {
+        let Some(count) = u32::try_from(count).ok().filter(|&n| n > 0) else {
+            return Ok(());
+        };
+        // SAFETY: guaranteed by the caller; the slots written are within the
+        // capacity.
+        unsafe {
+            debug_assert!(layout_of(arr).size == 1 && !layout_of(arr).is_ref);
+            if (*obj(arr)).cap == 0 {
+                self.check_array_grows(arr)?;
+            }
+            let len = array_len(arr);
+            let total = (len.checked_add(count)).filter(|&n| n <= MAX_ARRAY_LENGTH);
+            let total = total.ok_or_else(invalid_length)?;
+            self.array_reserve(arr, total);
+            std::ptr::write_bytes(slot(arr, len), 0, count as usize);
+            (*obj(arr)).header.aux = total;
+        }
+        Ok(())
+    }
+
     /// The extra reference of an array (0 if none).
     ///
     /// # Safety

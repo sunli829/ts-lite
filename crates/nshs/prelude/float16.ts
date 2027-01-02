@@ -81,7 +81,7 @@ class Float16Array extends __TypedArray<Float16Array, number> {
     byteOffset?: number,
     length?: number,
   ) {
-    super("Float16Array", 2, arg, byteOffset, length);
+    super("Float16Array", 2, arg, byteOffset, length, arg instanceof Float16Array ? arg : undefined);
   }
 
   __get(i: i32): number {
@@ -102,17 +102,16 @@ class Float16Array extends __TypedArray<Float16Array, number> {
   __self(): Float16Array {
     return this;
   }
+  __alike(x: unknown): __ArrayBufferView | undefined {
+    return x instanceof Float16Array ? x : undefined;
+  }
 
   /** A new array of the elements of `source`, each passed through `mapfn`
    * if given. */
   static from(source: readonly number[] | Iterable<number>): Float16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn: (v: T, k: number) => number): Float16Array;
   static from<T>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: number) => number): Float16Array {
-    const xs = __elems<T>(source);
-    if (mapfn === undefined) {
-      return new Float16Array(xs as any as readonly number[]);
-    }
-    return new Float16Array(xs.map((v, k) => mapfn(v, k)));
+    return new Float16Array(__mapped<T, number>(source, mapfn));
   }
 
   /** A new array of the arguments. */

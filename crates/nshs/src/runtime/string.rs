@@ -476,7 +476,7 @@ unsafe fn ref_at(raw: Raw, off: usize) -> Raw {
 ///
 /// `raw` must be a live string; the view must not be used after it may
 /// have been collected.
-#[inline]
+#[inline(always)]
 pub unsafe fn flat_units<'a>(raw: Raw) -> Option<Units<'a>> {
     if let Some(text) = nullish_text(raw) {
         return Some(Units::One(text));
@@ -809,6 +809,18 @@ impl Heap {
     /// have been collected.
     #[inline]
     pub unsafe fn units<'a>(&mut self, raw: Raw) -> Units<'a> {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.units_inlined(raw) }
+    }
+
+    /// [`Self::units`] for the busiest cases of `Heap::intrinsic`, where the
+    /// compiler takes each of the many cases for a rare one.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::units`].
+    #[inline(always)]
+    pub(super) unsafe fn units_inlined<'a>(&mut self, raw: Raw) -> Units<'a> {
         // SAFETY: guaranteed by the caller.
         unsafe {
             match flat_units(raw) {

@@ -1927,6 +1927,43 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **性能**（基准程序，best of 5，与改动前 ed39bc4 对比）：多数在噪声范围内；JIT 下 spectral_norm 慢约 8%（越界读改为得到 `undefined` 后多一个分支），解释器下 nbody 慢约 5%（每条字段指令判一次空）。
 
+### 11.20 Bytes are copied as bytes (2027-01-02)
+
+`Uint8Array.prototype.set(Uint8Array)` used to go through the source's iterator and an array of its elements: about ten
+calls for each byte. Native code hides most of that, the interpreter does not. An app on iOS that read 1.7 MB of JSON
+with `fetch` kept its thread busy for 46 s, against 0.6 s on QuickJS, because the parts of the body are joined with
+`set`.
+
+`native:bytes` has three operations on ranges: `copy` (`BytesCopy`, a `memmove` with both ranges checked), `repeat`
+(`BytesRepeat`, fills a range with its first bytes) and `grow` (`BytesGrow`, appends zeros). `set` and the constructor of
+a typed array use `copy` when the source is of the same class (`__alike`), as do `slice`, `copyWithin`,
+`ArrayBuffer.prototype.slice` and `Buffer.prototype.write`; `fill` stores one element and repeats it;
+`new ArrayBuffer(n)` uses `grow`. `from` iterates over its source, because a subclass may override its iterator. A source
+of another element type is still iterated over and converted one by one.
+
+Short ranges are common, and there the call costs more than the loop did. What keeps them as fast as before:
+
+- Native code calls the three directly (`Helper::BytesCopy` and so on). The general call of an intrinsic takes about 250
+  instructions more. The interpreter makes the general call, which costs it less than the loop did.
+- `fill` of up to 12 elements is a loop, and one or two bytes are copied by `__copyBytes` itself.
+- The messages of a `RangeError` are made where it is thrown (`__asIndex` gives -1). They used to be made for each
+  `new Uint8Array(n)` and `subarray`, which took two thirds of the time of a `subarray`.
+
+The methods of `__TypedArray` are compiled for each of its 12 classes, so each line there is paid 12 times when a program
+starts, and small functions called there are inlined 12 times. What does not depend on the element type is in functions
+outside the class (`__copyWithin`, `__setBytes`, `__viewLength`, `__mapped`).
+
+Three more intrinsics also made the others slower in the interpreter, `indexOf` by 6%: `Heap::intrinsic` is one `match`,
+LLVM inlines a call in it by the share of its case among all of them, and below 2% it takes the call for a cold one. With
+99 intrinsics a case of two was just above, with 102 it was below, so `Heap::units` was no longer inlined. The cases of
+two now ask for it (`units_inlined`). Measure programs that do not use a new intrinsic as well. Instructions of their own
+for the three were worse: with an `Op`, what is inlined into `run` changed, and interface calls took 0.85% more; with an
+`ExtOp` in `interp/fast.rs`, the tenth case there made a jump table of a few comparisons, and reading a member of an
+interface took 0.4% more.
+
+Rule: a loop over bytes or array elements in the prelude that only moves them belongs in the runtime. Measure it with
+`--no-jit`, where it costs 100 to 1000 times as much as a `memmove`.
+
 ### 11.21 One jump for a chain of class tests (2027-01-02)
 
 Uses of an object through another instance of its generic class go to a function that tests the object's class
