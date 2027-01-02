@@ -37,6 +37,8 @@ struct Body {
     vars: Vec<MTy>,
     /// See [`Function::non_null`].
     non_null: Vec<bool>,
+    /// See [`Function::predicate`].
+    predicate: bool,
     params: Vec<Var>,
     insts: Vec<Inst>,
     /// The locations of `insts` in the callee.
@@ -139,6 +141,33 @@ impl<'a> NewOrigins<'a> {
         };
         inlined_at(i, call)
     }
+
+    /// The location of the copy of the result of `func`, inlined at `call`:
+    /// that of a predicate is its own ([`in_predicates`]).
+    fn result(&mut self, func: FuncId, predicate: bool, call: SourceLoc) -> SourceLoc {
+        if predicate {
+            self.at(func, SourceLoc::NONE, call)
+        } else {
+            call
+        }
+    }
+}
+
+/// By origin of `prog`, whether it is in a function whose result says of
+/// what type a value is, or in one inlined into such a function; empty when
+/// none is.
+pub(super) fn in_predicates(prog: &Program) -> Vec<bool> {
+    if !prog.funcs.iter().any(|f| f.predicate) {
+        return Vec::new();
+    }
+    let mut out: Vec<bool> = Vec::with_capacity(prog.inline_locs.len());
+    for l in &prog.inline_locs {
+        // (Origins refer to earlier ones.)
+        let of = |l: SourceLoc| l.inlined_index().is_some_and(|i| out.get(i) == Some(&true));
+        let is = prog.funcs[l.func.0 as usize].predicate || of(l.loc) || of(l.call);
+        out.push(is);
+    }
+    out
 }
 
 /// Inlines calls of small functions and known closures into their callers,
@@ -581,7 +610,7 @@ fn expand(
             dst: d,
             src: map(r),
         });
-        out_locs.push(call);
+        out_locs.push(origins.result(body.func, body.predicate, call));
     }
 }
 
@@ -652,6 +681,7 @@ fn inlinable(func: FuncId, f: &Function) -> Option<Body> {
         func,
         vars: f.vars.clone(),
         non_null: f.non_null.clone(),
+        predicate: f.predicate,
         params: f.params.clone(),
         insts,
         locs,
@@ -722,6 +752,8 @@ struct CfgBody {
     func: FuncId,
     vars: Vec<MTy>,
     non_null: Vec<bool>,
+    /// See [`Function::predicate`].
+    predicate: bool,
     params: Vec<Var>,
     blocks: Vec<Block>,
     /// See [`cold_blocks`].
@@ -896,6 +928,7 @@ fn inlinable_cfg(f: &Function, fi: usize, leaves: &[bool]) -> Option<CfgBody> {
         func: FuncId(fi as u32),
         vars: f.vars.clone(),
         non_null: f.non_null.clone(),
+        predicate: f.predicate,
         params: f.params.clone(),
         blocks,
         cold,
@@ -1054,7 +1087,7 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
                                 dst: d,
                                 src: vmap(r),
                             });
-                            locs.push(call_loc);
+                            locs.push(origins.result(body.func, body.predicate, call_loc));
                         }
                         Terminator::Jump(cont_id)
                     }
@@ -1226,6 +1259,7 @@ fn inlinable_undef_guard(func: FuncId, f: &Function) -> Option<UndefGuardBody> {
             func,
             vars: f.vars.clone(),
             non_null: f.non_null.clone(),
+            predicate: f.predicate,
             params: f.params.clone(),
             insts,
             locs,

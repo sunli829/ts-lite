@@ -103,6 +103,7 @@ pub fn drop_unreachable_functions(
             },
             source: SourceLoc::NONE,
             non_null: Vec::new(),
+            predicate: false,
         };
         drop_body(&mut f);
         prog.funcs.push(f);

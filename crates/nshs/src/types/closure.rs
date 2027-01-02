@@ -1805,6 +1805,7 @@ impl Checker<'_> {
                 takes_groups,
                 lexical_this: lam.is_arrow,
                 resumable: None,
+                predicate: is_predicate(lam.ret.as_ref()),
                 is_expression: true,
                 span,
             },
@@ -1934,6 +1935,7 @@ impl Checker<'_> {
                 takes_groups: false,
                 lexical_this: false,
                 resumable: None,
+                predicate: is_predicate(f.ret.as_ref()),
                 is_expression: false,
                 span: f.span,
             },
@@ -2267,6 +2269,9 @@ impl Checker<'_> {
             this_class: None,
             class_scope: ctx.class_scope,
         });
+        if spec.predicate {
+            self.predicate_closures.push(func);
+        }
         if let Some(&parent) = self.checking.last() {
             self.lambda_parents.insert(func, parent);
         }
@@ -2546,6 +2551,7 @@ impl Checker<'_> {
                 }),
                 takes_groups: self.takes_groups,
                 lexical_this: lam.is_arrow,
+                predicate: false,
                 resumable: Some(ClosureResumable {
                     mode,
                     yield_ty,
@@ -3067,10 +3073,17 @@ struct ClosureSpec<'a> {
     lexical_this: bool,
     /// An async, generator, or async generator closure.
     resumable: Option<ClosureResumable>,
+    /// Whether its result type is `x is T`.
+    predicate: bool,
     /// A function expression or an arrow function, not a declaration: one
     /// that only throws is a function of result `never`.
     is_expression: bool,
     span: Span,
+}
+
+/// Whether the result type `ret` is `x is T` or `asserts x is T`.
+fn is_predicate(ret: Option<&ast::TypeExpr>) -> bool {
+    matches!(ret, Some(ast::TypeExpr::Predicate(p)) if p.ty.is_some())
 }
 
 /// The `name` property of `lam`.

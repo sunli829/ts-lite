@@ -481,6 +481,8 @@ pub struct Program {
     /// them: a function making the callbacks given ones of the parameters'
     /// types.
     pub any_entries: Vec<(FuncId, FuncId)>,
+    /// The functions whose result says of what type a value is (`x is T`).
+    pub predicates: Vec<FuncId>,
     /// By function type, the function of closures of the type that call the
     /// one they capture, an `any` value, at run time.
     pub any_adapters: crate::diagnostics::map::HashMap<Ty, FuncId>,

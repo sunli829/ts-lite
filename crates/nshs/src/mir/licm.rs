@@ -34,6 +34,7 @@ use crate::{
     mir::{
         cfg::{def_counts, dominators, goes_back, preds},
         guards::{Guards, Types},
+        inline::in_predicates,
         nullcheck::makes_non_null,
         par,
         small::SmallMap,
@@ -44,9 +45,11 @@ use crate::{
 /// Moves loop-invariant instructions to loop preheaders; whether anything
 /// moved.
 pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
+    let predicates = in_predicates(prog);
     let types = Types {
         classes: &prog.classes,
         casts: &prog.casts,
+        predicates: &predicates,
     };
     par::any_mut(&mut prog.funcs, |f| {
         let mut changed = false;

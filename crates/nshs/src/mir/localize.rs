@@ -526,6 +526,7 @@ mod tests {
         // return sum as number;
         let f = Function {
             non_null: Vec::new(),
+            predicate: false,
             name: "sum_any".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -674,6 +675,7 @@ mod tests {
         // v1 receives both BoxPrim(F64) and BoxPrim(Bool) -> must NOT localize.
         let f = Function {
             non_null: Vec::new(),
+            predicate: false,
             name: "mixed".into(),
             params: vec![Var(0)],
             ret: Some(MTy::Bool),

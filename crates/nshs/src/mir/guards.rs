@@ -19,7 +19,8 @@
 //! A test may narrow what it reads, what that was read from (`x` by
 //! `x.kind`), and the other fields taken from the same object
 //! (`const { kind, value } = x`). `<` and comparisons with a computed number
-//! narrow nothing.
+//! narrow nothing. What a function of result `x is T` looks at says nothing
+//! about what it narrows: a test inlined from one may narrow anything.
 
 use crate::{
     diagnostics::map::{HashMap, HashSet},
@@ -60,6 +61,8 @@ struct Test {
 pub(super) struct Types<'a> {
     pub(super) classes: &'a [ClassLayout],
     pub(super) casts: &'a [CastTarget],
+    /// See [`in_predicates`](super::inline::in_predicates).
+    pub(super) predicates: &'a [bool],
 }
 
 impl Types<'_> {
@@ -110,6 +113,10 @@ pub(super) struct Guards<'a> {
     reads: HashMap<Var, (Var, u32, u32)>,
     globals: HashMap<Var, u32>,
     params: HashSet<Var>,
+    /// The numbers set more than once, each round to a computed one.
+    counters: HashSet<Var>,
+    /// What is set in the functions of result `x is T` inlined in the loop.
+    told: HashSet<Var>,
     /// By origin: the class of its declared type (`None`: reads of the field
     /// in several classes differ).
     declared: HashMap<u32, Option<u32>>,
@@ -143,6 +150,8 @@ impl<'a> Guards<'a> {
             reads: HashMap::default(),
             globals: HashMap::default(),
             params: HashSet::default(),
+            counters: HashSet::default(),
+            told: HashSet::default(),
             declared: HashMap::default(),
             seen: HashSet::default(),
             valid: HashMap::default(),
@@ -155,9 +164,13 @@ impl<'a> Guards<'a> {
         let mut set: HashMap<Var, &Inst> = HashMap::default();
         let mut inside: HashSet<Var> = HashSet::default();
         for &b in body {
-            for inst in &f.blocks[b].insts {
+            for (i, inst) in f.blocks[b].insts.iter().enumerate() {
                 let Some(d) = inst.def() else { continue };
                 inside.insert(d);
+                let from = f.blocks[b].loc_at(i).inlined_index();
+                if from.is_some_and(|i| types.predicates.get(i) == Some(&true)) {
+                    of.told.insert(d);
+                }
                 if defs.get(d.0 as usize) == Some(&1) {
                     set.insert(d, inst);
                 }
@@ -186,12 +199,13 @@ impl<'a> Guards<'a> {
             }
         }
         of.params = f.params.iter().copied().collect();
+        of.count(f, &set, body, defs);
         for &b in body.iter().filter(branches) {
             let Terminator::Branch { cond, .. } = f.blocks[b].term else {
                 continue;
             };
             let mut test = Test::default();
-            of.test(f, &set, &inside, defs, cond, &mut test);
+            of.test(&set, &inside, cond, &mut test);
             if test.any || !test.reads.is_empty() {
                 of.tests.insert(b, test);
             }
@@ -273,9 +287,11 @@ impl<'a> Guards<'a> {
             Origin::Var(v) => test.param && self.params.contains(&v),
             Origin::Global(_) => test.global,
             // (The fields of an object of one class do not say what the
-            // others are.)
+            // others are. What a field may be read as changes with
+            // that object, or with the one it is in.)
             Origin::Field(of, _) => {
-                test.reads.contains(&of) && self.declared.get(&of).copied().flatten().is_none()
+                self.declared.get(&of).copied().flatten().is_none()
+                    && (test.reads.contains(&of) || self.narrows(test, of))
             }
         }
     }
@@ -354,17 +370,11 @@ impl<'a> Guards<'a> {
     }
 
     /// Adds to `test` what a branch on `v` may narrow.
-    fn test(
-        &mut self,
-        f: &Function,
-        set: &HashMap<Var, &Inst>,
-        inside: &HashSet<Var>,
-        defs: &[u32],
-        v: Var,
-        test: &mut Test,
-    ) {
+    fn test(&mut self, set: &HashMap<Var, &Inst>, inside: &HashSet<Var>, v: Var, test: &mut Test) {
+        let mut told = self.is_told(v);
         let mut cond = self.copied(v);
         while let Some(Inst::Unary { src, .. }) = set.get(&cond) {
+            told |= self.is_told(*src);
             cond = self.copied(*src);
         }
         if let Some(Inst::TypeTest {
@@ -374,33 +384,23 @@ impl<'a> Guards<'a> {
         }) = set.get(&cond)
         {
             test.nullish = Some(self.origin(*src));
+        } else if told {
+            test.any = true;
+            return;
         }
         // (A variable with a number that changes: the checker narrows by
         // constants alone.)
-        let computed = |v: Var| {
-            let many = defs.get(v.0 as usize).is_none_or(|&n| n > 1);
-            let counts = many
-                && matches!(
-                    f.vars[v.0 as usize],
-                    MTy::I32 | MTy::I64 | MTy::F32 | MTy::F64
-                );
-            counts
-                || matches!(
-                    set.get(&v),
-                    Some(
-                        Inst::Binary { .. }
-                            | Inst::Math { .. }
-                            | Inst::StrLen { .. }
-                            | Inst::StrCodeUnit { .. }
-                            | Inst::StrCharLen { .. }
-                            | Inst::ToIndex { .. }
-                    )
-                )
-        };
+        let computed =
+            |v: Var| self.counters.contains(&v) || set.get(&v).is_some_and(|i| computes(i));
         let mut done: HashSet<Var> = HashSet::default();
         let mut work = vec![cond];
         while let Some(v) = work.pop() {
+            let told = self.is_told(v);
             let v = self.copied(v);
+            if told && v != cond {
+                test.any = true;
+                return;
+            }
             if computed(v) || !done.insert(v) {
                 continue;
             }
@@ -454,9 +454,58 @@ impl<'a> Guards<'a> {
         }
     }
 
+    /// Fills `counters`: the numbers set more than once that the loop sets,
+    /// and only to computed ones. (Another may hold what was read from an
+    /// object: `x?.kind`, or a `const` of a `finally` block, which is there
+    /// twice.)
+    fn count(&mut self, f: &Function, set: &HashMap<Var, &Inst>, body: &[usize], defs: &[u32]) {
+        let mut others: HashSet<Var> = HashSet::default();
+        for inst in body.iter().flat_map(|&b| &f.blocks[b].insts) {
+            let Some(d) = inst.def() else { continue };
+            let number = matches!(
+                f.vars[d.0 as usize],
+                MTy::I32 | MTy::I64 | MTy::F32 | MTy::F64
+            );
+            if !number || defs.get(d.0 as usize) == Some(&1) {
+                continue;
+            }
+            let from = match inst {
+                Inst::Copy { src, .. } => set.get(&self.copied(*src)).copied(),
+                _ => Some(inst),
+            };
+            if from.is_some_and(|i| computes(i) || matches!(i, Inst::Const { .. })) {
+                self.counters.insert(d);
+            } else {
+                others.insert(d);
+            }
+        }
+        self.counters.retain(|v| !others.contains(v));
+    }
+
+    /// Whether `v`, or what it is a copy of, is in `told`.
+    fn is_told(&self, mut v: Var) -> bool {
+        if self.told.is_empty() {
+            return false;
+        }
+        for _ in 0..=self.copies.len() {
+            if self.told.contains(&v) {
+                return true;
+            }
+            let Some(&src) = self.copies.get(&v) else {
+                break;
+            };
+            v = src;
+        }
+        false
+    }
+
     /// What `v` is a copy of, or `v`.
     fn copied(&self, mut v: Var) -> Var {
-        while let Some(&src) = self.copies.get(&v) {
+        // (Those of each other are of none.)
+        for _ in 0..self.copies.len() {
+            let Some(&src) = self.copies.get(&v) else {
+                break;
+            };
             v = src;
         }
         v
@@ -489,6 +538,19 @@ impl<'a> Guards<'a> {
             self.list.len() as u32 - 1
         })
     }
+}
+
+/// Whether `inst` computes a number.
+fn computes(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Binary { .. }
+            | Inst::Math { .. }
+            | Inst::StrLen { .. }
+            | Inst::StrCodeUnit { .. }
+            | Inst::StrCharLen { .. }
+            | Inst::ToIndex { .. }
+    )
 }
 
 /// An entry of [`Guards::seen`].

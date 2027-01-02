@@ -30,3 +30,10 @@ console.log: elements 7.5 0
 console.log: state 9
 console.log: state 12
 console.log: missing 3 0
+console.log: told 3 3 3 3 3 0 0 0 0 0
+console.log: asserted 3 0
+console.log: asserted no leaf
+console.log: mode 3 0
+console.log: optional number 6 0
+console.log: finally 4 1
+console.log: deep 9 3

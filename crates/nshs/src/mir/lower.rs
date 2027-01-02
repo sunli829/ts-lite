@@ -59,6 +59,9 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             .map(|f| FnBuilder::new(prog, &classes, &index, &mut tables, sources, f).build(f))
             .collect()
     });
+    for f in &prog.predicates {
+        funcs[f.0 as usize].predicate = true;
+    }
     for c in 0..classes.len() {
         let mut of = Some(c as u32);
         while let Some(k) = of {
@@ -450,6 +453,7 @@ impl<'a> FnBuilder<'a> {
             }),
             source: self.func_loc,
             non_null: self.non_null,
+            predicate: false,
         }
     }
 

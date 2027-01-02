@@ -135,6 +135,10 @@ pub struct Function {
     /// known to be.
     #[serde(default)]
     pub non_null: Vec<bool>,
+    /// Whether its result says of what type a value is (`x is T`, `asserts x
+    /// is T`), whatever it looks at to tell.
+    #[serde(default)]
+    pub predicate: bool,
 }
 
 impl Function {

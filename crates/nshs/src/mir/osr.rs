@@ -44,6 +44,7 @@ pub fn enter_at(f: &Function, block: u32, live: &[Var]) -> Function {
         dyn_sig: f.dyn_sig.clone(),
         source: f.source,
         non_null: Vec::new(),
+        predicate: false,
     };
     let mut vars: Vec<Option<Var>> = vec![None; f.vars.len()];
     let mut entry = Vec::new();
@@ -170,6 +171,7 @@ mod tests {
             },
             source: SourceLoc::NONE,
             non_null: Vec::new(),
+            predicate: false,
         };
         let out = enter_at(&f, 1, &[n, i, step]);
         assert_eq!(out.params, [Var(0), Var(1), Var(2)]);

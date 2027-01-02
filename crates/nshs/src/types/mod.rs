@@ -786,6 +786,8 @@ struct Checker<'a> {
     /// See `hir::Program::any_entries`, of the functions before
     /// `any_entries_of`.
     any_entries: Vec<(FuncId, FuncId)>,
+    /// The closures among `hir::Program::predicates`.
+    predicate_closures: Vec<FuncId>,
     any_entries_of: usize,
     /// The closures among those taking callbacks that are of no type called
     /// through `any` so far.
@@ -1438,6 +1440,7 @@ impl<'a> Checker<'a> {
             rest_methods: Vec::new(),
             closures: Vec::new(),
             any_entries: Vec::new(),
+            predicate_closures: Vec::new(),
             any_entries_of: 0,
             uncalled_closures: Vec::new(),
             functions_as_any: Vec::new(),
@@ -2113,6 +2116,15 @@ impl<'a> Checker<'a> {
         for (c, &key) in classes.iter_mut().zip(&keys.classes) {
             c.key = key;
         }
+        // (`asserts cond` narrows by what `cond` tests.)
+        let mut predicates = std::mem::take(&mut self.predicate_closures);
+        let declared = self.predicates.iter();
+        predicates.extend(
+            declared
+                .filter(|(_, p)| p.target.is_some())
+                .map(|(f, _)| *f),
+        );
+        predicates.sort_unstable_by_key(|f| f.0);
         hir::Program {
             closure_keys: keys.funcs,
             type_keys: keys.types,
@@ -2123,6 +2135,7 @@ impl<'a> Checker<'a> {
                 .collect(),
             closures: std::mem::take(&mut self.closures),
             any_entries: std::mem::take(&mut self.any_entries),
+            predicates,
             any_adapters: std::mem::take(&mut self.any_adapters),
             funcs,
             classes,

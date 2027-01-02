@@ -1317,6 +1317,7 @@ mod tests {
         // x + y.
         let f = Function {
             non_null: Vec::new(),
+            predicate: false,
             name: "f".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -1408,6 +1409,7 @@ mod tests {
         // scalar-replaced.
         let f = Function {
             non_null: Vec::new(),
+            predicate: false,
             name: "f".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -1486,6 +1488,7 @@ mod tests {
     fn eliminates_closure_then_captured_box_in_fixpoint() {
         let f = Function {
             non_null: Vec::new(),
+            predicate: false,
             name: "f".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),

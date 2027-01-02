@@ -314,3 +314,119 @@ function missing(x: A | undefined, n: number): number {
   return t;
 }
 console.log("missing", missing(new A(), 3), missing(undefined, 3));
+
+// Functions that say of what type a value is, whatever they look at.
+class Node0 {
+  kind: number;
+  constructor(kind: number) {
+    this.kind = kind;
+  }
+}
+class Leaf extends Node0 {
+  b = new Inner();
+}
+class NoLeaf extends Node0 {
+  f = 1e300;
+}
+function byOrder(x: Node0): x is Leaf {
+  return x.kind < 10;
+}
+function byFlag(x: Node0): x is Leaf {
+  return (x.kind & 4) === 0;
+}
+const byLambda = (x: Node0): x is Leaf => x.kind < 10;
+function byBlocks(x: Node0): x is Leaf {
+  if (x.kind > 9) return false;
+  return true;
+}
+function byOther(x: Node0): x is Leaf {
+  return byOrder(x);
+}
+function assertLeaf(x: Node0): asserts x is Leaf {
+  if (x.kind > 9) throw new Error("no leaf");
+}
+function told(x: Node0, n: number): string {
+  let [a, b, c, d, e] = [0, 0, 0, 0, 0];
+  for (let i = 0; i < n; i++) if (byOrder(x)) a += x.b.v;
+  for (let i = 0; i < n; i++) if (byFlag(x)) b += x.b.v;
+  for (let i = 0; i < n; i++) if (byLambda(x)) c += x.b.v;
+  for (let i = 0; i < n; i++) if (byBlocks(x)) d += x.b.v;
+  for (let i = 0; i < n; i++) if (byOther(x) === true) e += x.b.v;
+  return [a, b, c, d, e].join(" ");
+}
+console.log("told", told(new Leaf(1), 3), told(new NoLeaf(20), 3));
+function asserted(x: Node0, n: number): number {
+  let t = 0;
+  for (let i = 0; i < n; i++) {
+    if (i === 5) continue;
+    assertLeaf(x);
+    t += x.b.v;
+  }
+  return t;
+}
+console.log("asserted", asserted(new Leaf(1), 3), asserted(new NoLeaf(20), 0));
+try {
+  asserted(new NoLeaf(20), 3);
+} catch (e) {
+  console.log("asserted", (e as Error).message);
+}
+
+let mode = 1;
+function byMode(x: A | B): x is A {
+  return mode === 1;
+}
+function ofMode(x: A | B, n: number): number {
+  let t = 0;
+  for (let i = 0; i < n; i++) if (byMode(x)) t += x.b.v;
+  return t;
+}
+const first = ofMode(new A(), 3);
+mode = 2;
+console.log("mode", first, ofMode(new B(), 3));
+
+// A kind that is a number, read past a missing object or in `finally`.
+function optionalNumber(x: N1 | N2, n: number): number {
+  let t = 0;
+  for (let i = 0; i < n; i++) if (x?.k === 1) t += x.b.v;
+  return t;
+}
+console.log("optional number", optionalNumber({ k: 1, b: { v: 2 } }, 3), optionalNumber({ k: 2, b: 1.5 }, 3));
+
+interface F1 {
+  k: 1;
+  b: { w: { z: number } };
+}
+interface F2 {
+  k: 2;
+  b: number;
+}
+function inFinally(x: F1 | F2, n: number): number {
+  let t = 0;
+  try {
+    t = 1;
+  } finally {
+    const { k, b } = x;
+    for (let i = 0; i < n; i++) if (k === 1) t += b.w.z;
+  }
+  return t;
+}
+console.log("finally", inFinally({ k: 1, b: { w: { z: 1 } } }, 3), inFinally({ k: 2, b: 1.5 }, 3));
+
+// A field further in than the one that tells.
+interface D1 {
+  k: "p";
+  b: { c: { v: { z: number } } };
+}
+interface D2 {
+  k: "q";
+  b: { c: { v: number } };
+}
+function deep(x: D1 | D2, n: number): number {
+  let t = 0;
+  for (let i = 0; i < n; i++) {
+    if (x.b.c) t += 1;
+    if (x.k === "p") t += x.b.c.v.z;
+  }
+  return t;
+}
+console.log("deep", deep({ k: "p", b: { c: { v: { z: 2 } } } }, 3), deep({ k: "q", b: { c: { v: 1.5 } } }, 3));

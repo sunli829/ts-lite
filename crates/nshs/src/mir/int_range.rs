@@ -331,6 +331,7 @@ mod tests {
         // }
         let f = Function {
             non_null: Vec::new(),
+            predicate: false,
             name: "sum".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -475,6 +476,7 @@ mod tests {
         // narrow.
         let f = Function {
             non_null: Vec::new(),
+            predicate: false,
             name: "big".into(),
             params: vec![],
             ret: None,
