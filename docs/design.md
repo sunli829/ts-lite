@@ -1982,7 +1982,7 @@ and `__hash` do: `NaN`, and `undefined` and `null` stored as numbers or booleans
 `tests/compat/runtime/map_set_iteration.ts`.
 
 **Iterators.** Those of `Map` and `Set` are step closures written by hand, not `function*`: no state to look up.
-`[...x]` of what gives a `Generator` calls `Generator.__all(array)`, which asks an iterator of the library that has not
+`[...x]` of what gives a `Generator` calls `__allOf(generator, array)`, which asks an iterator of the library that has not
 begun for all values at once (mode 4, the array in `__wanted`). The step may push them and end. One that knows nothing of
 the mode gives its first value as always.
 
