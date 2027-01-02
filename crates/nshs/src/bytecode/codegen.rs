@@ -4,11 +4,12 @@ use std::{collections::HashMap, fmt};
 
 use crate::{
     bytecode::{
-        Class, Dispatch, ExtOp, Function, FunctionInfo, Handler, HostSig, ITables, LoopEntry, Op,
-        Program, Reg, NO_REG,
+        class_table, Class, Dispatch, ExtOp, Function, FunctionInfo, Handler, HostSig, ITables,
+        LoopEntry, Op, Program, Reg, NO_REG,
     },
     mir::{
         self as mir,
+        class_tests::{Chains, ClassTests},
         items::Items,
         table::{Lists, Table, Texts, Words},
         BinOp, BlockId, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp,
@@ -37,6 +38,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     let mut funcs = Vec::with_capacity(prog.funcs.len());
     let mut infos = Vec::with_capacity(prog.funcs.len());
     // (Registers on several threads; the code in order, sharing constants.)
+    let instances = Lists::new(mir::instances(&prog.classes));
     for batch in prog.funcs.chunks(REGALLOC_BATCH) {
         let allocs = crate::diagnostics::timing::part("bytecode: regalloc", || {
             mir::par::map(batch, |_, f| {
@@ -51,7 +53,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         });
         for (f, (own, alloc)) in batch.iter().zip(allocs) {
             let f = own.as_deref().unwrap_or(f);
-            let (func, info) = gen_function(f, alloc, &mut consts)?;
+            let (func, info) = gen_function(f, alloc, &instances, &mut consts)?;
             funcs.push(func);
             infos.push(info);
         }
@@ -121,7 +123,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         array_checks: Table::new(&array_checks),
         classes: Table::new(&classes),
         new_objects: Lists::new(prog.classes.iter().map(crate::bytecode::NewObject::list)),
-        instances: Lists::new(mir::instances(&prog.classes)),
+        instances,
         layouts: Lists::new(layouts.list),
         type_layouts: Words::new(type_layouts),
         closures: Lists::new(closures.iter().map(|(entry, _)| entry)),
@@ -214,6 +216,7 @@ fn fit<T: TryFrom<usize>>(f: &mir::Function, x: usize, what: &str) -> Result<T, 
 fn gen_function(
     f: &mir::Function,
     alloc: crate::bytecode::regalloc::RegAlloc,
+    instances: &Lists,
     consts: &mut Consts,
 ) -> Result<(Function, FunctionInfo), CodegenError> {
     if alloc.n_regs >= NO_REG as u32 {
@@ -251,15 +254,26 @@ fn gen_function(
         arg_pool: Vec::new(),
     };
 
+    let chains = Chains::of(f, Some(&alloc.live));
+    // (The tables of class tests to fill in: where, and of which chain.)
+    let mut tables: Vec<(usize, &ClassTests)> = Vec::new();
     for (bi, block) in f.blocks.iter().enumerate() {
         block_start[bi] = em.code.len() as u32;
-        let (test, end_inst) = fuse_branch_test(
-            f,
-            &known,
-            block,
-            alloc.live.live_out.of(bi),
-            allow_rel_jumps,
-        );
+        if chains.skips(bi) {
+            block_end[bi] = block_start[bi];
+            continue;
+        }
+        let chain = chains.at(bi);
+        let (test, end_inst) = match chain {
+            Some(_) => (Test::None, block.insts.len() - 1),
+            None => fuse_branch_test(
+                f,
+                &known,
+                block,
+                alloc.live.live_out.of(bi),
+                allow_rel_jumps,
+            ),
+        };
         let mut ii = 0usize;
         while ii < end_inst {
             // Peephole: `c = Const::I32(v); d = Add|Sub(I32, a, c)` ->
@@ -309,14 +323,25 @@ fn gen_function(
         }
         let next = bi + 1;
         let term_pc = em.code.len() as u32;
-        gen_term(
-            &mut em.code,
-            &alloc.map,
-            &block.term,
-            next,
-            test,
-            &mut fixups,
-        );
+        if let Some(chain) = chain {
+            let args = em.arg_pool.len();
+            em.code.push(Op::JmpClass {
+                s: reg(chain.src),
+                args: args as u32,
+            });
+            tables.push((args, chain));
+            // (Of its size: the places are known once there is all code.)
+            em.arg_pool.extend(class_targets(chain, instances, &[]));
+        } else {
+            gen_term(
+                &mut em.code,
+                &alloc.map,
+                &block.term,
+                next,
+                test,
+                &mut fixups,
+            );
+        }
         if em.code.len() as u32 > term_pc {
             record_loc(term_pc, block.term_loc);
         }
@@ -324,9 +349,18 @@ fn gen_function(
     }
     let handlers = merge_handlers(f, &alloc.map, &block_start, &block_end);
     debug_assert!(null_sites.is_sorted_by_key(|s| s.0));
-    let is_target = patch_jumps(&mut em.code, &handlers, fixups, &block_start);
+    let mut is_target = patch_jumps(&mut em.code, &handlers, fixups, &block_start);
+    for (args, chain) in tables {
+        let table = class_targets(chain, instances, &block_start);
+        em.arg_pool[args..args + table.len()].copy_from_slice(&table);
+        for to in chain.cases.iter().map(|c| c.1).chain([chain.other]) {
+            if let Some(target) = is_target.get_mut(block_start[to.0 as usize] as usize) {
+                *target = true;
+            }
+        }
+    }
     fuse_loop_backedges(&mut em.code, &is_target);
-    let loops = loop_entries(&em.code, &block_start, &alloc);
+    let loops = loop_entries(&em.code, &block_start, &chains, &alloc);
     let info = FunctionInfo {
         name: f.name.clone(),
         param_tys: f.params.iter().map(|p| f.vars[p.0 as usize]).collect(),
@@ -347,6 +381,17 @@ fn gen_function(
         loops,
     };
     Ok((func, info))
+}
+
+/// The [`class_table`] of `chain`, with the blocks starting at
+/// `block_start` (0 for those not in it).
+fn class_targets(chain: &ClassTests, instances: &Lists, block_start: &[u32]) -> Vec<Reg> {
+    let at = |to: BlockId| block_start.get(to.0 as usize).copied().unwrap_or(0);
+    let targets: Vec<(u32, u32)> = (chain.targets(|c| &instances[c as usize]).iter())
+        .map(|&(class, to)| (class, at(to)))
+        .collect();
+    let (class, to) = chain.cases[0];
+    class_table(at(chain.other), (class, at(to)), &targets)
 }
 
 /// What a branch takes in of the instructions before it.
@@ -792,15 +837,18 @@ impl Emitter<'_> {
                 }
                 let n = args.len() as u8;
                 let args = pool(args, arg_pool);
-                code.push(push_ext(
-                    ext,
-                    ExtOp::Intrinsic {
-                        d: dst.map(reg).unwrap_or(NO_REG),
-                        op: *op,
-                        args,
-                        n,
-                    },
-                ));
+                let (d, op) = (dst.map(reg).unwrap_or(NO_REG), *op);
+                use mir::Intrinsic as I;
+                let inst = match op {
+                    I::BytesCopy | I::BytesRepeat | I::BytesGrow => {
+                        ExtOp::BytesRange { d, op, args, n }
+                    }
+                    I::ArrayFind | I::ArrayFindNumber | I::ArrayFindBoolean => {
+                        ExtOp::ArrayFind { d, op, args, n }
+                    }
+                    _ => ExtOp::Intrinsic { d, op, args, n },
+                };
+                code.push(push_ext(ext, inst));
             }
             Inst::Math { dst, op, a, b } => code.push(Op::Math {
                 d: reg(*dst),
@@ -1661,6 +1709,7 @@ fn fuse_loop_backedges(code: &mut [Op], is_target: &[bool]) {
 fn loop_entries(
     code: &[Op],
     block_start: &[u32],
+    chains: &Chains,
     alloc: &crate::bytecode::regalloc::RegAlloc,
 ) -> Items<LoopEntry> {
     let mut heads: Vec<u32> = Vec::new();
@@ -1672,9 +1721,12 @@ fn loop_entries(
     heads.sort_unstable();
     heads.dedup();
     let entry = |pc: u32| {
-        // (Blocks without code start where the next one does.)
-        let block = block_start.partition_point(|&s| s < pc);
-        (block_start.get(block) == Some(&pc)).then(|| LoopEntry {
+        // (Blocks without code start where the next one does, which they go
+        // on to, but for those nothing runs.)
+        let first = block_start.partition_point(|&s| s < pc);
+        let mut blocks = (first..block_start.len()).take_while(|&b| block_start[b] == pc);
+        let block = blocks.find(|&b| !chains.skips(b))?;
+        Some(LoopEntry {
             pc,
             block: block as u32,
             live: alloc
@@ -1908,4 +1960,109 @@ fn compare(op: CmpOp, ty: MTy, d: Reg, a: Reg, b: Reg) -> Option<Op> {
         (MTy::Str, Le) => Op::LeStr { d, a, b },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        bytecode::class_target,
+        mir::{Block, DynRet, DynSig, SourceLoc, TypeTest, Var},
+    };
+
+    /// A chain of class tests whose third case starts with a loop, right
+    /// where the test before it, which has no code, is.
+    #[test]
+    fn a_loop_in_a_chain_of_class_tests() {
+        let (object, n, step, more) = (Var(0), Var(1), Var(2), Var(3));
+        let block = |insts: Vec<Inst>, term| Block {
+            locs: Vec::new(),
+            insts,
+            term,
+            term_loc: SourceLoc::NONE,
+            handler: None,
+        };
+        let test = |class: u32, then, else_| {
+            let dst = Var(4 + class);
+            let (src, test) = (object, TypeTest::Class(class));
+            let cond = dst;
+            let (then, else_) = (BlockId(then), BlockId(else_));
+            block(
+                vec![Inst::TypeTest { dst, src, test }],
+                Terminator::Branch { cond, then, else_ },
+            )
+        };
+        let back = vec![
+            Inst::Binary {
+                dst: n,
+                op: BinOp::Sub,
+                ty: MTy::I32,
+                lhs: n,
+                rhs: step,
+            },
+            Inst::Compare {
+                dst: more,
+                op: CmpOp::Lt,
+                ty: MTy::I32,
+                lhs: step,
+                rhs: n,
+            },
+        ];
+        let again = Terminator::Branch {
+            cond: more,
+            then: BlockId(5),
+            else_: BlockId(8),
+        };
+        let done = || block(Vec::new(), Terminator::Return(Some(n)));
+        let mut vars = vec![MTy::Ref, MTy::I32, MTy::I32, MTy::Bool];
+        vars.extend([MTy::Bool; 4]);
+        let f = mir::Function {
+            name: "f".into(),
+            params: vec![object, n, step],
+            ret: Some(MTy::I32),
+            vars,
+            blocks: vec![
+                test(0, 1, 2),
+                done(),
+                test(1, 3, 4),
+                done(),
+                test(2, 5, 6),
+                block(back, again),
+                test(3, 7, 8),
+                done(),
+                done(),
+            ],
+            captures: None,
+            dyn_sig: DynSig {
+                params: Vec::new(),
+                ret: DynRet::Void,
+                rest: false,
+                entry: None,
+                types: Vec::new(),
+                closure: Default::default(),
+            },
+            source: SourceLoc::NONE,
+            non_null: Vec::new(),
+        };
+        let instances = Lists::new([vec![0], vec![1, 9], vec![2, 7], vec![3]]);
+        let alloc = crate::bytecode::regalloc::allocate(&f);
+        let (func, _) = gen_function(&f, alloc, &instances, &mut Consts::default()).unwrap();
+        let Op::JmpClass { args, .. } = func.code[0] else {
+            panic!("one jump, not {:?}", func.code[0]);
+        };
+        assert!(!func.code.iter().any(|op| matches!(op, Op::Ext { .. })));
+        let table = &func.arg_pool[args as usize..];
+        let to = |class| class_target(table, class);
+        // Classes that extend a tested one go with it.
+        assert_eq!(to(Some(1)), to(Some(9)));
+        assert_eq!(to(Some(2)), to(Some(7)));
+        let different = [to(Some(0)), to(Some(1)), to(Some(2)), to(Some(3)), to(None)];
+        assert!(different.is_sorted_by(|a, b| a < b), "{different:?}");
+        assert_eq!([to(Some(5)), to(Some(100))], [to(None); 2]);
+        // The loop is entered at its own block, not at the test before it.
+        let [entry] = &func.loops[..] else {
+            panic!("one loop, not {:?}", func.loops);
+        };
+        assert_eq!((entry.pc, entry.block), (to(Some(2)), 5));
+    }
 }

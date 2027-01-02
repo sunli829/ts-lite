@@ -39,7 +39,8 @@ unsafe fn elems_alike(heap: &Heap, prog: &Program, arr: Raw) -> bool {
     types.into_iter().all(|k| checks(k).by_index.is_empty())
 }
 
-/// The functions that need the program: `None` for the others.
+/// The functions that need the program, and those on ranges of bytes: `None`
+/// for the others.
 ///
 /// # Safety
 ///
@@ -131,6 +132,9 @@ pub(crate) unsafe fn program_intrinsic(
                     heap.array_sort_text(a[0]);
                 }
                 Ok(u64::from(sorts))
+            }
+            Intrinsic::BytesCopy | Intrinsic::BytesRepeat | Intrinsic::BytesGrow => {
+                crate::runtime::bytes::range_op(heap, op, a)
             }
             Intrinsic::ArrayMove => {
                 let [array, to, from, count] = [a[0], a[1], a[2], a[3]];

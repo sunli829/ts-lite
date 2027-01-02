@@ -1944,8 +1944,8 @@ over its source, because a subclass may override its iterator and only `from` as
 Short ranges are common, and there the call costs more than the loop did. What keeps them as fast as before:
 
 - Native code calls the three directly (`Helper::BytesCopy` and so on). The general call of an intrinsic takes about 250
-  instructions more. The interpreter does them among its common instructions (`interp/fast.rs`) instead of leaving them
-  to the loop of `interp/run.rs`.
+  instructions more. The interpreter does them in `interp/fast.rs` (`ExtOp::BytesRange`) instead of leaving them to the
+  loop of `interp/run.rs`.
 - `fill` of up to 12 elements is a loop, and one or two bytes are copied by `__copyBytes` itself.
 - The messages of a `RangeError` are made where it is thrown (`__asIndex` gives -1). They used to be made for each
   `new Uint8Array(n)` and `subarray`, which took two thirds of the time of a `subarray`.
@@ -1954,8 +1954,27 @@ The methods of `__TypedArray` are compiled for each of its 12 classes, so each l
 starts, and small functions called there are inlined 12 times. What does not depend on the element type is in functions
 outside the class (`__copyWithin`, `__setBytes`, `__viewLength`, `__mapped`).
 
+Three more intrinsics also made the others slower in the interpreter, `indexOf` by 6%: `Heap::intrinsic` is one `match`,
+LLVM inlines a call in it by the share of its case among all of them, and below 2% it takes the call for a cold one. With
+99 intrinsics a case of two was just above, with 102 it was below, so `Heap::units` was no longer inlined. The cases of
+two now ask for it (`units_inlined`). Measure programs that do not use a new intrinsic as well. An instruction (`Op`) of
+its own for the three was worse: one more case changed what is inlined into `run`, and interface calls took 0.85% more.
+
 Rule: a loop over bytes or array elements in the prelude that only moves them belongs in the runtime. Measure it with
 `--no-jit`, where it costs 100 to 1000 times as much as a `memmove`.
+
+### 11.21 One jump for a chain of class tests (2027-01-02)
+
+Uses of an object through another instance of its generic class go to a function that tests the object's class
+(`types/views.rs`): a test and a branch for each instance whose objects may turn up there. A program has an instance of
+`Generator` for each type it yields, and `Generator<any, any, any>` may be all of them: one step of a `for...of` over
+such a value tested up to 300 classes, three times. Nothing but the size of the program decided how slow it was.
+
+`mir/class_tests.rs` finds chains of at least four such blocks (each only tests the same object for a class, and no one
+else reads the result). Bytecode has `JmpClass` for one, which looks the object's class up in a sorted table in the
+argument pool, after the class tested first, which most objects are of. Native code has a Cranelift `Switch`. Classes
+that extend one tested are in the table too, and the first test that an object passes counts, as in the chain. The blocks
+in the middle of a chain get no code. The MIR stays as it is, so its passes need not know.
 
 ### 11.22 Searches, sorting and conversions in the runtime (2027-01-02)
 
@@ -1963,8 +1982,8 @@ A comparison of about 85 built-ins with QuickJS, without native code, found prel
 long. These are single operations of the runtime now:
 
 - `indexOf` and `includes` of an array (`ArrayFind`, and `ArrayFindNumber` and `ArrayFindBoolean`, which need no box),
-  the index to start at included. Only the interpreter does this, see below. It calls them where it runs its fast instructions
-  (`interp/fast.rs`), or an array of three elements would take longer with them than with a loop.
+  the index to start at included. Only the interpreter does this, see below. It calls them where it runs its fast
+  instructions (`interp/fast.rs`), or an array of three elements would take longer with them than with a loop.
 - `sort()` of strings without a comparator (`ArraySortText`).
 - `indexOf` in strings of UTF-16 units looks for the first unit in blocks of 32, which compiles to vector instructions.
   It does so only where the unit at hand is another one: text that repeats the first unit took longer with a search for
