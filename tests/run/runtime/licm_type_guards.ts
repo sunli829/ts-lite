@@ -351,7 +351,7 @@ function told(x: Node0, n: number): string {
   for (let i = 0; i < n; i++) if (byFlag(x)) b += x.b.v;
   for (let i = 0; i < n; i++) if (byLambda(x)) c += x.b.v;
   for (let i = 0; i < n; i++) if (byBlocks(x)) d += x.b.v;
-  for (let i = 0; i < n; i++) if (byOther(x) === true) e += x.b.v;
+  for (let i = 0; i < n; i++) if (byOther(x)) e += x.b.v;
   return [a, b, c, d, e].join(" ");
 }
 console.log("told", told(new Leaf(1), 3), told(new NoLeaf(20), 3));
