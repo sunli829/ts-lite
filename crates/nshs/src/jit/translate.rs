@@ -176,8 +176,13 @@ pub(crate) fn function(
             }
             c.live_across = after.as_ref().map(|after| {
                 let mut s = after.of(i).to_set();
+                // (The handler may read what it had before: an instruction
+                // that fails does not write it.)
+                let caught = live.as_ref().and_then(|l| l.handler_live[bi].as_ref());
                 if let Some(d) = inst.def() {
-                    s.remove(d);
+                    if !caught.is_some_and(|c| c.contains(d)) {
+                        s.remove(d);
+                    }
                 }
                 s
             });
