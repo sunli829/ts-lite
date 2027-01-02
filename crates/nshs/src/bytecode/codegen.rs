@@ -39,9 +39,18 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     // (Registers on several threads; the code in order, sharing constants.)
     for batch in prog.funcs.chunks(REGALLOC_BATCH) {
         let allocs = crate::diagnostics::timing::part("bytecode: regalloc", || {
-            mir::par::map(batch, |_, f| crate::bytecode::regalloc::allocate(f))
+            mir::par::map(batch, |_, f| {
+                let own = mir::asks_interpreted(f).then(|| {
+                    let mut f = Box::new(f.clone());
+                    mir::settle_interpreted(&mut f, true);
+                    f
+                });
+                let alloc = crate::bytecode::regalloc::allocate(own.as_deref().unwrap_or(f));
+                (own, alloc)
+            })
         });
-        for (f, alloc) in batch.iter().zip(allocs) {
+        for (f, (own, alloc)) in batch.iter().zip(allocs) {
+            let f = own.as_deref().unwrap_or(f);
             let (func, info) = gen_function(f, alloc, &mut consts)?;
             funcs.push(func);
             infos.push(info);

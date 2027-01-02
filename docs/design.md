@@ -1947,9 +1947,9 @@ Rule: a loop over bytes or array elements in the prelude that only moves them be
 A comparison of about 85 built-ins with QuickJS, without native code, found prelude loops that took 2 to 27 times as
 long. These are single operations of the runtime now:
 
-- `indexOf` and `includes` of an array with more than 48 elements left (`ArrayFind`, and `ArrayFindNumber`,
-  which needs no box), after a loop over the first 24. A
-  call costs as much as 10 to 20 steps of the loop, so a short array or a match near the start would take longer with it.
+- `indexOf` and `includes` of an array with more than 48 elements left (`ArrayFind`, and `ArrayFindNumber`, which needs
+  no box), after a loop over the first 24. A call costs as much as 10 to 20 steps of the loop, so a short array or a
+  match near the start would take longer with it. Only the interpreter does this, see below.
 - `sort()` of strings without a comparator (`ArraySortText`).
 - `indexOf` in strings of UTF-16 units looks for the first unit in blocks of 32, which compiles to vector instructions.
   It does so only where the unit at hand is another one: text that repeats the first unit took longer with a search for
@@ -1962,6 +1962,13 @@ long. These are single operations of the runtime now:
 Each tells the prelude when it cannot do the job (-2, false, `undefined`, NaN), and the loop that was there before does
 it. What they cannot do must not take longer than before either: each was measured with short, empty, mixed and
 unsuitable input too.
+
+Native code compares an element in about 18 instructions and calls the runtime in 300 to 480, and the test whether to
+call took 30 to 50 more of each `[1, 2, 3].indexOf(3)`. So `indexOf` and `includes` have two bodies, and
+`if (__interpreted())` chooses. It is no test at run time: `mir::settle_interpreted` puts the answer in when bytecode or
+native code is made of a function, and drops the other body. Blocks keep their numbers, because the interpreter names
+the loop at which native code goes on by its block. Such a rest of a function (`mir::osr`) is made of both bodies, as
+the loop may be one of the interpreter's.
 
 Instruction counts of the interpreter have to be compared with `codegen-units=1`. With the default of 16, adding these
 operations made programs that use none of them take 0.9% (reads of `any`) and 1.5% (`replace`) more, because `cast` and

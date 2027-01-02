@@ -134,8 +134,8 @@ fn prelude_prims() -> Vec<HostSig> {
             "padStart"(STR, F64, STR) -> STR, I::StrPadStart;
             "padEnd"(STR, F64, STR) -> STR, I::StrPadEnd;
             "repeat"(STR, F64) -> STR, I::StrRepeat;
-            "encodeUri"(STR, STR) -> Ty::union([STR, UNDEFINED]), I::UriEncode;
-            "decodeUri"(STR, STR) -> Ty::union([STR, UNDEFINED]), I::UriDecode;
+            "encodeUri"(STR, BOOL) -> Ty::union([STR, UNDEFINED]), I::UriEncode;
+            "decodeUri"(STR, BOOL) -> Ty::union([STR, UNDEFINED]), I::UriDecode;
             "normalize"(STR, STR) -> STR, I::StrNormalize;
             "charCodeAt"(STR, F64) -> F64, InstPrim::StrCodeUnit;
             "compare"(STR, STR) -> F64, I::StrCompare;
@@ -204,6 +204,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "sortText"(UNKNOWN) -> BOOL, I::ArraySortText;
             "find"(UNKNOWN, UNKNOWN, I32, BOOL) -> I32, I::ArrayFind;
             "findNumber"(UNKNOWN, F64, I32, BOOL) -> I32, I::ArrayFindNumber;
+            "interpreted"() -> BOOL, I::Interpreted;
             "joined"(UNKNOWN, STR) -> UNKNOWN, I::ArrayJoined;
             "templateStrings"(UNKNOWN, UNKNOWN) -> UNKNOWN, I::ArraySetExtra;
         }

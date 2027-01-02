@@ -1125,7 +1125,7 @@ pub enum Intrinsic {
     /// `DateIso(text)`: the time of a date in the format of ISO, NaN for
     /// other text.
     DateIso,
-    /// `UriEncode(text, kept)`, `UriDecode(text, reserved)`: with the other
+    /// `UriEncode(text, component)`, `UriDecode(text, component)`: with
     /// characters as `%XX` escapes, and back; `undefined` when malformed.
     UriEncode,
     UriDecode,
@@ -1176,6 +1176,9 @@ pub enum Intrinsic {
     /// is a number, not in a box.
     ArrayFind,
     ArrayFindNumber,
+    /// Whether the interpreter runs this: `Interpreted()`. Known when code is
+    /// made ([`crate::mir::settle_interpreted`]).
+    Interpreted,
     /// The elements' strings joined: `ArrayJoined(array, separator)`;
     /// `undefined` when code of the program may have to make them.
     ArrayJoined,
@@ -1296,7 +1299,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 110] = {
+    pub const ALL: [Intrinsic; 111] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1379,6 +1382,7 @@ impl Intrinsic {
             ArraySortText,
             ArrayFind,
             ArrayFindNumber,
+            Interpreted,
             ArrayJoined,
             ArrayExtra,
             ArraySetExtra,
