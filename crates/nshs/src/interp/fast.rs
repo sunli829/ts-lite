@@ -29,9 +29,9 @@ use crate::{
     runtime::{
         array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
         array_get_unchecked, array_len, array_set, array_set_u32_unchecked,
-        array_set_u64_unchecked, array_set_u8_unchecked, aux_of, is_nullish, native::NativeCode,
-        num, read_ref_field, str_eq, str_len, type_id_of, write_ref_field, ElemLayout, GcTypeId,
-        Heap, Raw,
+        array_set_u64_unchecked, array_set_u8_unchecked, aux_of, bytes, is_nullish,
+        native::NativeCode, num, read_ref_field, str_eq, str_len, type_id_of, write_ref_field,
+        ElemLayout, GcTypeId, Heap, Intrinsic, Raw,
     },
 };
 
@@ -772,6 +772,32 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
             } => {
                 let (o, v) = (at.get(o), at.get(v));
                 return iface_write(prog, heap, first_class, o, iface, member, v);
+            }
+            ExtOp::Intrinsic {
+                op: Intrinsic::BytesCopy | Intrinsic::BytesRepeat,
+                args: list,
+                n,
+                ..
+            } => {
+                let v = |i: usize| at.get(*cx.func.arg_pool.as_ptr().add(list as usize + i));
+                let int = |i: usize| v(i) as u32 as i32;
+                let done = if n == 5 {
+                    bytes::copy(v(0), v(2), [int(1), int(3), int(4)])
+                } else {
+                    bytes::repeat(v(0), [int(1), int(2), int(3)])
+                };
+                return done.is_ok();
+            }
+            ExtOp::Intrinsic {
+                op: Intrinsic::BytesGrow,
+                args: list,
+                ..
+            } => {
+                if at.collects() {
+                    return false;
+                }
+                let v = |i: usize| at.get(*cx.func.arg_pool.as_ptr().add(list as usize + i));
+                return heap.bytes_grow(v(0), v(1) as u32 as i32).is_ok();
             }
             _ => return false,
         }

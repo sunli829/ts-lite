@@ -242,6 +242,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "elemIndex"(F64, I32) -> I32, I::BytesElemIndex;
             "elemSlot"(F64, I32) -> I32, I::BytesElemSlot;
             "copy"(UNKNOWN, I32, UNKNOWN, I32, I32) -> VOID, I::BytesCopy;
+            "repeat"(UNKNOWN, I32, I32, I32) -> VOID, I::BytesRepeat;
             "grow"(UNKNOWN, I32) -> VOID, I::BytesGrow;
         }
     }

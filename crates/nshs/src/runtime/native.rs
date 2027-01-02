@@ -320,6 +320,8 @@ macro_rules! helpers {
                         | Helper::HashStr
                         | Helper::ParseInt
                         | Helper::Math
+                        | Helper::BytesCopy
+                        | Helper::BytesRepeat
                 )
             }
 
@@ -349,6 +351,14 @@ helpers! {
     HashStr = "nshs_hash_str"(Ptr) -> I32;
     /// `parseInt(str, radix)` without allocating. Does not take the context.
     ParseInt = "nshs_parse_int"(Ptr, F64) -> F64;
+    /// `Intrinsic::BytesCopy`: `(bytes, source, to, from, count) -> bool`,
+    /// false (nothing is done) for a range outside. Does not take the
+    /// context.
+    BytesCopy = "nshs_bytes_copy"(Ptr, Ptr, I32, I32, I32) -> I32;
+    /// `Intrinsic::BytesRepeat`, as `BytesCopy`.
+    BytesRepeat = "nshs_bytes_repeat"(Ptr, I32, I32, I32) -> I32;
+    /// `Intrinsic::BytesGrow`: `(ctx, bytes, count)`.
+    BytesGrow = "nshs_bytes_grow"(Ptr, Ptr, I32) -> Void;
     /// Fused `RegExp.exec` match parts: `(ctx, handle, text, start, sticky, out_span) -> parts | null`.
     RegexExecParts = "nshs_regex_exec_parts"(Ptr, F64, Ptr, F64, I32, Ptr) -> Ptr;
     /// `s.charCodeAt(index)`: `(ctx, s, index) -> unit or NaN`; never

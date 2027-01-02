@@ -881,6 +881,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::ArrayMove
         | I::ArrayAppend
         | I::BytesCopy
+        | I::BytesRepeat
         | I::BytesGrow
         | I::ArrayJoined
         | I::SetLength
