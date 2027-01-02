@@ -2016,8 +2016,6 @@ Instruction counts of the interpreter have to be compared with `codegen-units=1`
 operations made programs that use none of them take 0.9% (reads of `any`) and 1.5% (`replace`) more, because `cast` and
 `substitute` were inlined differently; with one unit, which applications are built with, neither changes.
 
-Still slow without native code: the parts of a `Date`.
-
 ### 11.23 Maps, iterators and state machines in the interpreter (2027-01-03)
 
 **Looking keys up.** `Map.find` in the prelude (hash, probe, compare) is about ten instructions of the interpreter for
@@ -2057,6 +2055,12 @@ did not find a `bigint` it had.
 
 What is left in the interpreter is a call of the method and an object for each result; QuickJS keeps small integers in
 the value.
+
+### 11.25 Dates in the runtime (2027-01-03)
+
+The parts of a `Date` and `toISOString()` were computed in the prelude, with an array for each: nine divisions and ten
+strings. `DatePart` takes the time and adds the offset of local time itself, `DateIsoText` writes the text
+(`runtime/date.rs`). The setters and the other formats still use `__civil`.
 
 ## 12. 主要风险与对策
 

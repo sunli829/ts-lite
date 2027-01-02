@@ -22,7 +22,13 @@
  * @module
  */
 
-import { now as __dateNow, iso as __isoDate, localOffset as __localOffset } from "native:date";
+import {
+  now as __dateNow,
+  iso as __isoDate,
+  isoText as __isoText,
+  localOffset as __localOffset,
+  part as __datePart,
+} from "native:date";
 
 /** The UTC time of local time `t` (milliseconds as if local time were UTC). */
 function __fromLocal(t: number): number {
@@ -272,7 +278,7 @@ function __parseText(s: string): number {
           }
           time[3] = Math.floor(parseFloat("0" + s.slice(at, i)) * 1000);
         }
-        if (time[0] > 24 || time[1] > 59 || time[2] > 59) {
+        if (time[0] > 24 || time[1] > 59 || time[2] > 59 || (time[0] === 24 && time[1] + time[2] + time[3] > 0)) {
           return NaN;
         }
       } else if (i - from >= 3 && (s.charAt(i) === "/" || s.charAt(i) === "-") && digit(i + 1) && month < 0 && isNaN(year)) {
@@ -575,16 +581,10 @@ class Date {
     return utc ? this.t : this.t + __localOffset(this.t);
   }
   private part(i: i32, utc: boolean): number {
-    if (isNaN(this.t)) {
-      return NaN;
-    }
-    return __civil(this.at(utc))[i];
+    return __datePart(this.t, i, !utc);
   }
   private timePart(div: number, mod: number, utc: boolean): number {
-    if (isNaN(this.t)) {
-      return NaN;
-    }
-    return Math.floor(__civil(this.at(utc))[4] / div) % mod;
+    return Math.floor(__datePart(this.t, 4, !utc) / div) % mod;
   }
   /**
    * Returns the full year (e.g. `2026`), or `NaN` if invalid.
@@ -953,10 +953,7 @@ class Date {
     if (isNaN(this.t)) {
       throw new RangeError("Invalid time value");
     }
-    const p = __civil(this.t);
-    const y = p[0];
-    const year = y >= 0 && y <= 9999 ? __pad(y, 4) : (y < 0 ? "-" : "+") + __pad(Math.abs(y), 6);
-    return year + "-" + __pad(p[1] + 1, 2) + "-" + __pad(p[2], 2) + "T" + this.time(true) + "." + __pad(p[4] % 1000, 3) + "Z";
+    return __isoText(this.t);
   }
   /**
    * Returns the JSON representation of this date for {@link JSON.stringify}.

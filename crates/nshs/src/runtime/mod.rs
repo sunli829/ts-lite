@@ -17,6 +17,7 @@ pub mod num;
 
 use std::fmt;
 
+mod date;
 mod dict;
 mod dynobj;
 mod own;

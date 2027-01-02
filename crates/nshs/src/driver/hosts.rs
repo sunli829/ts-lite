@@ -165,6 +165,8 @@ fn prelude_prims() -> Vec<HostSig> {
             "now"() -> F64, I::DateNow;
             "localOffset"(F64) -> F64, I::DateLocalOffset;
             "iso"(STR) -> F64, I::DateIso;
+            "part"(F64, I32, BOOL) -> F64, I::DatePart;
+            "isoText"(F64) -> STR, I::DateIsoText;
         }
         // (The fields of the operands, and where the bytes of a big result
         // go.)
