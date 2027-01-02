@@ -37,3 +37,6 @@ console.log: mode 3 0
 console.log: optional number 6 0
 console.log: finally 4 1
 console.log: deep 9 3
+console.log: must 3
+console.log: must no leaf
+console.log: marked 3 0

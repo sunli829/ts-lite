@@ -1101,7 +1101,7 @@ pub(super) fn same_code(prog: &Program, flow: &mut Flow) -> Vec<u32> {
             };
             let code = (
                 &f.params,
-                f.ret,
+                (f.ret, f.predicate),
                 (&f.vars, vars),
                 &f.captures,
                 insts,

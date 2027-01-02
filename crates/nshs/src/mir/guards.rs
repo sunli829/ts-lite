@@ -26,8 +26,8 @@ use crate::{
     diagnostics::map::{HashMap, HashSet},
     mir::{
         cfg::{dominators, Preds},
-        CastTarget, ClassLayout, CmpOp, DynParam, Function, Inst, MTy, Terminator, TypeTest, Var,
-        NO_CLASS,
+        CastTarget, ClassLayout, CmpOp, DynParam, Function, Inst, MTy, SourceLoc, Terminator,
+        TypeTest, Var, NO_CLASS,
     },
 };
 
@@ -66,6 +66,11 @@ pub(super) struct Types<'a> {
 }
 
 impl Types<'_> {
+    /// Whether `loc` is in a function of result `x is T`, inlined.
+    fn in_predicate(&self, loc: SourceLoc) -> bool {
+        (loc.inlined_index()).is_some_and(|i| self.predicates.get(i) == Some(&true))
+    }
+
     /// The class of the values of a declared type, when it is one class (or
     /// that and `null` / `undefined`).
     fn class_of(&self, declared: &DynParam) -> Option<u32> {
@@ -113,8 +118,6 @@ pub(super) struct Guards<'a> {
     reads: HashMap<Var, (Var, u32, u32)>,
     globals: HashMap<Var, u32>,
     params: HashSet<Var>,
-    /// The numbers set more than once, each round to a computed one.
-    counters: HashSet<Var>,
     /// What is set in the functions of result `x is T` inlined in the loop.
     told: HashSet<Var>,
     /// By origin: the class of its declared type (`None`: reads of the field
@@ -150,7 +153,6 @@ impl<'a> Guards<'a> {
             reads: HashMap::default(),
             globals: HashMap::default(),
             params: HashSet::default(),
-            counters: HashSet::default(),
             told: HashSet::default(),
             declared: HashMap::default(),
             seen: HashSet::default(),
@@ -167,8 +169,7 @@ impl<'a> Guards<'a> {
             for (i, inst) in f.blocks[b].insts.iter().enumerate() {
                 let Some(d) = inst.def() else { continue };
                 inside.insert(d);
-                let from = f.blocks[b].loc_at(i).inlined_index();
-                if from.is_some_and(|i| types.predicates.get(i) == Some(&true)) {
+                if types.in_predicate(f.blocks[b].loc_at(i)) {
                     of.told.insert(d);
                 }
                 if defs.get(d.0 as usize) == Some(&1) {
@@ -199,13 +200,16 @@ impl<'a> Guards<'a> {
             }
         }
         of.params = f.params.iter().copied().collect();
-        of.count(f, &set, body, defs);
+        let counters = of.counters(f, &set, body, defs);
         for &b in body.iter().filter(branches) {
             let Terminator::Branch { cond, .. } = f.blocks[b].term else {
                 continue;
             };
-            let mut test = Test::default();
-            of.test(&set, &inside, cond, &mut test);
+            let mut test = Test {
+                any: types.in_predicate(f.blocks[b].term_loc),
+                ..Test::default()
+            };
+            of.test(&set, &inside, &counters, cond, &mut test);
             if test.any || !test.reads.is_empty() {
                 of.tests.insert(b, test);
             }
@@ -370,11 +374,18 @@ impl<'a> Guards<'a> {
     }
 
     /// Adds to `test` what a branch on `v` may narrow.
-    fn test(&mut self, set: &HashMap<Var, &Inst>, inside: &HashSet<Var>, v: Var, test: &mut Test) {
-        let mut told = self.is_told(v);
+    fn test(
+        &mut self,
+        set: &HashMap<Var, &Inst>,
+        inside: &HashSet<Var>,
+        counters: &HashSet<Var>,
+        v: Var,
+        test: &mut Test,
+    ) {
+        test.any |= self.is_told(v);
         let mut cond = self.copied(v);
         while let Some(Inst::Unary { src, .. }) = set.get(&cond) {
-            told |= self.is_told(*src);
+            test.any |= self.is_told(*src);
             cond = self.copied(*src);
         }
         if let Some(Inst::TypeTest {
@@ -384,14 +395,13 @@ impl<'a> Guards<'a> {
         }) = set.get(&cond)
         {
             test.nullish = Some(self.origin(*src));
-        } else if told {
-            test.any = true;
+        }
+        if test.any {
             return;
         }
         // (A variable with a number that changes: the checker narrows by
         // constants alone.)
-        let computed =
-            |v: Var| self.counters.contains(&v) || set.get(&v).is_some_and(|i| computes(i));
+        let computed = |v: Var| counters.contains(&v) || set.get(&v).is_some_and(|i| computes(i));
         let mut done: HashSet<Var> = HashSet::default();
         let mut work = vec![cond];
         while let Some(v) = work.pop() {
@@ -454,32 +464,58 @@ impl<'a> Guards<'a> {
         }
     }
 
-    /// Fills `counters`: the numbers set more than once that the loop sets,
-    /// and only to computed ones. (Another may hold what was read from an
+    /// The numbers set more than once that the loop sets, and only to
+    /// computed ones. (Another may hold what was read from an
     /// object: `x?.kind`, or a `const` of a `finally` block, which is there
     /// twice.)
-    fn count(&mut self, f: &Function, set: &HashMap<Var, &Inst>, body: &[usize], defs: &[u32]) {
-        let mut others: HashSet<Var> = HashSet::default();
-        for inst in body.iter().flat_map(|&b| &f.blocks[b].insts) {
-            let Some(d) = inst.def() else { continue };
-            let number = matches!(
-                f.vars[d.0 as usize],
+    fn counters(
+        &self,
+        f: &Function,
+        set: &HashMap<Var, &Inst>,
+        body: &[usize],
+        defs: &[u32],
+    ) -> HashSet<Var> {
+        let number = |v: Var| {
+            matches!(
+                f.vars[v.0 as usize],
                 MTy::I32 | MTy::I64 | MTy::F32 | MTy::F64
-            );
-            if !number || defs.get(d.0 as usize) == Some(&1) {
-                continue;
-            }
-            let from = match inst {
-                Inst::Copy { src, .. } => set.get(&self.copied(*src)).copied(),
-                _ => Some(inst),
+            )
+        };
+        let sets: Vec<(Var, &Inst)> = (body.iter().flat_map(|&b| &f.blocks[b].insts))
+            .filter_map(|i| Some((i.def()?, i)))
+            .filter(|(d, _)| number(*d) && defs.get(d.0 as usize) != Some(&1))
+            .collect();
+        let mut counters: HashSet<Var> = sets.iter().map(|s| s.0).collect();
+        // (Those set to another, until it turns out to be none.)
+        loop {
+            let computed = |mut inst: &Inst| {
+                for _ in 0..8 {
+                    let (Inst::Copy { src, .. } | Inst::Convert { src, .. }) = inst else {
+                        return computes(inst) || matches!(inst, Inst::Const { .. });
+                    };
+                    let src = self.copied(*src);
+                    if counters.contains(&src) || (self.params.contains(&src) && number(src)) {
+                        return true;
+                    }
+                    let Some(from) = set.get(&src) else {
+                        return false;
+                    };
+                    inst = from;
+                }
+                false
             };
-            if from.is_some_and(|i| computes(i) || matches!(i, Inst::Const { .. })) {
-                self.counters.insert(d);
-            } else {
-                others.insert(d);
+            let others: Vec<Var> = (sets.iter().filter(|s| !computed(s.1)))
+                .map(|s| s.0)
+                .filter(|v| counters.contains(v))
+                .collect();
+            if others.is_empty() {
+                break;
+            }
+            for v in others {
+                counters.remove(&v);
             }
         }
-        self.counters.retain(|v| !others.contains(v));
+        counters
     }
 
     /// Whether `v`, or what it is a copy of, is in `told`.
@@ -550,6 +586,7 @@ fn computes(inst: &Inst) -> bool {
             | Inst::StrCodeUnit { .. }
             | Inst::StrCharLen { .. }
             | Inst::ToIndex { .. }
+            | Inst::ArrayLen { .. }
     )
 }
 

@@ -430,3 +430,41 @@ function deep(x: D1 | D2, n: number): number {
   return t;
 }
 console.log("deep", deep({ k: "p", b: { c: { v: { z: 2 } } } }, 3), deep({ k: "q", b: { c: { v: 1.5 } } }, 3));
+
+// Told by another argument.
+function mustBe(x: Node0, ok: boolean): asserts x is Leaf {
+  if (ok) return;
+  throw new Error("no leaf");
+}
+function must(x: Node0, n: number): number {
+  let t = 0;
+  for (let i = 0; i < n; i++) {
+    mustBe(x, x.kind < 10);
+    t += x.b.v;
+  }
+  return t;
+}
+console.log("must", must(new Leaf(1), 3));
+try {
+  must(new NoLeaf(20), 3);
+} catch (e) {
+  console.log("must", (e as Error).message);
+}
+
+class Mark {
+  mark: object | null = null;
+}
+function marked(x: A | B, m: object | null): x is A {
+  return m === null;
+}
+let held: A | B = new A();
+function ofMarked(o: Mark, n: number): number {
+  let t = 0;
+  for (let i = 0; i < n; i++) if (marked(held, o.mark)) t += held.b.v;
+  return t;
+}
+const mark = new Mark();
+const before = ofMarked(mark, 3);
+held = new B();
+mark.mark = {};
+console.log("marked", before, ofMarked(mark, 3));
