@@ -30,7 +30,7 @@ use crate::{
     diagnostics::map::HashSet,
     mir::{
         cfg::{def_counts, dominators, goes_back, preds},
-        first_checks::check_before_loops,
+        missing_objects::version_loops,
         nullcheck::makes_non_null,
         par,
         small::SmallMap,
@@ -38,10 +38,11 @@ use crate::{
     },
 };
 
-/// Moves loop-invariant instructions to loop preheaders; whether anything
-/// moved.
-pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
-    par::any_mut(&mut prog.funcs, |f| {
+/// Moves loop-invariant instructions to loop preheaders, and the checks that
+/// leaves in loops out of them. Returns, by function, the blocks of the copies
+/// of loops that run when an object is missing ([`version_loops`]).
+pub fn hoist_loop_invariants(prog: &mut Program) -> Vec<HashSet<usize>> {
+    par::map_mut(&mut prog.funcs, |_, f| {
         let mut changed = false;
         // Rounds: what moved out of an inner loop may move out of the
         // outer one.
@@ -52,9 +53,10 @@ pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
             changed = true;
         }
         if changed {
-            check_before_loops(f);
+            version_loops(f)
+        } else {
+            HashSet::default()
         }
-        changed
     })
 }
 
@@ -237,7 +239,7 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
 /// Whether `inst` runs no code of the program or host and changes no
 /// object fields other than through `FieldSet` (module variables change
 /// only through `GlobalSet`).
-fn calls_nothing(f: &Function, inst: &Inst) -> bool {
+pub(crate) fn calls_nothing(f: &Function, inst: &Inst) -> bool {
     let e = inst.effects(f);
     !e.calls && !e.writes_fields
 }

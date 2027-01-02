@@ -24,17 +24,23 @@ use crate::{
 /// the loop runs. Handles `for (let i = 0; i < n; i++)` with a parameter `n`,
 /// `for (let j = i * 2; j <= n; j += i)` and similar (design doc 1.3).
 ///
-/// Returns whether anything changed and, by function, the blocks of the
-/// fallback copies.
-pub fn version_int_loops(prog: &mut Program) -> (bool, Vec<HashSet<usize>>) {
-    let versioned = par::map_mut(&mut prog.funcs, |_, f| {
+/// Loops in `last` (blocks by function), which seldom run, come after the
+/// others. Returns whether anything changed and, by function, the blocks of
+/// the fallback copies.
+pub fn version_int_loops(
+    prog: &mut Program,
+    last: &[HashSet<usize>],
+) -> (bool, Vec<HashSet<usize>>) {
+    let none = HashSet::default();
+    let versioned = par::map_mut(&mut prog.funcs, |i, f| {
+        let last = last.get(i).unwrap_or(&none);
         let mut changed = false;
         // Blocks of fallback copies: their loops are not versioned again.
         let mut cold = HashSet::default();
         let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
         if size <= MAX_VERSIONED_FUNC_INSTS {
             for _ in 0..8 {
-                if !version_one_loop(f, &mut cold) {
+                if !version_one_loop(f, last, &mut cold) {
                     break;
                 }
                 changed = true;
@@ -114,15 +120,21 @@ struct Guards<'a> {
     steps: Vec<(Vec<Inst>, Option<Var>)>,
 }
 
-/// Versions a loop of `f` whose copy is not among the fallbacks, `cold`.
-fn version_one_loop(f: &mut Function, cold: &mut HashSet<usize>) -> bool {
+/// Versions a loop of `f` whose copy is not among the fallbacks, `cold`; one
+/// of `last` if there is no other.
+fn version_one_loop(f: &mut Function, last: &HashSet<usize>, cold: &mut HashSet<usize>) -> bool {
     let Some(facts) = Facts::of(f) else {
         return false;
     };
     // Inner loops first: an outer counter is then still an invariant `F64`
     // variable inside the inner loop (usable as its step or limit).
-    let heads = (0..f.blocks.len())
-        .rev()
+    let order = |now: bool| {
+        (0..f.blocks.len())
+            .rev()
+            .filter(move |h| last.contains(h) != now)
+    };
+    let heads = order(true)
+        .chain(order(false))
         .filter(|head| !cold.contains(head));
     let small = |l: &CountedLoop| {
         let insts: usize = l.blocks.iter().map(|&b| f.blocks[b].insts.len()).sum();

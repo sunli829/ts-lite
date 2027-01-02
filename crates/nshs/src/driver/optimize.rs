@@ -51,7 +51,7 @@ pub(crate) fn optimize(
     crate::mir::fold_constants(mir);
     crate::mir::simplify_branches(mir);
     t.lap("fold_constants");
-    crate::mir::hoist_loop_invariants(mir);
+    let missing = crate::mir::hoist_loop_invariants(mir);
     t.lap("hoist_loop_invariants");
     // `i++` lowers to `t = i; u = t + 1; i = u`: copy propagation leaves
     // `i = i + 1`, the form the narrowing passes recognize.
@@ -59,7 +59,9 @@ pub(crate) fn optimize(
     t.lap("propagate_copies");
     use crate::diagnostics::timing::part;
     let narrowed = part("narrow_int_loops", || crate::mir::narrow_int_loops(mir));
-    let (versioned, fallbacks) = part("version_int_loops", || crate::mir::version_int_loops(mir));
+    let (versioned, fallbacks) = part("version_int_loops", || {
+        crate::mir::version_int_loops(mir, &missing)
+    });
     let int_versions = part("version_int_params", || {
         crate::mir::version_int_params(mir, &fallbacks)
     });
