@@ -14,6 +14,7 @@ mod copyprop;
 mod devirt;
 pub mod effects;
 mod escape;
+mod first_checks;
 mod first_values;
 mod flow;
 mod fold;

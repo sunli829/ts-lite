@@ -1,0 +1,33 @@
+console.log: 10
+console.log: 0
+console.log: TypeError Cannot read properties of undefined (reading 'm')
+console.log: 9
+console.log: TypeError Cannot read properties of undefined (reading 'm')
+console.log: TypeError Cannot read properties of undefined (reading 'a')
+console.log: 45
+console.log: 0
+console.log: 0
+console.log: TypeError Cannot read properties of undefined (reading 'at')
+console.log: 45
+console.log: TypeError Cannot read properties of undefined (reading 'at')
+console.log: done 7 3 caught 5 0 done -1 0
+console.log: TypeError Cannot read properties of undefined (reading 'm')
+console.log: 10
+console.log: 3
+console.log: TypeError Cannot read properties of undefined (reading 'v')
+console.log: 1
+console.log: TypeError Cannot read properties of undefined (reading 'm')
+console.log: 49
+console.log: 0
+console.log: 9
+console.log: TypeError Cannot read properties of undefined (reading 'a')
+console.log: TypeError Cannot read properties of undefined (reading 'x')
+console.log: 0
+console.log: 0
+console.log: 0
+console.log: 9
+console.log: TypeError Cannot read properties of undefined (reading 'a')
+console.log: TypeError Cannot read properties of undefined (reading 'x')
+console.log: 6
+console.log: TypeError Cannot read properties of undefined (reading '1')
+console.log: 3 5

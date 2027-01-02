@@ -442,7 +442,8 @@ impl BranchFacts {
 /// The block that the branch at the end of `block` goes to when it proves a
 /// variable non-null, which is added to `vars` with the copies of it the
 /// block made: when the condition is a type test that fails on `undefined`
-/// and `null` and passes, or `x == null` and fails (through `!`).
+/// and `null` and passes, `x instanceof A` passes, or `x == null` fails
+/// (through `!`).
 fn branch_fact(block: &crate::mir::Block, vars: &mut Vec<Var>) -> Option<BlockId> {
     let Terminator::Branch { cond, then, else_ } = block.term else {
         return None;
@@ -474,6 +475,11 @@ fn branch_fact(block: &crate::mir::Block, vars: &mut Vec<Var>) -> Option<BlockId
                     _ => true,
                 };
                 found = Some((i, src, if passes == positive { then } else { else_ }));
+                break;
+            }
+            // (Nothing missing is an instance of a class.)
+            Inst::InstanceOf { dst, object, .. } if dst == c => {
+                found = Some((i, object, if positive { then } else { else_ }));
                 break;
             }
             _ if inst.def() == Some(c) => return None,

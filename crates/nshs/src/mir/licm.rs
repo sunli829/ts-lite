@@ -30,6 +30,7 @@ use crate::{
     diagnostics::map::HashSet,
     mir::{
         cfg::{def_counts, dominators, goes_back, preds},
+        first_checks::check_before_loops,
         nullcheck::makes_non_null,
         par,
         small::SmallMap,
@@ -49,6 +50,9 @@ pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
                 break;
             }
             changed = true;
+        }
+        if changed {
+            check_before_loops(f);
         }
         changed
     })
@@ -93,7 +97,11 @@ fn hoist_in_func(f: &mut Function) -> bool {
 
 /// The blocks of the loop with header `header` and back edges from
 /// `latches`: those that reach a latch without passing the header.
-fn loop_body(header: usize, latches: &[usize], preds: &crate::mir::cfg::Preds) -> HashSet<usize> {
+pub(crate) fn loop_body(
+    header: usize,
+    latches: &[usize],
+    preds: &crate::mir::cfg::Preds,
+) -> HashSet<usize> {
     let mut body = HashSet::from_iter([header]);
     let mut work: Vec<usize> = latches.to_vec();
     while let Some(b) = work.pop() {
