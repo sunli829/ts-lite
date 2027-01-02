@@ -48,9 +48,11 @@ declare module "native:array" {
   export function sortText<T>(array: T[]): boolean;
   /**
    * The first index from `from` on of an element that is `value`, or -1.
-   * -2: they have to be compared one by one.
+   * `NaN` is found if `nan` says so. -2: they have to be compared one by one.
    */
-  export function find<T>(array: readonly T[], value: unknown, from: i32): i32;
+  export function find<T>(array: readonly T[], value: unknown, from: i32, nan: boolean): i32;
+  /** `find` of a number, which needs no box. */
+  export function findNumber<T>(array: readonly T[], value: number, from: i32, nan: boolean): i32;
   /** The elements' strings joined by `separator`; `undefined` when it takes
    * code of the program to make them. */
   export function joined<T>(array: readonly T[], separator: string): unknown;
@@ -61,6 +63,7 @@ import {
   appendAny as __arrayAppendAny,
   atAny as __arrayAtAny,
   find as __arrayFind,
+  findNumber as __arrayFindNumber,
   joined as __arrayJoined,
   lengthAny as __arrayLengthAny,
   move as __arrayMove,
@@ -88,6 +91,13 @@ function __arrayIndex(x: number, len: i32): i32 {
 function __arrayStringLess<T>(x: T, y: T): number {
   const a = "" + x;
   const b = "" + y;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** `__arrayStringLess`, for elements most of which are strings. */
+function __arrayTextLess<T>(x: T, y: T): number {
+  const a = typeof x === "string" ? x : "" + x;
+  const b = typeof y === "string" ? y : "" + y;
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -389,24 +399,43 @@ Array.prototype.every = function <T, R>(
   return true;
 };
 
-/** Arrays of no more elements are searched without the runtime. */
-const __FEW_ELEMS: i32 = 16;
+/**
+ * How far an array is searched here before it is left to the runtime. A call
+ * costs about as much as looking at as many elements again, so it has to have
+ * more than that to look at.
+ */
+const __SEARCHED_HERE: i32 = 24;
 
 /** The first index of `searchElement` from `fromIndex` (`-1`: none). */
 Array.prototype.indexOf = function <T>(this: readonly T[], searchElement: T, fromIndex: number = 0): number {
-  const from = __arrayIndex(fromIndex, this.length);
-  if (this.length - from > __FEW_ELEMS) {
-    const at = __arrayFind(this, searchElement, from);
+  // (As `__arrayIndex`, without the call when an `i32` can have the index.)
+  let i = i32(fromIndex);
+  if (i !== fromIndex && !(fromIndex > -2147483648 && fromIndex < 2147483648)) {
+    i = __arrayIndex(fromIndex, this.length);
+  }
+  if (i < 0) {
+    i += this.length;
+    if (i < 0) i = 0;
+  }
+  let end: i32 = this.length - i > 2 * __SEARCHED_HERE ? i + __SEARCHED_HERE : this.length;
+  while (true) {
+    for (; i < end; i++) {
+      if (this[i] === searchElement) {
+        return i;
+      }
+    }
+    if (end === this.length) {
+      return -1;
+    }
+    const at =
+      typeof searchElement === "number"
+        ? __arrayFindNumber(this, searchElement, i, false)
+        : __arrayFind(this, searchElement, i, false);
     if (at > -2) {
       return at;
     }
+    end = this.length;
   }
-  for (let i = from; i < this.length; i++) {
-    if (this[i] === searchElement) {
-      return i;
-    }
-  }
-  return -1;
 };
 
 /** The last index of `searchElement` at or before `fromIndex` (`-1`: none). */
@@ -431,20 +460,35 @@ Array.prototype.includes = function <T>(
   searchElement: T,
   fromIndex: number = 0,
 ): boolean {
-  const from = __arrayIndex(fromIndex, this.length);
-  if (this.length - from > __FEW_ELEMS) {
-    const at = __arrayFind(this, searchElement, from);
+  // (As `__arrayIndex`, without the call when an `i32` can have the index.)
+  let i = i32(fromIndex);
+  if (i !== fromIndex && !(fromIndex > -2147483648 && fromIndex < 2147483648)) {
+    i = __arrayIndex(fromIndex, this.length);
+  }
+  if (i < 0) {
+    i += this.length;
+    if (i < 0) i = 0;
+  }
+  let end: i32 = this.length - i > 2 * __SEARCHED_HERE ? i + __SEARCHED_HERE : this.length;
+  while (true) {
+    for (; i < end; i++) {
+      const y = this[i];
+      if (y === searchElement || (y !== y && searchElement !== searchElement)) {
+        return true;
+      }
+    }
+    if (end === this.length) {
+      return false;
+    }
+    const at =
+      typeof searchElement === "number"
+        ? __arrayFindNumber(this, searchElement, i, true)
+        : __arrayFind(this, searchElement, i, true);
     if (at > -2) {
       return at >= 0;
     }
+    end = this.length;
   }
-  for (let i = from; i < this.length; i++) {
-    const y = this[i];
-    if (y === searchElement || (y !== y && searchElement !== searchElement)) {
-      return true;
-    }
-  }
-  return false;
 };
 
 /** The elements' strings joined by `separator`. */
@@ -533,8 +577,12 @@ function __arrayMergeSort<T>(a: T[], compare: (x: T, y: T) => number): T[] {
   if (n < 2) {
     return a;
   }
-  let src: T[] = a.slice(0, n);
-  let dst: T[] = a.slice(0, n);
+  let src: T[] = [];
+  let dst: T[] = [];
+  if (!__arrayAppend(src, a, 0, n) || !__arrayAppend(dst, a, 0, n)) {
+    src = a.slice(0, n);
+    dst = a.slice(0, n);
+  }
   for (let width: i32 = 1; width < n; width *= 2) {
     for (let lo: i32 = 0; lo < n; lo += 2 * width) {
       const mid = lo + width < n ? lo + width : n;
@@ -584,7 +632,13 @@ function __arraySort<T>(this: T[], ...compareFn: (((a: T, b: T) => number) | und
       return __arrayMergeSort(this, c);
     }
   }
-  return __arraySortText(this) ? this : __arrayMergeSort(this, __arrayStringLess);
+  if (this.length < 2) {
+    return this;
+  }
+  if (typeof this[0] === "string") {
+    return __arraySortText(this) ? this : __arrayMergeSort(this, __arrayTextLess);
+  }
+  return __arrayMergeSort(this, __arrayStringLess);
 }
 
 Array.prototype.sort = __arraySort;

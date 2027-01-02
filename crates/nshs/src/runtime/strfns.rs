@@ -969,10 +969,16 @@ impl Heap {
                 }
                 I::ArrayAppendAny => u64::from(self.array_append_any(a[0], a[1])?),
                 I::ArrayLenAny => u64::from(crate::runtime::array_len(a[0])),
-                I::ArrayFind => self.array_find(a[0], a[1], a[2] as u32) as u32 as Raw,
+                I::ArrayFind => {
+                    self.array_find(a[0], a[1], a[2] as u32, a[3] & 1 == 1) as u32 as Raw
+                }
+                I::ArrayFindNumber => {
+                    let (from, nan) = (a[2] as u32, a[3] & 1 == 1);
+                    self.array_find_number(a[0], f(a[1]), from, nan) as u32 as Raw
+                }
                 I::DateIso => {
                     let time = match self.units(a[0]) {
-                        Units::One(text) => crate::runtime::iso_date::parse(text),
+                        Units::One(text) => self.parse_iso_date(text),
                         Units::Two(_) => None,
                     };
                     ret_f(time.unwrap_or(f64::NAN))

@@ -129,8 +129,12 @@ pub(crate) unsafe fn program_intrinsic(
                 given.map(|n| n as u32 as u64)
             }
             Intrinsic::ArraySortText => {
-                let alike = elems_alike(heap, prog, a[0]);
-                Ok(u64::from(alike && heap.array_sort_text(a[0])))
+                // (The quicker test first: it fails for most other arrays.)
+                let sorts = heap.array_is_text(a[0]) && elems_alike(heap, prog, a[0]);
+                if sorts {
+                    heap.array_sort_text(a[0]);
+                }
+                Ok(u64::from(sorts))
             }
             Intrinsic::Interpreted => Ok(1),
             Intrinsic::HashFind => {

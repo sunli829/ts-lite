@@ -69,6 +69,30 @@ fn unit_position(text: &[u16], unit: u16) -> Option<usize> {
     Some(at + units.iter().position(|&u| u == unit)?)
 }
 
+/// The first index `>= from` where `pat`, which is not empty, occurs in
+/// `text`, which is as long at least.
+fn find_units<P: Copy + Into<u16>>(text: &[u16], pat: &[P], from: usize) -> Option<usize> {
+    let (&first, rest) = pat.split_first()?;
+    let (first, last) = (first.into(), text.len() - pat.len());
+    let mut at = from;
+    while at <= last {
+        // (A call for each place would take longer where the first unit is
+        // repeated.)
+        if text[at] != first {
+            at += unit_position(&text[at..=last], first)?;
+        }
+        if text[at + 1..]
+            .iter()
+            .zip(rest)
+            .all(|(&t, &p)| t == p.into())
+        {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
 impl<'a> Units<'a> {
     pub fn len(&self) -> usize {
         match self {
@@ -174,17 +198,10 @@ impl<'a> Units<'a> {
         let Units::Two(h) = self else {
             return (from..=n - m).find(|&i| self.starts_with_at(pat, i));
         };
-        // (Where its first unit is, many at a time, then the rest.)
-        let first = pat.at(0);
-        let mut at = from;
-        while at <= n - m {
-            at += unit_position(&h[at..=n - m], first)?;
-            if self.starts_with_at(pat, at) {
-                return Some(at);
-            }
-            at += 1;
+        match pat {
+            Units::One(p) => find_units(h, p, from),
+            Units::Two(p) => find_units(h, p, from),
         }
-        None
     }
 
     /// The last index `<= from` where `pat` occurs.
