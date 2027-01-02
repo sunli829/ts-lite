@@ -788,13 +788,15 @@ impl Heap {
     /// `arr` must be a live array of this heap for which
     /// [`Heap::array_is_text`] is true and whose elements may take each
     /// other's places.
-    pub unsafe fn array_sort_text(&self, arr: Raw) {
+    pub unsafe fn array_sort_text(&mut self, arr: Raw) {
         // SAFETY: guaranteed by the caller; the elements are within the
-        // length. (No write barrier: see `array_move`.)
+        // length. (The barrier: a large array is marked in pieces, and a
+        // string may have moved from a piece to come to one that is done.)
         unsafe {
             let len = array_len(arr) as usize;
             let elems = std::slice::from_raw_parts_mut(slot(arr, 0) as *mut Raw, len);
             elems.sort_by(|&a, &b| crate::runtime::str_cmp(a, b));
+            self.gc.write_barrier_all((*obj(arr)).buffer, elems);
         }
     }
 
@@ -1153,6 +1155,46 @@ mod tests {
             assert_eq!(array_get(arr, -1), None);
             assert_eq!(array_pop(arr), Some(49));
             assert_eq!(array_len(arr), 101);
+        }
+    }
+
+    #[test]
+    fn strings_sorted_while_their_array_is_marked_stay_alive() {
+        let mut heap = Heap::new(GcConfig {
+            gc_percent: 100,
+            min_heap: 64 << 20,
+            start_heap: 0,
+            burst_heap: 0,
+            incremental: true,
+            memory_limit: 0,
+            verify: true,
+        });
+        // (More elements than one step marks.)
+        let n = 100_000;
+        let arr = heap.alloc_array(ElemLayout::REFS, 0);
+        for i in (0..n).rev() {
+            let s = heap.alloc_str(format!("s{i:06}"));
+            // SAFETY: `arr` is alive.
+            unsafe { heap.array_push(arr, s) }.unwrap();
+        }
+        for _ in 0..2 {
+            heap.step(|m| unsafe { m.mark(arr) });
+            assert!(heap.is_marking());
+        }
+        // The strings at the end come to the beginning, which is marked.
+        // SAFETY: an array of strings.
+        unsafe { heap.array_sort_text(arr) };
+        while heap.is_marking() {
+            heap.step(|m| unsafe { m.mark(arr) });
+        }
+        // (New strings take the places of those that were freed.)
+        for _ in 0..n {
+            heap.alloc_str("garbage");
+        }
+        for i in 0..n {
+            // SAFETY: elements are reachable from `arr`.
+            let s = unsafe { crate::runtime::str_ref(array_get(arr, i).unwrap()) };
+            assert_eq!(s, format!("s{i:06}"));
         }
     }
 
