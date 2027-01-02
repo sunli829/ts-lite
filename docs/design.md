@@ -1994,11 +1994,11 @@ Still slow without native code: `bigint` (decimal digits in the prelude) and the
 ### 11.23 Maps, iterators and state machines in the interpreter (2027-01-03)
 
 **Looking keys up.** `Map.find` in the prelude (hash, probe, compare) is about ten instructions of the interpreter for
-each place it looks at. The prelude asks who runs it (`__interpreted()`, 11.22). In the interpreter a lookup is one
-call (`HashFind`, `HashFindNum`, `HashFindWeak` of a `WeakMap`, in `interp/hash_table.rs`), and so is adding the
-elements of an array to a `Set` until the table is full (`HashAdd`). Native code keeps the loops, where a hash of a
-number and a comparison are inline. Both make the table with `HashFill`. What `HashFind` takes for the same key and the same hash must be what `__sameKey`
-and `__hash` do: `NaN`, and `undefined` and `null` stored as numbers or booleans, have cases in
+each place it looks at. The prelude asks who runs it (`__interpreted()`, 11.22). In the interpreter a lookup is one call
+(`HashFind`, `HashFindNum`, `HashFindWeak` of a `WeakMap`, in `interp/hash_table.rs`), and so is adding the elements of
+an array to a `Set` until the table is full (`HashAdd`). Native code keeps the loops, where a hash of a number and a
+comparison are inline. Both make the table with `HashFill`. What `HashFind` takes for the same key and the same hash
+must be what `__sameKey` and `__hash` do: `NaN`, and `undefined` and `null` stored as numbers or booleans, have cases in
 `tests/compat/runtime/map_set_iteration.ts`.
 
 **Iterators.** Those of `Map` and `Set` are step closures written by hand, not `function*`: no state to look up.
