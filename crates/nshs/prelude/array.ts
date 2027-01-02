@@ -578,7 +578,7 @@ Array.prototype.slice = function <T>(this: readonly T[], start: number = 0, end:
 
 /** Reverses the elements in place. */
 Array.prototype.reverse = function <T>(this: T[]): T[] {
-  let i: i32;
+  let i: i32 = 0;
   let j: i32 = this.length - 1;
   while (i < j) {
     const t = this[i];
