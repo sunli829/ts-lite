@@ -1121,6 +1121,10 @@ pub enum Intrinsic {
     /// `prelude/object.ts`), when objects like the `sources` have no others
     /// than are declared; whether it did.
     AnyArrangeAs,
+    /// Gives an object the properties another one has, as far as no code of
+    /// the program has to run: how many it was given, by the order of the
+    /// keys, -1 for all (`AnySpread(target, source)`).
+    AnySpread,
     /// `OwnWritten(obj, name)`: the declared property `name` of `obj` is
     /// about to be written: it is one of its own from now on, after those
     /// there are.
@@ -1331,7 +1335,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 126] = {
+    pub const ALL: [Intrinsic; 127] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1398,6 +1402,7 @@ impl Intrinsic {
             FnBound,
             AnyArrange,
             AnyArrangeAs,
+            AnySpread,
             OwnWritten,
             AnyBlank,
             ClassNames,

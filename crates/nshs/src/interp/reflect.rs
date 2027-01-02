@@ -125,6 +125,10 @@ pub(crate) unsafe fn program_intrinsic(
                 let element = super::dynamic::dyn_element(heap, a[0], a[1] as u32);
                 element.unwrap_or(Ok(crate::runtime::UNDEFINED))
             }
+            Intrinsic::AnySpread => {
+                let given = spread(heap, prog, first_class, a[0], a[1]);
+                given.map(|n| n as u32 as u64)
+            }
             Intrinsic::ArraySortText => {
                 // (The quicker test first: it fails for most other arrays.)
                 let sorts = heap.array_is_text(a[0]) && elems_alike(heap, prog, a[0]);
@@ -349,6 +353,58 @@ unsafe fn dict_keys(heap: &mut Heap, dict: Raw) -> Vec<String> {
         (0..array_len(keys) as i64)
             .map(|i| str_ref(array_get(keys, i).unwrap_or(0)).to_string())
             .collect()
+    }
+}
+
+/// Sets the properties `source` has on `target` in the order of the keys
+/// (`AnySpread`): how many, or -1 for all. It ends before one that only code
+/// of the program reads or writes.
+///
+/// # Safety
+///
+/// Both must be 0 or live objects of `heap`.
+#[inline(never)]
+unsafe fn spread(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    target: Raw,
+    source: Raw,
+) -> Result<i32, RuntimeError> {
+    use super::dynamic::{dyn_get_field, dyn_set, ext_data, SetOutcome, NO_IC};
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let objects = [target, source].map(|x| matches!(heap.kind_of(x), ValueKind::Object(_)));
+        if objects != [true, true] {
+            return Ok(0);
+        }
+        let class = prog.class_of_type(type_id_of(source), first_class);
+        // (These would end it, and the keys are collected again then.)
+        let getters = match class {
+            Some(class) => class.methods.iter().any(|m| m.0.getter_of().is_some()),
+            None => heap.is_dyn(source) && heap.has_dyn_accessors(source),
+        };
+        if getters || heap.is_dict(source) {
+            return Ok(0);
+        }
+        let mut keys = own_keys(heap, prog, class, source, false);
+        // (Those that are symbols last.)
+        keys.sort_by_key(|k| is_symbol(k));
+        let names = keys.iter().take_while(|k| !is_symbol(k)).count();
+        for (i, key) in keys.iter().enumerate() {
+            let value = match dyn_get_field(heap, prog, first_class, source, key, NO_IC) {
+                None => ext_data(heap, source, key),
+                value => value,
+            };
+            let set = match value {
+                Some(value) => dyn_set(heap, prog, first_class, target, key, value)?,
+                None => return Ok(i.min(names) as i32),
+            };
+            if !matches!(set, SetOutcome::Done) {
+                return Ok(i.min(names) as i32);
+            }
+        }
+        Ok(-1)
     }
 }
 

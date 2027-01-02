@@ -241,6 +241,7 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::AnyDelete
         | I::AnyArrange
         | I::AnyArrangeAs
+        | I::AnySpread
         | I::FnBound
         | I::ClassNames
         | I::ClassMethods

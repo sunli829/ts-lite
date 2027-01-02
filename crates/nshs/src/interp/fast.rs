@@ -19,7 +19,7 @@ use crate::{
     bytecode::{class_target, ConvOp, ExtOp, Function, MathOp, Op, PrimKind, Program, Reg, NO_REG},
     interp::{
         arrays::array_store_check,
-        dynamic::checked_cast,
+        dynamic::{array_length, checked_cast, dyn_get_field},
         enter::{Loaded, MAX_CALL_DEPTH},
         fields::{field, iface_read, iface_write, set_field},
         machine::alloc_new,
@@ -770,6 +770,19 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 match checked_cast(at.heap(), cx.prog, cx.first_class, at.get(s), to) {
                     Ok(v) => at.set(d, v),
                     Err(_) => return false,
+                }
+            }
+            // (What gives no value here runs code of the program or is an
+            // error, mostly.)
+            ExtOp::DynGet { d, o, name, ic } => {
+                if at.collects() {
+                    return false;
+                }
+                let (o, name) = (at.get(o), &cx.prog.strings[name as usize]);
+                let value = dyn_get_field(at.heap(), cx.prog, cx.first_class, o, name, ic);
+                match value.or_else(|| array_length(at.heap(), o, name)) {
+                    Some(v) => at.set(d, v),
+                    None => return false,
                 }
             }
             ExtOp::IGet {

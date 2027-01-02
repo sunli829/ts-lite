@@ -12,6 +12,7 @@ import {
   hasOwn as __hasOwn,
   ownNames as __ownNames,
   ownAre as __ownAre,
+  spread as __objectSpread,
   symbolNames as __symbolNames,
 } from "native:object";
 import { callMethod0 as __callIterator, fieldNames as __fieldNames, getField as __field } from "reflect";
@@ -38,8 +39,14 @@ function __spreadInto(target: any, src: unknown, skip: string[]): void {
   if (src === null || src === undefined) {
     return;
   }
+  const done = skip.length === 0 ? __objectSpread(target, src) : 0;
+  if (done < 0) {
+    return;
+  }
   const from: any = src;
-  for (const key of __fieldNames(src)) {
+  const names = __fieldNames(src);
+  for (let i = done; i < names.length; i++) {
+    const key = names[i];
     if (!__named(skip, key)) {
       target[key] = from[key];
     }
@@ -749,6 +756,19 @@ namespace Object {
     const out: Record<string, V> = {};
     // (A map is not looked for: every map of the program would be made to
     // be used as a `Map<any, any>`.)
+    if (__isArray(entries)) {
+      for (let i: i32 = 0; i < __arrayLengthAny(entries); i++) {
+        const e: any = __arrayAtAny(entries, i);
+        const name: any = e[0];
+        // (Most are texts as they are.)
+        if (typeof name === "string") {
+          out[name] = e[1] as V;
+        } else {
+          out[name] = e[1] as V;
+        }
+      }
+      return out;
+    }
     for (const e of entries) {
       const name: any = e[0];
       out[name] = e[1] as V;

@@ -242,6 +242,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "ownAre"(UNKNOWN, STR) -> BOOL, I::AnyOwnAre;
             "boundTo"(UNKNOWN) -> UNKNOWN, I::FnBound;
             "arrange"(UNKNOWN, Ty::array(STR)) -> VOID, I::AnyArrange;
+            "spread"(UNKNOWN, UNKNOWN) -> I32, I::AnySpread;
             "arrangeAs"(UNKNOWN, UNKNOWN, Ty::array(STR)) -> BOOL, I::AnyArrangeAs;
             "symbolNames"(UNKNOWN) -> Ty::array(STR), I::AnySymbols;
             "ownNames"(UNKNOWN, BOOL) -> Ty::array(STR), I::AnyNames;

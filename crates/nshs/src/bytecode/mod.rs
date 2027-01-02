@@ -1081,11 +1081,20 @@ pub enum ExtOp {
         args: u32,
         n: u16,
     },
+    /// A [`ExtOp::DynResult`] follows. The function may be entered as by
+    /// [`Op::Call`]: `how` says then what that one is to do.
     DynCall {
         d: Reg,
+        how: Reg,
         args: u32,
         n: u16,
         name: u32,
+    },
+    /// Makes the result in `d` of a function entered by
+    /// [`ExtOp::DynCall`] an `any` value, as register `how` says.
+    DynResult {
+        d: Reg,
+        how: Reg,
     },
     Concat {
         d: Reg,

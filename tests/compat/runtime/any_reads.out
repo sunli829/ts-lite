@@ -1,0 +1,37 @@
+2|11|2|1|NaN|3.5|11,2|1[object Object]|NaN|1|4|11|11|1true|1null|1undefined|12.5|11,2|1[object Object]|1NaN|10|13|2|true1|2|1|NaN|3.5|true1,2|true[object Object]|NaN|1|4|1|null1|1|0|NaN|2.5|null1,2|null[object Object]|NaN|0|3|NaN|undefined1|NaN|NaN|NaN|NaN|undefined1,2|undefined[object Object]|NaN|NaN|NaN|3.5|2.51|3.5|2.5|NaN|5|2.51,2|2.5[object Object]|NaN|2.5|5.5|1,21|1,21|1,2true|1,2null|1,2undefined|1,22.5|1,21,2|1,2[object Object]|1,2NaN|1,20|1,23|[object Object]1|[object Object]1|[object Object]true|[object Object]null|[object Object]undefined|[object Object]2.5|[object Object]1,2|[object Object][object Object]|[object Object]NaN|[object Object]0|[object Object]3|NaN|NaN1|NaN|NaN|NaN|NaN|NaN1,2|NaN[object Object]|NaN|NaN|NaN|1|01|1|0|NaN|2.5|01,2|0[object Object]|NaN|0|3|4|31|4|3|NaN|5.5|31,2|3[object Object]|NaN|3|6
+3n x3
+{"a":1,"b":"x","c":null} first,a,b,c,last {"a":"over","b":"x","c":null} undefined
+{"1":1,"2":2,"z":1,"nested":{"deep":[1]}} 1,2,first,z,nested,last {"1":1,"2":2,"z":1,"nested":{"deep":[1]},"a":"over"} undefined
+{"got":1,"after":true} first,got,after,last {"got":4,"after":true,"a":"over"} undefined
+{"before":1,"after":2} first,before,after,last {"before":1,"after":2,"a":"over"} symbol
+{"out":0} first,left,out,last {"out":0,"a":"over"} undefined
+{"0":7,"1":8} 0,1,first,last {"0":7,"1":8,"a":"over"} undefined
+{"0":"t","1":"e","2":"x","3":"t"} 0,1,2,3,first,last {"0":"t","1":"e","2":"x","3":"t","a":"over"} undefined
+{} first,last {"a":"over"} undefined
+{} first,last {"a":"over"} undefined
+{} first,last {"a":"over"} undefined
+{"x":1} first,x,last {"x":1,"a":"over"} undefined
+{"typed":1,"added":2} first,typed,added,last {"typed":1,"added":2,"a":"over"} undefined
+4
+31 30 three 2 1 33
+30 31 29
+{"a":3,"b":2}
+{"x":1,"y":2}
+{"1":"one","2.5":"more"}
+{"g":true}
+{"p":[1],"q":null} p null undefined undefined
+t 9 undefined 9 2
+16 13 13 0 7 undefined string
+TypeError
+TypeError
+TypeError
+TypeError
+[ 1, 'b', null, undefined, { x: 2 }, 'late' ] 6
+1.5 1.5
+2.5 1.5
+2.5 2.5
+3.5 1.5
+3.5 2.5
+3.5 3.5
+at b at b at b TypeError TypeError TypeError none
+1 [ null, undefined, { x: 2 }, 'late' ] 6 4 6 4 undefined

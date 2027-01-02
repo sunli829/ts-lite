@@ -1,0 +1,450 @@
+One case each: what is done once, and after `--` what is timed (it adds to `s`).
+
+== call
+function f(a: number, b: number): number { return a + b; }
+--
+for (let i = 0; i < 300000; i++) s = f(s, i) & 65535;
+
+== closure
+const k = 3; const f = (a: number): number => a + k;
+--
+for (let i = 0; i < 300000; i++) s = f(s) & 65535;
+
+== method
+class P { constructor(public x: number) {} add(n: number): number { return this.x + n; } } const p = new P(2);
+--
+for (let i = 0; i < 300000; i++) s = p.add(s) & 65535;
+
+== newobj
+class P { constructor(public x: number, public y: number) {} }
+--
+for (let i = 0; i < 200000; i++) { const p = new P(i, 1); s += p.x; }
+
+== literal
+interface O { a: number; b: string }
+--
+const xs: O[] = []; for (let i = 0; i < 100000; i++) xs.push({ a: i, b: "x" }); for (const x of xs) s += x.a;
+
+== spreadobj
+interface O { a: number; b: string; c: number } const o: O = { a: 1, b: "x", c: 2 };
+--
+for (let i = 0; i < 50000; i++) { const p: O = { ...o, c: i }; s += p.c; }
+
+== destruct
+const o = { a: 1, b: 2, c: 3 };
+--
+for (let i = 0; i < 200000; i++) { const { a, b, c } = o; s += a + b + c; }
+
+== arrdestruct
+const o: [number, number] = [1, 2];
+--
+for (let i = 0; i < 100000; i++) { const [a, b] = o; s += a + b; }
+
+== arridx
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 300; r++) for (let i = 0; i < a.length; i++) s += a[i];
+
+== forof
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 300; r++) for (const x of a) s += x;
+
+== map
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 100; r++) s += a.map((x) => x + 1).length;
+
+== filter
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 100; r++) s += a.filter((x) => x % 2 === 0).length;
+
+== reduce
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 100; r++) s += a.reduce((x, y) => x + y, 0);
+
+== find
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 200; r++) s += a.find((x) => x === 900) ?? 0;
+
+== indexOf
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 1000; r++) s += a.indexOf(900);
+
+== indexOfStr
+const a: string[] = []; for (let i = 0; i < 1000; i++) a.push("k" + i);
+--
+for (let r = 0; r < 300; r++) s += a.indexOf("k" + 900);
+
+== includesArr
+const a: string[] = []; for (let i = 0; i < 1000; i++) a.push("k" + i);
+--
+for (let r = 0; r < 300; r++) s += a.includes("k900") ? 1 : 0;
+
+== sortnum
+const a: number[] = []; for (let i = 0; i < 20000; i++) a.push((i * 7919) % 20011);
+--
+for (let r = 0; r < 3; r++) s += [...a].sort((x, y) => x - y)[5];
+
+== sortstr
+const a: string[] = []; for (let i = 0; i < 5000; i++) a.push("k" + ((i * 7919) % 20011));
+--
+for (let r = 0; r < 3; r++) s += [...a].sort()[5].length;
+
+== localeCmp
+const a: string[] = []; for (let i = 0; i < 3000; i++) a.push("k" + ((i * 7919) % 20011));
+--
+s += [...a].sort((x, y) => x.localeCompare(y))[5].length;
+
+== slice
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 3000; r++) s += a.slice(1).length;
+
+== spreadarr
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 1000; r++) s += [...a, 1].length;
+
+== concat
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 1000; r++) s += a.concat(a).length;
+
+== join
+const a: string[] = []; for (let i = 0; i < 1000; i++) a.push("k" + i);
+--
+for (let r = 0; r < 200; r++) s += a.join(",").length;
+
+== joinnum
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 100; r++) s += a.join(",").length;
+
+== shift
+--
+const q: number[] = []; for (let i = 0; i < 20000; i++) q.push(i); while (q.length > 0) s += q.shift() ?? 0;
+
+== unshift
+--
+const q: number[] = []; for (let i = 0; i < 5000; i++) q.unshift(i); s += q.length;
+
+== splice
+--
+const q: number[] = []; for (let i = 0; i < 5000; i++) q.push(i); for (let i = 0; i < 2000; i++) { q.splice(10, 1); q.splice(20, 0, i); } s += q.length;
+
+== flat
+const a: number[][] = []; for (let i = 0; i < 1000; i++) a.push([i, i + 1]);
+--
+for (let r = 0; r < 50; r++) s += a.flat().length;
+
+== flatMap
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 50; r++) s += a.flatMap((x) => [x, x]).length;
+
+== arrfrom
+--
+for (let r = 0; r < 50; r++) s += Array.from({ length: 1000 }, (_, i) => i).length;
+
+== mapset
+--
+const m = new Map<number, number>(); for (let i = 0; i < 50000; i++) m.set(i, i); for (let i = 0; i < 50000; i++) s += m.get(i) ?? 0;
+
+== mapstr
+const ks: string[] = []; for (let i = 0; i < 2000; i++) ks.push("key" + i);
+--
+for (let r = 0; r < 20; r++) { const m = new Map<string, number>(); for (const k of ks) m.set(k, 1); for (const k of ks) s += m.get(k) ?? 0; }
+
+== mapiter
+const m = new Map<string, number>(); for (let i = 0; i < 1000; i++) m.set("k" + i, i);
+--
+for (let r = 0; r < 100; r++) for (const [k, v] of m) s += v;
+
+== mapvalues
+const m = new Map<string, number>(); for (let i = 0; i < 1000; i++) m.set("k" + i, i);
+--
+for (let r = 0; r < 100; r++) s += [...m.values()].length;
+
+== mapforeach
+const m = new Map<string, number>(); for (let i = 0; i < 1000; i++) m.set("k" + i, i);
+--
+for (let r = 0; r < 100; r++) m.forEach((v) => { s += v; });
+
+== mapcopy
+const m = new Map<string, number>(); for (let i = 0; i < 1000; i++) m.set("k" + i, i);
+--
+for (let r = 0; r < 50; r++) s += new Map(m).size;
+
+== setarr
+const ks: string[] = []; for (let i = 0; i < 2000; i++) ks.push("key" + (i % 500));
+--
+for (let r = 0; r < 50; r++) s += new Set(ks).size;
+
+== setspread
+const ks: string[] = []; for (let i = 0; i < 2000; i++) ks.push("key" + i);
+--
+const st = new Set(ks); for (let r = 0; r < 50; r++) s += [...st].length;
+
+== objentries
+const o: Record<string, number> = {}; for (let i = 0; i < 100; i++) o["k" + i] = i;
+--
+for (let r = 0; r < 300; r++) for (const [k, v] of Object.entries(o)) s += v;
+
+== objkeys
+const o: Record<string, number> = {}; for (let i = 0; i < 100; i++) o["k" + i] = i;
+--
+for (let r = 0; r < 1000; r++) s += Object.keys(o).length;
+
+== objget
+const o: Record<string, number> = {}; for (let i = 0; i < 100; i++) o["k" + i] = i;
+--
+for (let r = 0; r < 100000; r++) s += o["k50"];
+
+== objset
+--
+for (let r = 0; r < 100; r++) { const o: Record<string, number> = {}; for (let i = 0; i < 200; i++) o["k" + i] = i; s += o["k5"]; }
+
+== forin
+const o: Record<string, number> = {}; for (let i = 0; i < 100; i++) o["k" + i] = i;
+--
+for (let r = 0; r < 300; r++) for (const k in o) s += o[k];
+
+== fromEntries
+const es: [string, number][] = []; for (let i = 0; i < 200; i++) es.push(["k" + i, i]);
+--
+for (let r = 0; r < 100; r++) s += Object.keys(Object.fromEntries(es)).length;
+
+== strcat
+--
+let t = ""; for (let i = 0; i < 100000; i++) t += "ab"; s += t.length;
+
+== template
+--
+for (let i = 0; i < 50000; i++) s += `a${i}b${i}`.length;
+
+== charat
+const t = "hello world ".repeat(500);
+--
+for (let r = 0; r < 20; r++) for (let i = 0; i < t.length; i++) s += t[i] === "o" ? 1 : 0;
+
+== charcode
+const t = "hello world ".repeat(500);
+--
+for (let r = 0; r < 20; r++) for (let i = 0; i < t.length; i++) s += t.charCodeAt(i);
+
+== charcode16
+const t = "你好 world ".repeat(500);
+--
+for (let r = 0; r < 20; r++) for (let i = 0; i < t.length; i++) s += t.charCodeAt(i);
+
+== stridx
+const t = "hello world ".repeat(5000) + "needle";
+--
+for (let r = 0; r < 200; r++) s += t.indexOf("needle");
+
+== stridx16
+const t = "你好 world ".repeat(5000) + "针";
+--
+for (let r = 0; r < 200; r++) s += t.indexOf("针");
+
+== split
+const t = "a,b,c,d,e,f,g,h".repeat(100);
+--
+for (let r = 0; r < 200; r++) s += t.split(",").length;
+
+== splitchars
+const t = "hello world ".repeat(100);
+--
+for (let r = 0; r < 100; r++) s += t.split("").length;
+
+== strforof
+const t = "hello world ".repeat(100);
+--
+for (let r = 0; r < 100; r++) for (const c of t) s += c.length;
+
+== replaceAll
+const t = "hello world ".repeat(100);
+--
+for (let r = 0; r < 300; r++) s += t.replaceAll("o", "0").length;
+
+== replaceFn
+const t = "hello world ".repeat(100);
+--
+for (let r = 0; r < 100; r++) s += t.replace(/o/g, (m) => m + m).length;
+
+== replaceRx
+const t = "hello world ".repeat(100);
+--
+for (let r = 0; r < 100; r++) s += t.replace(/(l+)o/g, "<$1>").length;
+
+== rxtest
+const re = /^[a-z]+-\d+$/;
+--
+for (let r = 0; r < 50000; r++) s += re.test("hello-123") ? 1 : 0;
+
+== rxmatchall
+const t = "see foo/bar#12 and baz#3, ".repeat(100);
+--
+for (let r = 0; r < 20; r++) for (const m of t.matchAll(/([a-z]+)#(\d+)/g)) s += m[2].length;
+
+== rx16
+const t = "请看 foo/bar#12 和 baz#3，".repeat(100);
+--
+for (let r = 0; r < 20; r++) for (const m of t.matchAll(/([a-z]+)#(\d+)/g)) s += m[2].length;
+
+== rxexec
+const re = /(\d{4})-(\d\d)-(\d\d)/;
+--
+for (let r = 0; r < 20000; r++) { const m = re.exec("on 2027-01-02 at"); s += m ? m[1].length : 0; }
+
+== rxlook
+const t = "请看 nsh 和 gpui-kit 的改动，noop 也要看。".repeat(50);
+--
+for (let r = 0; r < 10; r++) for (const m of t.matchAll(/(?<![\w-])(nsh|gpui[-_ ]?kit|noop|omamail|disktree)(?![\w-])/gi)) s += m[1].length;
+
+== rxnew
+--
+for (let r = 0; r < 2000; r++) s += new RegExp("a" + (r % 50) + "[a-z]+(x|y)").test("a1bcx") ? 1 : 0;
+
+== lower
+const t = "Hello World ".repeat(100);
+--
+for (let r = 0; r < 1000; r++) s += t.toLowerCase().length;
+
+== trim
+const t = "  hello  ";
+--
+for (let r = 0; r < 50000; r++) s += t.trim().length;
+
+== padstart
+--
+for (let r = 0; r < 50000; r++) s += String(r % 60).padStart(2, "0").length;
+
+== numstr
+--
+for (let r = 0; r < 50000; r++) s += String(r * 1.5).length;
+
+== tofixed
+--
+for (let r = 0; r < 30000; r++) s += (r * 1.234).toFixed(2).length;
+
+== parseint
+--
+for (let r = 0; r < 50000; r++) s += parseInt("123", 10) + parseFloat("1.5") + Number("42");
+
+== jsonparse
+const t = JSON.stringify(Array.from({ length: 500 }, (_, i) => ({ id: i, name: "n" + i, tags: ["a", "b"], ok: true })));
+--
+for (let r = 0; r < 10; r++) { const v: any = JSON.parse(t); s += v.length; }
+
+== jsonany
+const t = JSON.stringify(Array.from({ length: 500 }, (_, i) => ({ id: i, name: "n" + i, tags: ["a", "b"], ok: true }))); const v: any = JSON.parse(t);
+--
+for (let r = 0; r < 20; r++) for (const x of v) s += x.id + x.tags.length + (x.ok ? 1 : 0);
+
+== jsonstr
+const v = Array.from({ length: 500 }, (_, i) => ({ id: i, name: "n" + i, tags: ["a", "b"], ok: true }));
+--
+for (let r = 0; r < 10; r++) s += JSON.stringify(v).length;
+
+== jsonany2str
+const v: any = JSON.parse(JSON.stringify(Array.from({ length: 500 }, (_, i) => ({ id: i, name: "n" + i, tags: ["a", "b"], ok: true }))));
+--
+for (let r = 0; r < 10; r++) s += JSON.stringify(v).length;
+
+== anyget
+const o: any = { a: 1, b: { c: 2 } };
+--
+for (let r = 0; r < 100000; r++) s += o.a + o.b.c;
+
+== anycall
+const o: any = { f: (x: number) => x + 1 };
+--
+for (let r = 0; r < 100000; r++) s = o.f(s) & 65535;
+
+== anyspread
+const o: any = { a: 1, b: 2, c: 3 };
+--
+for (let r = 0; r < 20000; r++) { const p: any = { ...o, d: r }; s += p.d; }
+
+== unknownwalk
+const t: unknown = JSON.parse('{"a":[1,2,{"b":"x"}],"c":{"d":[true,null,"y"]}}'); const walk = (v: unknown): unknown => { if (Array.isArray(v)) return v.map(walk); if (!v || typeof v !== "object") return v; const n = v as Record<string, unknown>; const out: Record<string, unknown> = { ...n }; for (const k of ["a", "b", "c", "d"]) if (k in n) out[k] = walk(n[k]); return out; };
+--
+for (let r = 0; r < 3000; r++) s += walk(t) ? 1 : 0;
+
+== trycatch
+--
+for (let r = 0; r < 20000; r++) { try { if (r % 2 === 0) throw new Error("x"); s++; } catch (e) { s += 2; } }
+
+== date
+--
+for (let r = 0; r < 20000; r++) { const d = new Date("2027-01-02T10:00:00Z"); s += d.getMonth() + d.getDate(); }
+
+== dateparse
+--
+for (let r = 0; r < 20000; r++) s += Date.parse("2027-01-02T10:00:00.000Z") % 7;
+
+== isostr
+const d = new Date(1700000000000);
+--
+for (let r = 0; r < 20000; r++) s += d.toISOString().length;
+
+== gen
+function* g(n: number): Generator<number> { for (let i = 0; i < n; i++) yield i; }
+--
+for (const x of g(100000)) s += x;
+
+== switchstr
+const ks = ["a", "b", "c", "d", "e"]; const f = (k: string): number => { switch (k) { case "a": return 1; case "b": return 2; case "c": return 3; case "d": return 4; default: return 5; } };
+--
+for (let i = 0; i < 200000; i++) s += f(ks[i % 5]);
+
+== math
+--
+for (let i = 0; i < 200000; i++) s += Math.max(Math.floor(i / 3), Math.min(i, 5)) + Math.sqrt(i);
+
+== bits
+--
+for (let i = 0; i < 300000; i++) s = (s * 31 + i) | 0;
+
+== bigint
+--
+let b = 1n; for (let i = 0; i < 20000; i++) b = (b * 31n + BigInt(i)) % 1000000007n; s += Number(b);
+
+== encodeuri
+const t = "你好 a=b&c".repeat(20);
+--
+for (let r = 0; r < 500; r++) s += decodeURIComponent(encodeURIComponent(t)).length;
+
+== weakmap
+const os: { a: number }[] = []; for (let i = 0; i < 2000; i++) os.push({ a: i });
+--
+for (let r = 0; r < 10; r++) { const w = new WeakMap<object, number>(); for (const o of os) w.set(o, 1); for (const o of os) s += w.get(o) ?? 0; }
+
+== u8build
+const t = new Uint8Array(100000);
+--
+for (let i = 0; i < t.length; i++) t[i] = i; for (const b of t) s += b;
+
+== bigpow
+--
+let b = 3n; for (let i = 0; i < 400; i++) { b = (b * b + 12345678901234567890n) % (2n ** 521n - 1n); } s += Number(b & 255n);
+
+== bigtext
+--
+for (let i = 0; i < 2000; i++) s += BigInt("123456789012345678901234567890").toString().length;
+
+== arrentries
+const a: number[] = []; for (let i = 0; i < 1000; i++) a.push(i);
+--
+for (let r = 0; r < 100; r++) for (const [i, x] of a.entries()) s += i + x;
+
+== yieldstar
+function* g(n: number): Generator<number> { if (n > 0) { yield* g(n - 1); yield n; } }
+--
+for (let r = 0; r < 300; r++) for (const x of g(20)) s += x;

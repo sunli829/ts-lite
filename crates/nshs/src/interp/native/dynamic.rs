@@ -13,7 +13,7 @@ use crate::{
     runtime::{
         aux_of, is_nullish,
         native::{pending, VmCtx},
-        type_id_of, ErrorKind, RuntimeError, ValueKind,
+        type_id_of, ErrorKind, Heap, Raw, RuntimeError, ValueKind,
     },
 };
 
@@ -49,6 +49,120 @@ pub(crate) unsafe fn dyn_get_ic(ctx: *mut VmCtx, obj: u64, name: &str, ic: u32) 
             Some(v) => v,
             None => dyn_prop_named(ctx, obj, name),
         }
+    }
+}
+
+/// A function a [`dyn_call`] comes to, and its arguments.
+pub(crate) struct Direct {
+    pub func: u32,
+    pub args: [Raw; Direct::MOST],
+    pub n: usize,
+    /// What makes the result an `any` value: the tag to box it with, or one
+    /// of the others.
+    pub how: u8,
+}
+
+impl Direct {
+    const MOST: usize = 8;
+    /// There is no result.
+    pub const VOID: u8 = u8::MAX;
+    /// It is a reference.
+    pub const REF: u8 = u8::MAX - 1;
+}
+
+/// What `dyn_call` with `name` and `args` comes to, when that is a method of
+/// a class or a function in a property, and no code of the program has to
+/// run to find out. Then the interpreter enters it as it does any function,
+/// which takes a fraction of starting a run for it.
+///
+/// # Safety
+///
+/// `args` must be 0 or live objects of `heap`.
+#[inline(never)]
+pub(crate) unsafe fn direct_call(
+    heap: &mut Heap,
+    prog: &Program,
+    (first_class, closure_range): (u32, (u32, u32)),
+    name: Option<&str>,
+    args: &[Raw],
+) -> Option<Direct> {
+    use crate::{
+        interp::dynamic::checked_cast,
+        mir::{DynParam, DynRet},
+    };
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        // (The name of most is the second argument.)
+        let (given, rest) = match (name, args) {
+            (Some(crate::mir::DYN_METHOD_NAME), [_, method, rest @ ..])
+                if heap.kind_of(*method) == ValueKind::Str =>
+            {
+                (Some(crate::runtime::str_ref(*method)), rest)
+            }
+            _ => (name.map(Into::into), &args[1..]),
+        };
+        let name = given.as_deref();
+        // (Others like that one; `toJSON` may be given the key.)
+        if name.is_some_and(|n| n.starts_with('#') || n == "toJSON") {
+            return None;
+        }
+        let is_closure = |heap: &Heap, f: Raw| match heap.kind_of(f) {
+            ValueKind::Object(t) => is_closure_type(closure_range, t),
+            _ => false,
+        };
+        let mut this = args[0];
+        let ValueKind::Object(t) = heap.kind_of(this) else {
+            return None;
+        };
+        let method = name.and_then(|n| prog.method_of_type(t, first_class, n));
+        let func = match (method, name) {
+            (Some(method), _) => method,
+            (None, Some(name)) => {
+                let of_class = !heap.is_dyn(this);
+                this = dyn_get_field(heap, prog, first_class, this, name, NO_IC)?;
+                if !of_class {
+                    this = heap.function_of(this);
+                }
+                is_closure(heap, this).then(|| aux_of(this))?
+            }
+            (None, None) => {
+                this = heap.function_of(this);
+                is_closure(heap, this).then(|| aux_of(this))?
+            }
+        };
+        let func = prog.dyn_sigs[func as usize].entry.unwrap_or(func);
+        let sig = &prog.dyn_sigs[func as usize];
+        let n = sig.params.len();
+        if sig.rest || n == 0 || n > Direct::MOST {
+            return None;
+        }
+        let mut all = [crate::runtime::UNDEFINED; Direct::MOST];
+        for (to, &given) in all[1..n].iter_mut().zip(rest) {
+            *to = given;
+        }
+        all[0] = this;
+        for (a, p) in all.iter_mut().zip(&sig.params).skip(1) {
+            match p {
+                DynParam::Any => {}
+                DynParam::Cast(i) => {
+                    // (An error is made where the call is.)
+                    let target = &prog.casts[*i as usize];
+                    *a = checked_cast(heap, prog, first_class, *a, target).ok()?;
+                }
+                DynParam::Unsupported => return None,
+            }
+        }
+        let how = match sig.ret {
+            DynRet::Void => Direct::VOID,
+            DynRet::Prim(kind) => kind.tag(),
+            DynRet::Ref => Direct::REF,
+        };
+        Some(Direct {
+            func,
+            args: all,
+            n,
+            how,
+        })
     }
 }
 
@@ -421,6 +535,9 @@ fn class_has_member(prog: &Program, first_class: u32, kind: ValueKind, n: &str) 
 /// class: reading it gives `undefined`.
 const NO_MEMBER: u32 = u32::MAX;
 
+/// The names of the first elements of a tuple.
+const FEW: [&str; 4] = ["0", "1", "2", "3"];
+
 /// `obj[key]` on `any` values as JavaScript reads it (design doc 11.17):
 /// array elements, fields, getters of classes, properties of dynamic
 /// objects and of dynamic areas (an accessor calls its getter). Errors
@@ -471,7 +588,11 @@ unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
                     raise(ctx, err);
                     return 0;
                 }
-                None => i.to_string(),
+                // (Of a tuple, mostly.)
+                None => match FEW.get(i as usize) {
+                    Some(&name) => return dyn_get_ic(ctx, obj, name, NO_IC),
+                    None => i.to_string(),
+                },
             },
             PropertyKey::Name(name) => name,
         };

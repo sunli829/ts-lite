@@ -935,6 +935,7 @@ impl Heap {
                 | I::AnyOwnAre
                 | I::AnyArrange
                 | I::AnyArrangeAs
+                | I::AnySpread
                 | I::OwnWritten
                 | I::FnBound
                 | I::ClassNames

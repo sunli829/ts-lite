@@ -172,27 +172,33 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     }
     // Pushes a frame for `callee_id`, copying arguments from the pool.
     macro_rules! enter {
-        ($d:expr, $callee_id:expr, $args:expr) => {{
+        ($d:expr, $callee_id:expr, $args:expr) => {
+            enter!($d, $callee_id, callee, new_base, {
+                let args_off = $args as usize;
+                let n_params = callee.n_params as usize;
+                let pool = &func.arg_pool;
+                for i in 0..n_params {
+                    // SAFETY: `args_off + i < pool.len()` and `needed <= regs.len()`.
+                    unsafe {
+                        let src = *pool.get_unchecked(args_off + i);
+                        let val = *regs.get_unchecked(base + src as usize);
+                        *regs.get_unchecked_mut(new_base + i) = val;
+                    }
+                }
+            })
+        };
+        // (`$copy` copies the arguments to register `$new_base` and on.)
+        ($d:expr, $callee_id:expr, $callee:ident, $new_base:ident, $copy:block) => {{
             tick!();
             let callee_id: u32 = $callee_id;
             // SAFETY: bytecode only emits valid function indices.
-            let callee = unsafe { prog.funcs.get_unchecked(callee_id as usize) };
-            let new_base = base + func.n_regs as usize;
-            let needed = new_base + callee.n_regs as usize;
+            let $callee = unsafe { prog.funcs.get_unchecked(callee_id as usize) };
+            let $new_base = base + func.n_regs as usize;
+            let needed = $new_base + $callee.n_regs as usize;
             if regs.len() < needed {
                 regs.resize(needed.max(regs.len() * 2), 0);
             }
-            let args_off = $args as usize;
-            let n_params = callee.n_params as usize;
-            let pool = &func.arg_pool;
-            for i in 0..n_params {
-                // SAFETY: `args_off + i < pool.len()` and `needed <= regs.len()`.
-                unsafe {
-                    let src = *pool.get_unchecked(args_off + i);
-                    let val = *regs.get_unchecked(base + src as usize);
-                    *regs.get_unchecked_mut(new_base + i) = val;
-                }
-            }
+            $copy
             if frames.len() >= MAX_CALL_DEPTH {
                 fail!(RuntimeError::range("maximum call stack size exceeded"));
             }
@@ -203,8 +209,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 ret_dst: $d,
             });
             cur = callee_id;
-            func = callee;
-            base = new_base;
+            func = $callee;
+            base = $new_base;
             pc = 0;
             if !func.ptr_regs.is_empty() {
                 clear_ptr_regs(func, regs, base);
@@ -1173,25 +1179,45 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         safepoint!();
                     }
                     op @ (ExtOp::DynCall { d, .. } | ExtOp::DynGet { d, .. }) => {
-                        if let ExtOp::DynGet { o, name, ic, .. } = op {
-                            let name = &prog.strings[name as usize];
+                        // (Few need no memory of their own.)
+                        let mut few = [0 as Raw; 6];
+                        let mut many = Vec::new();
+                        let argv: &[Raw] = match op {
+                            ExtOp::DynCall { args, n, .. } => {
+                                let args = &func.arg_pool[args as usize..][..n as usize];
+                                if let Some(few) = few.get_mut(..args.len()) {
+                                    for (to, &from) in few.iter_mut().zip(args) {
+                                        *to = r!(from);
+                                    }
+                                    few
+                                } else {
+                                    many.extend(args.iter().map(|&from| r!(from)));
+                                    &many
+                                }
+                            }
+                            ExtOp::DynGet { o, .. } => {
+                                few[0] = r!(o);
+                                &few[..1]
+                            }
+                            _ => unreachable!(),
+                        };
+                        if let (ExtOp::DynCall { d, how, name, .. }, false) = (op, has_native) {
+                            let name = (name != u32::MAX).then(|| &prog.strings[name as usize]);
+                            let types = (first_class, closure_range);
                             // SAFETY: as above.
-                            let field = unsafe {
-                                dynamic::dyn_get_field(heap, prog, first_class, r!(o), name, ic)
+                            let call = unsafe {
+                                native::dynamic::direct_call(heap, prog, types, name, argv)
                             };
-                            if let Some(v) = field {
-                                set!(d, v);
-                                safepoint!();
+                            if let Some(call) = call {
+                                // (`DynResult` is next after it.)
+                                set!(how, call.how as Raw);
+                                enter!(d, call.func, callee, new_base, {
+                                    regs[new_base..][..call.n]
+                                        .copy_from_slice(&call.args[..call.n]);
+                                });
                                 continue;
                             }
                         }
-                        let argv: Vec<Raw> = match op {
-                            ExtOp::DynCall { args, n, .. } => (0..n as usize)
-                                .map(|i| r!(func.arg_pool[args as usize + i]))
-                                .collect(),
-                            ExtOp::DynGet { o, .. } => vec![r!(o)],
-                            _ => unreachable!(),
-                        };
                         let r = in_native!(match op {
                             ExtOp::DynGet { name, ic, .. } => {
                                 let name = &prog.strings[name as usize];
@@ -1199,11 +1225,26 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                             }
                             ExtOp::DynCall { name, .. } => {
                                 let name = (name != u32::MAX).then(|| &prog.strings[name as usize]);
-                                native::dynamic::dyn_call(ctx, name, &argv)
+                                native::dynamic::dyn_call(ctx, name, argv)
                             }
                             _ => unreachable!(),
                         });
                         set!(d, r);
+                        if matches!(op, ExtOp::DynCall { .. }) {
+                            // (The `DynResult`.)
+                            pc += 1;
+                        } else {
+                            safepoint!();
+                        }
+                    }
+                    ExtOp::DynResult { d, how } => {
+                        match r!(how) as u8 {
+                            native::dynamic::Direct::VOID => set!(d, 0),
+                            native::dynamic::Direct::REF => {}
+                            tag => set!(d, heap.alloc_prim(tag, r!(d))),
+                        }
+                        // (Converting the arguments may have allocated too.)
+                        safepoint!();
                     }
                     ExtOp::InstOf { d, o, class } => {
                         set_bool!(d, instance_of(prog, r!(o), first_class, n_classes, class));
