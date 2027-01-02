@@ -280,7 +280,7 @@ class DataView extends __ArrayBufferView {
     let len: i32 = bufLen - offset;
     if (byteLength !== undefined) {
       len = __asIndex(byteLength);
-      if (len < 0 || offset + len > bufLen) {
+      if (len < 0 || len > bufLen - offset) {
         throw new RangeError("Invalid DataView length " + byteLength);
       }
     }

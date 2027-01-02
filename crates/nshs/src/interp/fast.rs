@@ -29,9 +29,9 @@ use crate::{
     runtime::{
         array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
         array_get_unchecked, array_len, array_set, array_set_u32_unchecked,
-        array_set_u64_unchecked, array_set_u8_unchecked, aux_of, bytes, is_nullish,
-        native::NativeCode, num, read_ref_field, same_str, str_len, type_id_of, write_ref_field,
-        ElemLayout, GcTypeId, Heap, Intrinsic, Raw,
+        array_set_u64_unchecked, array_set_u8_unchecked, aux_of, is_nullish, native::NativeCode,
+        num, read_ref_field, same_str, str_len, type_id_of, write_ref_field, ElemLayout, GcTypeId,
+        Heap, Raw,
     },
 };
 
@@ -790,35 +790,10 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 let (o, v) = (at.get(o), at.get(v));
                 return iface_write(cx.prog, at.heap(), cx.first_class, o, iface, member, v);
             }
-            ExtOp::BytesRange { .. } => return byte_range(at.pc, at.fp, at.cx, idx),
             _ => return false,
         }
     }
     true
-}
-
-/// [`extended`] for an intrinsic on a range of bytes. (Done there, it would
-/// make the others take longer: they would save more registers.)
-#[inline(never)]
-unsafe fn byte_range(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32) -> bool {
-    let table = &TABLE;
-    let at = At { pc, fp, cx, table };
-    // SAFETY: as for `At`; the checker gives the operands their types.
-    unsafe {
-        let func = at.cx().func;
-        let ExtOp::BytesRange { op, args, .. } = *func.ext.get_unchecked(idx as usize) else {
-            return false;
-        };
-        let pool = func.arg_pool.as_ptr().add(args as usize);
-        let (v, int) = (|i| at.get(*pool.add(i)), |i| at.i32(*pool.add(i)));
-        let done = match op {
-            Intrinsic::BytesCopy => bytes::copy(v(0), v(2), [int(1), int(3), int(4)]),
-            Intrinsic::BytesRepeat => bytes::repeat(v(0), [int(1), int(2), int(3)]),
-            Intrinsic::BytesGrow if !at.collects() => at.heap().bytes_grow(v(0), int(1)),
-            _ => return false,
-        };
-        done.is_ok()
-    }
 }
 
 /// Whether `v` is `undefined` (`test` 0), `null` (1) or either.

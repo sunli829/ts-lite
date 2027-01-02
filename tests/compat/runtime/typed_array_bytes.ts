@@ -102,6 +102,7 @@ show("view errors", [
   failure(() => new DataView(memory, 9)),
   failure(() => new DataView(memory, -1)),
   failure(() => new DataView(memory, 4, 5)),
+  failure(() => new DataView(memory, 4, 2147483647)),
 ]);
 const data = new DataView(memory, 2, 4);
 show("data view", [data.getUint8(0), data.getUint8(3.7), data.getUint8(NaN), data.getUint8(-0.5), data.getInt32(0)]);

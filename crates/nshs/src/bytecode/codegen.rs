@@ -828,15 +828,15 @@ impl Emitter<'_> {
                 }
                 let n = args.len() as u8;
                 let args = pool(args, arg_pool);
-                let (d, op) = (dst.map(reg).unwrap_or(NO_REG), *op);
-                use mir::Intrinsic as I;
-                let inst = match op {
-                    I::BytesCopy | I::BytesRepeat | I::BytesGrow => {
-                        ExtOp::BytesRange { d, op, args, n }
-                    }
-                    _ => ExtOp::Intrinsic { d, op, args, n },
-                };
-                code.push(push_ext(ext, inst));
+                code.push(push_ext(
+                    ext,
+                    ExtOp::Intrinsic {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        op: *op,
+                        args,
+                        n,
+                    },
+                ));
             }
             Inst::Math { dst, op, a, b } => code.push(Op::Math {
                 d: reg(*dst),
