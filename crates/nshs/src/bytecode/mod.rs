@@ -623,6 +623,13 @@ pub enum Op {
         s: Reg,
         t: u32,
     },
+    /// Goes on by the class of reference `s`, as the table in the argument
+    /// pool at `args` tells ([`class_target`]): a chain of class tests
+    /// ([`crate::mir::class_tests`]).
+    JmpClass {
+        s: Reg,
+        args: u32,
+    },
     /// `d` = whether reference `s` is `undefined` (`test` 0), `null` (1)
     /// or either (2): `TypeTest` of those on a reference.
     NullTest {
@@ -915,6 +922,42 @@ pub fn bytes_op(kind: u8) -> (Intrinsic, bool) {
         BYTES_OPS[(kind & !BYTES_LITTLE) as usize],
         kind & BYTES_LITTLE != 0,
     )
+}
+
+/// The table of an [`Op::JmpClass`]: 32-bit words, each as two registers of
+/// the argument pool, the low half first. They are where to go on by
+/// default, how many classes follow, the class most expected and where it
+/// goes on, then all classes, sorted, each with where it goes on.
+pub fn class_table(other: u32, first: (u32, u32), classes: &[(u32, u32)]) -> Vec<Reg> {
+    let pairs = classes.iter().flat_map(|&(class, pc)| [class, pc]);
+    [other, classes.len() as u32, first.0, first.1]
+        .into_iter()
+        .chain(pairs)
+        .flat_map(|word| [word as Reg, (word >> 16) as Reg])
+        .collect()
+}
+
+/// Where the [`class_table`] at the start of `table` tells to go on for an
+/// object of `class`, or what is none (`None`).
+#[inline]
+pub fn class_target(table: &[Reg], class: Option<u32>) -> u32 {
+    let word = |i: usize| u32::from(table[2 * i]) | u32::from(table[2 * i + 1]) << 16;
+    let Some(class) = class else {
+        return word(0);
+    };
+    if word(2) == class {
+        return word(3);
+    }
+    let (mut low, mut high) = (0, word(1) as usize);
+    while low < high {
+        let middle = (low + high) / 2;
+        match word(4 + 2 * middle).cmp(&class) {
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Equal => return word(5 + 2 * middle),
+            std::cmp::Ordering::Greater => high = middle,
+        }
+    }
+    word(0)
 }
 
 /// The most operands of an [`ExtOp::Intrinsic`].

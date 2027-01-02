@@ -1,0 +1,26 @@
+Box(1) 1 number
+Box(two) "two" string
+Box(true) true boolean
+Box([object Object]) {"x":4} object
+Box(5,five) [5,"five"] object
+Box(6,6) [6,6] object
+Box(null) null object
+a function f 8 function
+Box(any) "any" string
+Named(nine) "nine" string
+Named(ten) "tenten" string
+Box(11) 110 number
+167333 417
+10 tenten
+99 true
+Box(two) none
+0 2 0, 0 2 0, 0 1 0, 0 2 0, 0 2 0, 0 2 0
+[0,1,2]
+["a","b"]
+[{"x":1}]
+[[1,"x"],[2,"nothing"]]
+closed
+[true,false]
+["undefined","m"]
+closed
+[true] [0,1]
