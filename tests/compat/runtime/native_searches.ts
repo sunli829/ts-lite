@@ -63,6 +63,17 @@ const missing: (number | undefined)[] = numbers.map((i) => (i > 20 ? undefined :
 console.log(missing.includes(NaN), missing.includes(undefined), missing.indexOf(20), missing.indexOf(21));
 const callbacks = numbers.map((i) => () => i);
 console.log(callbacks.indexOf(callbacks[48]), callbacks.includes(() => 1));
+function named(): void {}
+class Listener {
+  heard = (): void => {};
+  hears(): void {}
+}
+const [one, two] = [new Listener(), new Listener()];
+const bound = named.bind(null);
+const listeners: unknown[] = [one.heard, named, one.hears, bound, Listener, console.log, one];
+console.log([two.heard, one.heard, named, two.hears, bound, named.bind(null), Listener, console.log, two, one, failure].map((x) => listeners.indexOf(x)).join());
+const few = [one.heard, named, one.hears];
+console.log(few.indexOf(named), few.indexOf(two.hears), few.includes(two.heard), few.indexOf(one.heard, 1), few.indexOf(named, -2), [].indexOf(named as never));
 const lists = numbers.map((i) => [i]);
 console.log(lists.indexOf(lists[48]), lists.includes([48]));
 const kinds: unknown[] = [...numbers, NaN, "49", true, null, undefined, 49n, lists, callbacks[3]];

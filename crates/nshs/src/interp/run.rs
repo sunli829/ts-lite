@@ -14,12 +14,12 @@ use super::{
     machine::alloc_new,
     native, reflect,
     value::{
-        convert, instance_of, missing_elem_of, prim_type_test, prim_typeof, type_test, typeof_tag,
-        value_eq,
+        class_number, convert, instance_of, missing_elem_of, prim_type_test, prim_typeof,
+        type_test, typeof_tag, value_eq,
     },
 };
 use crate::{
-    bytecode::{ConvOp, ExtOp, Op, Program, Reg, NO_REG},
+    bytecode::{class_target, ConvOp, ExtOp, Op, Program, Reg, NO_REG},
     runtime::{
         array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
         array_get_unchecked, array_len, array_pop, array_set, array_set_u32_unchecked,
@@ -912,7 +912,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 }
 
                 Op::Ext { idx } => match unsafe { *func.ext.get_unchecked(idx as usize) } {
-                    ExtOp::Intrinsic { d, op, args, n } => {
+                    ExtOp::Intrinsic { d, op, args, n }
+                    | ExtOp::BytesRange { d, op, args, n }
+                    | ExtOp::ArrayFind { d, op, args, n } => {
                         let mut argv = [0 as Raw; crate::bytecode::MAX_INTRINSIC_ARGS];
                         for (i, slot) in argv.iter_mut().enumerate().take(n as usize) {
                             *slot = r!(func.arg_pool[args as usize + i]);
@@ -1267,6 +1269,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                             round!();
                         }
                     }
+                }
+                Op::JmpClass { s, args } => {
+                    // (Always forward.)
+                    let table = &func.arg_pool[args as usize..];
+                    pc = class_target(table, class_number(r!(s), first_class)) as usize;
                 }
                 Op::JmpNull { test, s, t } => {
                     let v = r!(s);

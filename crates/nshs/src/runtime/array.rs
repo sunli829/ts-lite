@@ -463,6 +463,18 @@ unsafe fn write(p: *mut u8, size: u8, v: Raw) {
     }
 }
 
+/// The index `from` names in an array of `len` elements: truncated, from the
+/// end if negative, within `0..=len`, 0 for NaN.
+fn index_from(from: f64, len: u32) -> u32 {
+    let from = from as i64;
+    let from = if from < 0 {
+        from.saturating_add(i64::from(len)).max(0)
+    } else {
+        from
+    };
+    from.min(i64::from(len)) as u32
+}
+
 impl Heap {
     /// Allocates an array of `len` zero elements.
     pub fn alloc_array(&mut self, layout: ElemLayout, len: u32) -> Raw {
@@ -786,29 +798,27 @@ impl Heap {
         }
     }
 
-    /// The first index from `from` on of an element of `arr` that is
-    /// `value`, or -1 (`ArrayFind`); NaN is found if `nan` is set. -2 when
-    /// they have to be compared one by one: functions, and numbers of other
-    /// kinds than `number`.
+    /// The first index from `from` on (from the end if negative) of an
+    /// element of `arr` that is `value`, or -1 (`ArrayFind`). -2 when they
+    /// have to be compared one by one: for a number or a boolean there are
+    /// [`Heap::array_find_number`] and [`Heap::array_find_boolean`].
     ///
     /// # Safety
     ///
     /// `arr` must be a live array of this heap, `value` any live value.
-    pub unsafe fn array_find(&self, arr: Raw, value: Raw, from: u32, nan: bool) -> i32 {
-        use crate::runtime::{missing_value, str_eq, ValueKind as Kind, PRIM_BOOL, PRIM_F64};
+    pub unsafe fn array_find(&self, arr: Raw, value: Raw, from: f64) -> i32 {
+        use crate::runtime::{missing_value, str_eq, ValueKind as Kind};
         // SAFETY: guaranteed by the caller; the elements are within the
-        // length, and a box has its value at 8.
+        // length.
         unsafe {
-            let kind = self.kind_of(value);
-            let boxed = |x: Raw| *((x as *const u8).add(8) as *const u64);
-            if kind == Kind::Prim(PRIM_F64) {
-                return self.array_find_number(arr, f64::from_bits(boxed(value)), from, nan);
-            }
-            let layout = layout_of(arr);
-            let len = array_len(arr).saturating_sub(from) as usize;
+            let len = array_len(arr);
             if len == 0 {
                 return -1;
             }
+            let kind = self.kind_of(value);
+            let layout = layout_of(arr);
+            let from = index_from(from, len);
+            let len = (len - from) as usize;
             let found = if layout == ElemLayout::REFS {
                 let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
                 let mut elems = elems.iter();
@@ -816,16 +826,20 @@ impl Heap {
                     Kind::Str => elems.position(|&x| {
                         x == value || self.kind_of(x) == Kind::Str && str_eq(x, value)
                     }),
-                    Kind::Object(t) if !self.is_closure_type(t) => elems.position(|&x| {
+                    Kind::Object(t) if self.is_closure_type(t) => elems.position(|&x| {
+                        x == value
+                            || matches!(self.kind_of(x), Kind::Object(t) if self.is_closure_type(t))
+                                && self.same_function(x, value)
+                    }),
+                    Kind::Object(t) => elems.position(|&x| {
                         x == value || self.kind_of(x) == kind && self.same_bigint(t, x, value)
                     }),
                     Kind::Undefined | Kind::Null | Kind::Array => elems.position(|&x| x == value),
-                    Kind::Prim(_) | Kind::Object(_) => return -2,
+                    Kind::Prim(_) => return -2,
                 }
             } else {
                 // (`undefined` and `null` are values of the elements' slots.)
                 let raw = match kind {
-                    Kind::Prim(PRIM_BOOL) if layout.prim == PRIM_BOOL => Some(boxed(value)),
                     Kind::Undefined => missing_value(layout.prim, false),
                     Kind::Null => missing_value(layout.prim, true),
                     _ => None,
@@ -847,23 +861,26 @@ impl Heap {
         }
     }
 
-    /// [`Heap::array_find`] of a number (`ArrayFindNumber`).
+    /// [`Heap::array_find`] of a number (`ArrayFindNumber`); NaN is found if
+    /// `nan` is set. -2 also when one of them is of another kind of numbers.
     ///
     /// # Safety
     ///
     /// `arr` must be a live array of this heap.
-    pub unsafe fn array_find_number(&self, arr: Raw, value: f64, from: u32, nan: bool) -> i32 {
+    pub unsafe fn array_find_number(&self, arr: Raw, value: f64, from: f64, nan: bool) -> i32 {
         use crate::runtime::{prim_missing, ValueKind, PRIM_BOOL, PRIM_F64};
         let is_nan = |x: f64| x.is_nan() && prim_missing(PRIM_F64, x.to_bits()).is_none();
-        let nan = nan && is_nan(value);
         // SAFETY: guaranteed by the caller; the elements are within the
         // length, and a box has its value at 8.
         unsafe {
-            let layout = layout_of(arr);
-            let len = array_len(arr).saturating_sub(from) as usize;
+            let len = array_len(arr);
             if len == 0 {
                 return -1;
             }
+            let nan = nan && is_nan(value);
+            let layout = layout_of(arr);
+            let from = index_from(from, len);
+            let len = (len - from) as usize;
             let found = if layout == ElemLayout::REFS {
                 let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
                 let mut other = false;
@@ -889,6 +906,38 @@ impl Heap {
                 } else {
                     elems.iter().position(|&x| x == value)
                 }
+            } else {
+                return -2;
+            };
+            found.map_or(-1, |i| (i + from as usize) as i32)
+        }
+    }
+
+    /// [`Heap::array_find`] of a boolean (`ArrayFindBoolean`).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_find_boolean(&self, arr: Raw, value: bool, from: f64) -> i32 {
+        use crate::runtime::{ValueKind, PRIM_BOOL};
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length, and a box has its value at 8.
+        unsafe {
+            let layout = layout_of(arr);
+            let from = index_from(from, array_len(arr));
+            let len = (array_len(arr) - from) as usize;
+            if len == 0 {
+                return -1;
+            }
+            let found = if layout == ElemLayout::REFS {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
+                elems.iter().position(|&x| {
+                    self.kind_of(x) == ValueKind::Prim(PRIM_BOOL)
+                        && *(x as *const u8).add(8) == u8::from(value)
+                })
+            } else if layout.prim == PRIM_BOOL {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const u8, len);
+                elems.iter().position(|&x| x == u8::from(value))
             } else {
                 return -2;
             };

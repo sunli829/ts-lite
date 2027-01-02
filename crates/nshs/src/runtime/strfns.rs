@@ -713,7 +713,7 @@ impl Heap {
                     ret_f(r)
                 }
                 I::StrIndexOf | I::StrIncludes => {
-                    let (t, pat) = (self.units(a[0]), self.units(a[1]));
+                    let (t, pat) = (self.units_inlined(a[0]), self.units_inlined(a[1]));
                     let from = opt(f(a[2]), 0, t.len(), false);
                     let found = t.index_of(&pat, from);
                     if op == I::StrIncludes {
@@ -750,7 +750,7 @@ impl Heap {
                     self.substring(a[0], x.min(y), x.max(y))
                 }
                 I::StrUpper | I::StrLower => {
-                    let (t, upper) = (self.units(a[0]), op == I::StrUpper);
+                    let (t, upper) = (self.units_inlined(a[0]), op == I::StrUpper);
                     let has = match upper {
                         true => u8::is_ascii_lowercase,
                         false => u8::is_ascii_uppercase,
@@ -780,7 +780,7 @@ impl Heap {
                     self.substring(a[0], x, y)
                 }
                 I::StrPadStart | I::StrPadEnd => {
-                    let t = self.units(a[0]);
+                    let t = self.units_inlined(a[0]);
                     let target = integer(f(a[1]));
                     let fill = if a[2] == 0 {
                         Units::One(b" ")
@@ -833,7 +833,11 @@ impl Heap {
                     self.str_array(&parts)
                 }
                 I::StrReplace | I::StrReplaceAll => {
-                    let (t, pat, rep) = (self.units(a[0]), self.units(a[1]), self.units(a[2]));
+                    let (t, pat, rep) = (
+                        self.units_inlined(a[0]),
+                        self.units_inlined(a[1]),
+                        self.units_inlined(a[2]),
+                    );
                     let mut found = t.index_of(&pat, 0);
                     if found.is_none() {
                         return Ok(a[0]);
@@ -936,6 +940,9 @@ impl Heap {
                 | I::HashFindWeak
                 | I::HashAdd
                 | I::HashFill
+                | I::BytesCopy
+                | I::BytesRepeat
+                | I::BytesGrow
                 | I::Inspect
                 | I::ReflectDeepEqual => {
                     return Err(RuntimeError::new(
@@ -959,12 +966,13 @@ impl Heap {
                 }
                 I::ArrayAppendAny => u64::from(self.array_append_any(a[0], a[1])?),
                 I::ArrayLenAny => u64::from(crate::runtime::array_len(a[0])),
-                I::ArrayFind => {
-                    self.array_find(a[0], a[1], a[2] as u32, a[3] & 1 == 1) as u32 as Raw
-                }
+                I::ArrayFind => self.array_find(a[0], a[1], f(a[2])) as u32 as Raw,
                 I::ArrayFindNumber => {
-                    let (from, nan) = (a[2] as u32, a[3] & 1 == 1);
+                    let (from, nan) = (f(a[2]), a[3] & 1 == 1);
                     self.array_find_number(a[0], f(a[1]), from, nan) as u32 as Raw
+                }
+                I::ArrayFindBoolean => {
+                    self.array_find_boolean(a[0], a[1] & 1 == 1, f(a[2])) as u32 as Raw
                 }
                 // (Where it was not settled before.)
                 I::Interpreted => 1,
@@ -1040,20 +1048,6 @@ impl Heap {
                     .unwrap_or(-1) as u32 as Raw,
                 I::BytesElemIndex => {
                     crate::runtime::bytes::elem_index(f(a[0]), a[1] as u32 as i32)? as u32 as Raw
-                }
-                I::BytesCopy => {
-                    let at = [a[1], a[3], a[4]].map(|x| x as u32 as i32);
-                    crate::runtime::bytes::copy(a[0], a[2], at)?;
-                    0
-                }
-                I::BytesRepeat => {
-                    let at = [a[1], a[2], a[3]].map(|x| x as u32 as i32);
-                    crate::runtime::bytes::repeat(a[0], at)?;
-                    0
-                }
-                I::BytesGrow => {
-                    self.bytes_grow(a[0], a[1] as u32 as i32)?;
-                    0
                 }
                 I::DateNow => ret_f(self.date_now()),
                 I::PerfNow => ret_f(self.performance_now()),
