@@ -973,6 +973,26 @@ impl Heap {
         Ok(())
     }
 
+    /// Appends `bytes` to a `u8[]`.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live `u8[]` of this heap.
+    pub(crate) unsafe fn bytes_append(
+        &mut self,
+        arr: Raw,
+        bytes: &[u8],
+    ) -> Result<(), RuntimeError> {
+        // SAFETY: guaranteed by the caller; the bytes are there after
+        // `bytes_grow`.
+        unsafe {
+            let len = array_len(arr);
+            self.bytes_grow(arr, bytes.len() as i32)?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot(arr, len), bytes.len());
+        }
+        Ok(())
+    }
+
     /// Makes `arr`, an empty `i32[]`, one of `count` times `value`; gives its
     /// elements.
     ///

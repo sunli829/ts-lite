@@ -341,37 +341,20 @@ impl<'a> Inspector<'a> {
         }
     }
 
-    /// A `bigint` (an instance of the prelude's `__bigint`: a sign and
-    /// base-10^7 digits, least significant first) as `-123n`.
+    /// A `bigint` (an instance of the prelude's `__bigint`) as `-123n`.
     unsafe fn bigint_text(&self, raw: Raw, class: &crate::bytecode::Class) -> String {
-        let text = |v: Val| match v {
-            Val::Prim(k, r) => prim(k, r),
-            Val::Ref(_) | Val::Accessor(..) => String::new(),
-        };
-        // SAFETY: as for `class_fields`.
-        let (sign, digits) = unsafe {
-            let sign = self.field_named(raw, class, "sign").map(text);
-            let digits = match self.field_named(raw, class, "digits") {
-                Some(Val::Ref(d)) if d != 0 => self.array_items(d),
-                _ => Vec::new(),
+        // SAFETY: as for `class_fields`; they are its fields.
+        unsafe {
+            let small = match self.field_named(raw, class, "small") {
+                Some(Val::Prim(_, small)) => small,
+                _ => 0,
             };
-            (sign, digits)
-        };
-        let mut out = String::new();
-        if sign.as_deref() == Some("-1") {
-            out.push('-');
+            let big = match self.field_named(raw, class, "big") {
+                Some(Val::Ref(big)) => big,
+                _ => 0,
+            };
+            crate::runtime::bigint_text(small, big, 10) + "n"
         }
-        let mut it = digits.into_iter().rev().map(text);
-        match it.next() {
-            Some(top) => out.push_str(&top),
-            None => out.push('0'),
-        }
-        for d in it {
-            out.push_str(&"0".repeat(7usize.saturating_sub(d.len())));
-            out.push_str(&d);
-        }
-        out.push('n');
-        out
     }
 
     unsafe fn field_named(

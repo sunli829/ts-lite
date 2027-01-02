@@ -66,6 +66,8 @@ import {
   set32 as __bytesSet32,
   setFloat32 as __bytesSetFloat32,
   setFloat64 as __bytesSetFloat64,
+  getInt64 as __bytesGetInt64,
+  setInt64 as __bytesSetInt64,
   elemSlot as __bytesElemSlot,
   copy as __bytesCopy,
   repeat as __bytesRepeat,
@@ -488,25 +490,15 @@ function __mapped<T, E>(source: readonly T[] | Iterable<T>, mapfn?: (v: T, k: nu
   return mapfn === undefined ? (xs as any as readonly E[]) : xs.map((v, k) => mapfn(v, k));
 }
 
-/** 2^32 as a bigint. */
-const __BI_2_32: bigint = __bigintLit("4294967296");
-
 /** The 64-bit integer at byte `offset` of `bytes`, signed or not. */
 function __loadBig64(bytes: u8[], offset: i32, littleEndian: boolean, signed: boolean): bigint {
-  const loAt = littleEndian ? offset : offset + 4;
-  const hiAt = littleEndian ? offset + 4 : offset;
-  const lo = __bytesGetUint32(bytes, loAt, littleEndian);
-  const hi = signed ? f64(__bytesGetInt32(bytes, hiAt, littleEndian)) : __bytesGetUint32(bytes, hiAt, littleEndian);
-  return BigInt(hi) * __BI_2_32 + BigInt(lo);
+  const value = __bigintSmall(__bytesGetInt64(bytes, offset, littleEndian));
+  return signed ? value : __bigint.asUintN(64, value);
 }
 
 /** Stores the low 64 bits of `value` at byte `offset` of `bytes`. */
 function __storeBig64(bytes: u8[], offset: i32, value: bigint, littleEndian: boolean): void {
-  const w = __bigint.asUintN(64, value);
-  const lo = Number(w % __BI_2_32);
-  const hi = Number(w / __BI_2_32);
-  __bytesSet32(bytes, littleEndian ? offset : offset + 4, i32(lo | 0), littleEndian);
-  __bytesSet32(bytes, littleEndian ? offset + 4 : offset, i32(hi | 0), littleEndian);
+  __bytesSetInt64(bytes, offset, __bigint.asIntN(64, value).small, littleEndian);
 }
 
 /** The elements of a typed array as `Array.prototype.toLocaleString` writes

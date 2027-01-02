@@ -892,6 +892,12 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::ArrayFindBoolean
         | I::Interpreted
         | I::DateIso
+        | I::BigBinary
+        | I::BigCompare
+        | I::BigText
+        | I::BigNumber
+        | I::BigFrom
+        | I::BigParse
         | I::UriEncode
         | I::UriDecode
         | I::BytesCopy

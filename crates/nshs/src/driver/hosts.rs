@@ -166,6 +166,16 @@ fn prelude_prims() -> Vec<HostSig> {
             "localOffset"(F64) -> F64, I::DateLocalOffset;
             "iso"(STR) -> F64, I::DateIso;
         }
+        // (The fields of the operands, and where the bytes of a big result
+        // go.)
+        "native:bigint" {
+            "binary"(I32, I64, UNKNOWN, I64, UNKNOWN, UNKNOWN) -> I64, I::BigBinary;
+            "compare"(I64, UNKNOWN, I64, UNKNOWN) -> I32, I::BigCompare;
+            "text"(I64, UNKNOWN, I32) -> STR, I::BigText;
+            "toNumber"(I64, UNKNOWN) -> F64, I::BigNumber;
+            "fromNumber"(F64, UNKNOWN) -> I64, I::BigFrom;
+            "parse"(STR, I32, STR, UNKNOWN) -> I64, I::BigParse;
+        }
         // `call(op, spec, value)`: see `crate::runtime::Intl`.
         "native:intl" {
             "call"(STR, STR, STR) -> STR, I::Intl;

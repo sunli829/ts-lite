@@ -26,519 +26,248 @@
  * @module
  */
 
-/** Digits are in base 10^7 (products of two digits stay exact in `number`). */
-const __BI_BASE: number = 10000000;
-
-function __biTrim(d: number[]): number[] {
-  while (d.length > 0 && d[d.length - 1] === 0) {
-    d.pop();
-  }
-  return d;
+declare module "native:bigint" {
+  /** Operation `op` (see {@link __BigOp}) on two integers, each in the fields
+   * of a `__bigint`: the `small` of the result, and in `out`, an empty array,
+   * the bytes of its `big` unless it has none. */
+  export function binary(op: i32, a: i64, aBig: u8[] | null, b: i64, bBig: u8[] | null, out: u8[]): i64;
+  /** -1, 0 or 1. */
+  export function compare(a: i64, aBig: u8[] | null, b: i64, bBig: u8[] | null): i32;
+  /** The digits in base `radix`. */
+  export function text(a: i64, aBig: u8[] | null, radix: i32): string;
+  export function toNumber(a: i64, aBig: u8[] | null): number;
+  /** An integral number; the result as `binary` gives it. */
+  export function fromNumber(x: number, out: u8[]): i64;
+  /** The digits in base `radix`; a `SyntaxError` about `text` if they are
+   * none. */
+  export function parse(digits: string, radix: i32, text: string, out: u8[]): i64;
 }
 
-function __biCmpMag(a: number[], b: number[]): i32 {
-  if (a.length !== b.length) {
-    return a.length < b.length ? -1 : 1;
-  }
-  for (let i = a.length - 1; i >= 0; i--) {
-    if (a[i] !== b[i]) {
-      return a[i] < b[i] ? -1 : 1;
-    }
-  }
-  return 0;
+import {
+  binary as __bigBinary,
+  compare as __bigCompare,
+  text as __bigText,
+  toNumber as __bigToNumber,
+  fromNumber as __bigFromNumber,
+  parse as __bigParse,
+} from "native:bigint";
+
+/** The numbers of the operations of the runtime (`runtime::bigint::Op`). */
+const __BIG_ADD: i32 = 0;
+const __BIG_SUB: i32 = 1;
+const __BIG_MUL: i32 = 2;
+const __BIG_DIV: i32 = 3;
+const __BIG_REM: i32 = 4;
+const __BIG_POW: i32 = 5;
+const __BIG_SHL: i32 = 6;
+const __BIG_SHR: i32 = 7;
+const __BIG_AND: i32 = 8;
+const __BIG_OR: i32 = 9;
+const __BIG_XOR: i32 = 10;
+const __BIG_AS_UINT: i32 = 11;
+const __BIG_AS_INT: i32 = 12;
+
+/** `a op b`, computed by the runtime. */
+function __big(op: i32, a: __bigint, b: __bigint): __bigint {
+  const big: u8[] = [];
+  return __bigResult(__bigBinary(op, a.small, a.big, b.small, b.big, big), big);
 }
 
-function __biAddMag(a: number[], b: number[]): number[] {
-  const out: number[] = [];
-  let carry = 0;
-  const n = a.length > b.length ? a.length : b.length;
-  for (let i = 0; i < n; i++) {
-    let s = carry;
-    if (i < a.length) {
-      s += a[i];
-    }
-    if (i < b.length) {
-      s += b[i];
-    }
-    if (s >= __BI_BASE) {
-      out.push(s - __BI_BASE);
-      carry = 1;
-    } else {
-      out.push(s);
-      carry = 0;
-    }
-  }
-  if (carry > 0) {
-    out.push(carry);
-  }
-  return out;
-}
-
-/** `a - b` for `a >= b`. */
-function __biSubMag(a: number[], b: number[]): number[] {
-  const out: number[] = [];
-  let borrow = 0;
-  for (let i = 0; i < a.length; i++) {
-    let s = a[i] - borrow;
-    if (i < b.length) {
-      s -= b[i];
-    }
-    if (s < 0) {
-      out.push(s + __BI_BASE);
-      borrow = 1;
-    } else {
-      out.push(s);
-      borrow = 0;
-    }
-  }
-  return __biTrim(out);
-}
-
-function __biMulMag(a: number[], b: number[]): number[] {
-  if (a.length === 0 || b.length === 0) {
-    return [];
-  }
-  const out: number[] = [];
-  for (let i = 0; i < a.length + b.length; i++) {
-    out.push(0);
-  }
-  for (let i = 0; i < a.length; i++) {
-    let carry = 0;
-    const x = a[i];
-    for (let j = 0; j < b.length; j++) {
-      const t = out[i + j] + x * b[j] + carry;
-      carry = f64(i64(t / __BI_BASE));
-      out[i + j] = t - carry * __BI_BASE;
-    }
-    let k = i + b.length;
-    while (carry > 0) {
-      const t = out[k] + carry;
-      carry = f64(i64(t / __BI_BASE));
-      out[k] = t - carry * __BI_BASE;
-      k++;
-    }
-  }
-  return __biTrim(out);
-}
-
-function __biMulSmall(a: number[], m: number): number[] {
-  const out: number[] = [];
-  let carry = 0;
-  for (let i = 0; i < a.length; i++) {
-    const t = a[i] * m + carry;
-    carry = f64(i64(t / __BI_BASE));
-    out.push(t - carry * __BI_BASE);
-  }
-  while (carry > 0) {
-    const c = f64(i64(carry / __BI_BASE));
-    out.push(carry - c * __BI_BASE);
-    carry = c;
-  }
-  return __biTrim(out);
-}
-
-/** Quotient and remainder of magnitudes (`b` non-empty). */
-function __biDivMod(a: number[], b: number[]): [number[], number[]] {
-  const q: number[] = [];
-  for (let i = 0; i < a.length; i++) {
-    q.push(0);
-  }
-  let r: number[] = [];
-  for (let i = a.length - 1; i >= 0; i--) {
-    // r = r * BASE + a[i]
-    const shifted: number[] = [a[i]];
-    for (const d of r) {
-      shifted.push(d);
-    }
-    r = __biTrim(shifted);
-    // The largest digit d with b * d <= r.
-    let lo = 0;
-    let hi = __BI_BASE - 1;
-    while (lo < hi) {
-      const mid = f64(i64((lo + hi + 1) / 2));
-      if (__biCmpMag(__biMulSmall(b, mid), r) <= 0) {
-        lo = mid;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    q[i] = lo;
-    if (lo > 0) {
-      r = __biSubMag(r, __biMulSmall(b, lo));
-    }
-  }
-  return [__biTrim(q), r];
+/** What a function of the runtime gave. */
+function __bigResult(small: i64, big: u8[]): __bigint {
+  return new __bigint(small, big.length === 0 ? null : big);
 }
 
 class __bigint {
-  /** -1, 0 or 1. */
-  readonly sign: i32;
-  /** The magnitude, least significant digit first, without leading zeros. */
-  readonly digits: number[];
-  constructor(sign: i32, digits: number[]) {
-    this.digits = __biTrim(digits);
-    this.sign = this.digits.length === 0 ? 0 : sign;
-  }
+  constructor(
+    /** The integer if it fits in 64 bits, else its sign: -1 or 1. */
+    readonly small: i64,
+    /** The bytes of the magnitude of another, the lowest first. */
+    readonly big: u8[] | null,
+  ) {}
   @__operator("-")
   neg(): __bigint {
-    return new __bigint(-this.sign, this.digits);
+    return __BIG_0.sub(this);
   }
   @__operator("+")
   add(o: __bigint): __bigint {
-    if (this.sign === 0) {
-      return o;
+    const a = this.small;
+    const b = o.small;
+    const value = a + b;
+    // (Unless it does not fit.)
+    if (this.big === null && o.big === null && value < a === b < i64(0)) {
+      return new __bigint(value, null);
     }
-    if (o.sign === 0) {
-      return this;
-    }
-    if (this.sign === o.sign) {
-      return new __bigint(this.sign, __biAddMag(this.digits, o.digits));
-    }
-    const c = __biCmpMag(this.digits, o.digits);
-    if (c === 0) {
-      return new __bigint(0, []);
-    }
-    return c > 0
-      ? new __bigint(this.sign, __biSubMag(this.digits, o.digits))
-      : new __bigint(o.sign, __biSubMag(o.digits, this.digits));
+    return __big(__BIG_ADD, this, o);
   }
   @__operator("-")
   sub(o: __bigint): __bigint {
-    return this.add(o.neg());
+    const a = this.small;
+    const b = o.small;
+    const value = a - b;
+    // (Unless it does not fit.)
+    if (this.big === null && o.big === null && value < a === b > i64(0)) {
+      return new __bigint(value, null);
+    }
+    return __big(__BIG_SUB, this, o);
   }
   @__operator("*")
   mul(o: __bigint): __bigint {
-    return new __bigint(this.sign * o.sign, __biMulMag(this.digits, o.digits));
+    const a = this.small;
+    const b = o.small;
+    // (The product of two integers of 32 bits fits.)
+    if (i64(i32(a)) === a && i64(i32(b)) === b && this.big === null && o.big === null) {
+      return new __bigint(a * b, null);
+    }
+    return __big(__BIG_MUL, this, o);
   }
   /** Truncating division, as in JavaScript. */
   @__operator("/")
   div(o: __bigint): __bigint {
-    if (o.sign === 0) {
+    const b = o.small;
+    // (The quotient by -1 may not fit.)
+    if (this.big === null && o.big === null && b > i64(0)) {
+      return new __bigint(this.small / b, null);
+    }
+    if (b === i64(0)) {
       throw new RangeError("Division by zero");
     }
-    const qr = __biDivMod(this.digits, o.digits);
-    return new __bigint(this.sign * o.sign, qr[0]);
+    return __big(__BIG_DIV, this, o);
   }
   /** The remainder takes the sign of the dividend. */
   @__operator("%")
   mod(o: __bigint): __bigint {
-    if (o.sign === 0) {
+    const b = o.small;
+    if (this.big === null && o.big === null && b > i64(0)) {
+      return new __bigint(this.small % b, null);
+    }
+    if (b === i64(0)) {
       throw new RangeError("Division by zero");
     }
-    const qr = __biDivMod(this.digits, o.digits);
-    return new __bigint(this.sign, qr[1]);
+    return __big(__BIG_REM, this, o);
   }
   @__operator("**")
   pow(o: __bigint): __bigint {
-    if (o.sign < 0) {
+    if (o.small < i64(0)) {
       throw new RangeError("Exponent must be non-negative");
     }
-    let e = o.toNumber();
-    let base: __bigint = this;
-    let result = new __bigint(1, [1]);
-    while (e > 0) {
-      if (e % 2 === 1) {
-        result = result.mul(base);
-      }
-      e = f64(i64(e / 2));
-      if (e > 0) {
-        base = base.mul(base);
-      }
-    }
-    return result;
+    return __big(__BIG_POW, this, o);
   }
   @__operator("<<")
   shl(o: __bigint): __bigint {
-    if (o.sign < 0) {
-      return this.shr(o.neg());
-    }
-    return this.mul(new __bigint(1, [2]).pow(o));
+    return __big(__BIG_SHL, this, o);
   }
   /** Shifting right rounds toward negative infinity. */
   @__operator(">>")
   shr(o: __bigint): __bigint {
-    if (o.sign < 0) {
-      return this.shl(o.neg());
-    }
-    const p = new __bigint(1, [2]).pow(o);
-    const qr = __biDivMod(this.digits, p.digits);
-    const q = new __bigint(this.sign, qr[0]);
-    if (this.sign < 0 && qr[1].length > 0) {
-      return q.sub(new __bigint(1, [1]));
-    }
-    return q;
+    return __big(__BIG_SHR, this, o);
   }
   @__operator("<=>")
   cmp(o: __bigint): i32 {
-    if (this.sign !== o.sign) {
-      return this.sign < o.sign ? -1 : 1;
+    const a = this.small;
+    const b = o.small;
+    if (this.big === null && o.big === null) {
+      return a < b ? -1 : a > b ? 1 : 0;
     }
-    const c = __biCmpMag(this.digits, o.digits);
-    return this.sign < 0 ? -c : c;
+    return __bigCompare(a, this.big, b, o.big);
   }
   @__operator("==")
   eq(o: __bigint): boolean {
-    return this.cmp(o) === 0;
+    return this.small === o.small && (this.big === null ? o.big === null : this.cmp(o) === 0);
   }
   @__operator("~")
   bitNot(): __bigint {
-    return this.add(new __bigint(1, [1])).neg();
+    return __BIG_MINUS_1.sub(this);
   }
   @__operator("&")
   bitAnd(o: __bigint): __bigint {
-    return __biBitOp(this, o, 0);
+    return __big(__BIG_AND, this, o);
   }
   @__operator("|")
   bitOr(o: __bigint): __bigint {
-    return __biBitOp(this, o, 1);
+    return __big(__BIG_OR, this, o);
   }
   @__operator("^")
   bitXor(o: __bigint): __bigint {
-    return __biBitOp(this, o, 2);
+    return __big(__BIG_XOR, this, o);
   }
   @__operator("++")
   inc(): __bigint {
-    return this.add(new __bigint(1, [1]));
+    return this.sub(__BIG_MINUS_1);
   }
   @__operator("--")
   dec(): __bigint {
-    return this.sub(new __bigint(1, [1]));
+    return this.add(__BIG_MINUS_1);
   }
   toNumber(): number {
-    // (Two digits are exact; with more, each step may round.)
-    if (this.digits.length > 2) {
-      return parseFloat(this.toString());
-    }
-    let x = 0;
-    for (let i = this.digits.length - 1; i >= 0; i--) {
-      x = x * __BI_BASE + this.digits[i];
-    }
-    return this.sign < 0 ? -x : x;
+    return this.big === null ? f64(this.small) : __bigToNumber(this.small, this.big);
   }
   toString(radix?: number): string {
     const r = radix === undefined ? 10 : Math.trunc(radix);
     if (r < 2 || r > 36 || r !== r) {
       throw new RangeError("toString() radix must be between 2 and 36");
     }
-    if (this.sign === 0) {
-      return "0";
-    }
-    if (r === 10) {
-      let s = this.sign < 0 ? "-" : "";
-      s += "" + this.digits[this.digits.length - 1];
-      for (let i = this.digits.length - 2; i >= 0; i--) {
-        let part = "" + this.digits[i];
-        while (part.length < 7) {
-          part = "0" + part;
-        }
-        s += part;
-      }
-      return s;
-    }
-    const chars = "0123456789abcdefghijklmnopqrstuvwxyz";
-    const base = new __bigint(1, [r]);
-    let mag = new __bigint(1, this.digits);
-    const rev: string[] = [];
-    while (mag.sign !== 0) {
-      const qr = __biDivMod(mag.digits, base.digits);
-      const rem = qr[1].length > 0 ? qr[1][0] : 0;
-      rev.push(chars[i32(rem)]);
-      mag = new __bigint(1, qr[0]);
-    }
-    let out = this.sign < 0 ? "-" : "";
-    for (let i = rev.length - 1; i >= 0; i--) {
-      out += rev[i];
-    }
-    return out;
+    return __bigText(this.small, this.big, i32(r));
   }
 
   /** `BigInt.asUintN(bits, x)`: wraps `x` to an unsigned `bits`-bit integer. */
   static asUintN(bits: number, x: __bigint): __bigint {
-    if (bits < 0 || bits > 9007199254740991 || bits % 1 !== 0 || bits - bits !== 0) {
-      throw new RangeError("Invalid value: not convertible to a non-negative integer");
-    }
-    if (bits === 0) {
-      return new __bigint(0, []);
-    }
-    const one = new __bigint(1, [1]);
-    const mod = one.shl(BigInt(bits));
-    return x.bitAnd(mod.sub(one));
+    return __big(__BIG_AS_UINT, x, __bigBits(bits));
   }
 
   /** `BigInt.asIntN(bits, x)`: wraps `x` to a signed `bits`-bit integer. */
   static asIntN(bits: number, x: __bigint): __bigint {
-    const u = __bigint.asUintN(bits, x);
-    if (bits === 0) {
-      return u;
-    }
-    const one = new __bigint(1, [1]);
-    const half = one.shl(BigInt(bits - 1));
-    if (u.cmp(half) >= 0) {
-      return u.sub(one.shl(BigInt(bits)));
-    }
-    return u;
+    return __big(__BIG_AS_INT, x, __bigBits(bits));
   }
 }
 
-/** Converts a non-negative `__bigint` to little-endian 24-bit limbs. */
-function __biToLimbs(digits: number[]): i32[] {
-  const limbs: i32[] = [];
-  let cur = digits;
-  const base24 = [6777216, 1]; // 16777216 = 2^24 in base 10^7
-  while (cur.length > 0) {
-    const qr = __biDivMod(cur, base24);
-    let rem: i32 = 0;
-    if (qr[1].length > 0) {
-      rem = i32(qr[1][0]);
-      if (qr[1].length > 1) {
-        rem = rem + i32(qr[1][1]) * i32(10000000);
-      }
-    }
-    limbs.push(rem);
-    cur = qr[0];
+const __BIG_0 = new __bigint(i64(0), null);
+const __BIG_MINUS_1 = new __bigint(i64(-1), null);
+
+/** A number of bits to wrap an integer to. */
+function __bigBits(bits: number): __bigint {
+  if (bits < 0 || bits > 9007199254740991 || bits % 1 !== 0 || bits - bits !== 0) {
+    throw new RangeError("Invalid value: not convertible to a non-negative integer");
   }
-  return limbs;
+  return new __bigint(i64(bits), null);
 }
 
-/** Converts little-endian 24-bit limbs back to a non-negative `__bigint`. */
-function __biFromLimbs(limbs: i32[]): __bigint {
-  const base = new __bigint(1, [6777216, 1]);
-  let acc = new __bigint(0, []);
-  for (let i = limbs.length - 1; i >= 0; i--) {
-    acc = acc.mul(base);
-    const v = limbs[i];
-    if (v !== 0) {
-      const lo = f64(v % i32(10000000));
-      const hi = f64(v / i32(10000000));
-      const limbBi = hi > 0 ? new __bigint(1, [lo, hi]) : new __bigint(1, [lo]);
-      acc = acc.add(limbBi);
-    }
-  }
-  return acc;
+/** A `bigint` literal that fits in 64 bits. */
+function __bigintSmall(small: i64): __bigint {
+  return new __bigint(small, null);
 }
 
-/** Converts signed `__bigint` into two's-complement 24-bit limbs of length `n`. */
-function __biTwos(x: __bigint, n: i32): i32[] {
-  const mask: i32 = 16777215; // 2^24 - 1
-  if (x.sign >= 0) {
-    const limbs = __biToLimbs(x.digits);
-    while (limbs.length < n) {
-      limbs.push(0);
-    }
-    return limbs;
-  }
-  // Two's complement of `-m`: `(~m) + 1`, sign-extended with `mask`.
-  const limbs = __biToLimbs(x.digits);
-  const out: i32[] = [];
-  let carry: i32 = 1;
-  for (let i: i32 = 0; i < n; i++) {
-    const v = i < limbs.length ? limbs[i] : 0;
-    const inv = (v ^ mask) + carry;
-    out.push(inv & mask);
-    carry = inv >> 24;
-  }
-  return out;
-}
-
-/** Bitwise op on two `__bigint` values: 0 = &, 1 = |, 2 = ^. */
-function __biBitOp(a: __bigint, b: __bigint, op: i32): __bigint {
-  const la = __biToLimbs(a.digits);
-  const lb = __biToLimbs(b.digits);
-  const n: i32 = (la.length > lb.length ? la.length : lb.length) + 1;
-  const ta = __biTwos(a, n);
-  const tb = __biTwos(b, n);
-  const sa: i32 = a.sign < 0 ? 1 : 0;
-  const sb: i32 = b.sign < 0 ? 1 : 0;
-  const neg =
-    op === 0 ? (sa & sb) === 1 : op === 1 ? (sa | sb) === 1 : (sa ^ sb) === 1;
-  const mask: i32 = 16777215;
-  const res: i32[] = [];
-  for (let i: i32 = 0; i < n; i++) {
-    let v: i32 = 0;
-    if (op === 0) {
-      v = ta[i] & tb[i];
-    } else if (op === 1) {
-      v = ta[i] | tb[i];
-    } else {
-      v = ta[i] ^ tb[i];
-    }
-    res.push(v & mask);
-  }
-  if (!neg) {
-    return __biFromLimbs(res);
-  }
-  // Convert negative two's complement back to magnitude: `(~res) + 1`.
-  const mag: i32[] = [];
-  let carry: i32 = 1;
-  for (let i: i32 = 0; i < n; i++) {
-    const inv = (res[i] ^ mask) + carry;
-    mag.push(inv & mask);
-    carry = inv >> 24;
-  }
-  if (carry > 0) {
-    mag.push(carry);
-  }
-  return __biFromLimbs(mag).neg();
-}
-
-function __biSyntax(s: string): Error {
-  const e = new Error("Cannot convert " + s + " to a BigInt");
-  e.name = "SyntaxError";
-  return e;
-}
-
-/** A __bigint literal: decimal digits, optionally negative. */
+/** Another one: decimal digits, optionally negative. */
 function __bigintLit(s: string): __bigint {
-  let start: i32 = 0;
-  let sign: i32 = 1;
-  if (s.length > 0 && s.charCodeAt(0) === 45) {
-    sign = -1;
-    start = 1;
-  }
-  if (s.length === start) {
-    throw __biSyntax(s);
-  }
-  const digits: number[] = [];
-  let end = s.length;
-  while (end > start) {
-    const from = end - 7 > start ? end - 7 : start;
-    let d = 0;
-    for (let i = from; i < end; i++) {
-      const c = s.charCodeAt(i);
-      if (c < 48 || c > 57) {
-        throw __biSyntax(s);
-      }
-      d = d * 10 + (c - 48);
-    }
-    digits.push(d);
-    end = from;
-  }
-  return new __bigint(sign, digits);
+  return __bigintDigits(s, 10, s);
+}
+
+/** The integer written `digits` in base `radix` in `text`. */
+function __bigintDigits(digits: string, radix: i32, text: string): __bigint {
+  const negative = digits.charCodeAt(0) === 45;
+  const big: u8[] = [];
+  const value = __bigResult(__bigParse(negative ? digits.slice(1) : digits, radix, text, big), big);
+  return negative ? value.neg() : value;
 }
 
 /** `BigInt(s)`: also `+1`, `0xff`, `0o17`, `0b11`, spaces around, and `""` (zero). */
 function __bigintText(s: string): __bigint {
+  // (Mostly there are only digits.)
+  const last = s.charCodeAt(s.length - 1);
+  if (s.charCodeAt(0) >= 49 && s.charCodeAt(0) <= 57 && last >= 48 && last <= 57) {
+    return __bigintDigits(s, 10, s);
+  }
   const text = s.trim();
+  if (text === "") {
+    return __BIG_0;
+  }
   const prefix = text.slice(0, 2).toLowerCase();
-  const radix = prefix === "0x" ? 16 : prefix === "0o" ? 8 : prefix === "0b" ? 2 : 0;
+  const radix: i32 = prefix === "0x" ? 16 : prefix === "0o" ? 8 : prefix === "0b" ? 2 : 0;
   if (radix === 0) {
     const plus = text.charAt(0) === "+" && text.charAt(1) !== "-";
-    return text === "" ? new __bigint(1, []) : __bigintLit(plus ? text.slice(1) : text);
+    return __bigintDigits(plus ? text.slice(1) : text, 10, s);
   }
-  let value = new __bigint(1, []);
-  const base = BigInt(radix);
-  for (let i = 2; i < text.length; i++) {
-    const c = text.charCodeAt(i) | 32;
-    const digit = c >= 97 ? c - 87 : c >= 48 && c <= 57 ? c - 48 : radix;
-    if (digit < 0 || digit >= radix || text.charCodeAt(i) < 48) {
-      throw __biSyntax(s);
-    }
-    value = value.mul(base).add(BigInt(digit));
-  }
-  if (text.length === 2) {
-    throw __biSyntax(s);
-  }
-  return value;
+  return __bigintDigits(text.charAt(2) === "-" ? "" : text.slice(2), radix, s);
 }
 
 /**
@@ -597,36 +326,27 @@ function __bigintText(s: string): __bigint {
  * ```
  */
 function BigInt(x: number | string | boolean | __bigint): __bigint {
+  if (typeof x === "number") {
+    return __bigintNumber(x);
+  }
   if (typeof x === "string") {
     return __bigintText(x);
   }
-  if (typeof x === "bigint") {
-    return x;
+  return typeof x === "bigint" ? x : __bigintNumber(x ? 1 : 0);
+}
+
+/** `BigInt(x)` of a number. */
+function __bigintNumber(x: number): __bigint {
+  const small = i64(x);
+  // (Of a greater one, a fraction or NaN something else is left.)
+  if (f64(small) === x && x < 9007199254740992 && x > -9007199254740992) {
+    return new __bigint(small, null);
   }
-  let n = Number(x);
-  // Not an integer, NaN or infinite.
-  if (n % 1 !== 0 || n - n !== 0) {
-    throw new RangeError("The number " + n + " cannot be converted to a BigInt because it is not an integer");
+  if (x % 1 !== 0 || x - x !== 0) {
+    throw new RangeError("The number " + x + " cannot be converted to a BigInt because it is not an integer");
   }
-  const sign: i32 = n < 0 ? -1 : 1;
-  if (n < 0) {
-    n = -n;
-  }
-  // (Above, a number is a multiple of a power of two, and quotients by the
-  // base are not exact.)
-  let doubled = 0;
-  while (n > Number.MAX_SAFE_INTEGER) {
-    n /= 2;
-    doubled++;
-  }
-  const digits: number[] = [];
-  while (n > 0) {
-    const d = n % __BI_BASE;
-    digits.push(d);
-    n = (n - d) / __BI_BASE;
-  }
-  const value = new __bigint(sign, digits);
-  return doubled === 0 ? value : value.mul(new __bigint(1, [2]).pow(new __bigint(1, [doubled])));
+  const big: u8[] = [];
+  return __bigResult(__bigFromNumber(x, big), big);
 }
 
 /** The order of `a` and `b` as numbers: below, above or `0` (`NaN`: none). */

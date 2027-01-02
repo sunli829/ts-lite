@@ -484,8 +484,8 @@ impl crate::runtime::ProgramClasses for Classes {
         let field = |name: &str| class.fields.iter().find(|f| f.0 == name);
         (class.kind == crate::mir::ClassKind::BigInt).then_some(())?;
         Some(crate::runtime::BigintLayout {
-            sign: field("sign")?.1 as u16,
-            digits: field("digits")?.1 as u16,
+            small: field("small")?.1 as u16,
+            big: field("big")?.1 as u16,
         })
     }
 

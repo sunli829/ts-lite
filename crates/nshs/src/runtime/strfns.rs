@@ -116,6 +116,14 @@ impl Heap {
                     };
                     hash_num(x)
                 }
+                crate::runtime::ValueKind::Object(t) => match self.bigint(t, value) {
+                    Some([small, big]) if crate::runtime::is_nullish(big) => mix(small),
+                    Some([_, big]) => {
+                        let bytes = crate::runtime::bytes::byte_slice(big);
+                        mix(Units::One(bytes).hash())
+                    }
+                    None => mix(self.identity_bits(value)),
+                },
                 _ => mix(self.identity_bits(value)),
             }
         }
@@ -1046,6 +1054,12 @@ impl Heap {
                 I::BytesElemIndex => {
                     crate::runtime::bytes::elem_index(f(a[0]), a[1] as u32 as i32)? as u32 as Raw
                 }
+                I::BigBinary
+                | I::BigCompare
+                | I::BigText
+                | I::BigNumber
+                | I::BigFrom
+                | I::BigParse => self.bigint_op(op, a)?,
                 I::DateNow => ret_f(self.date_now()),
                 I::PerfNow => ret_f(self.performance_now()),
                 I::DateLocalOffset => ret_f(self.local_offset(f(a[0]))),

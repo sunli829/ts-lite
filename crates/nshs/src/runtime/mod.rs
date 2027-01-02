@@ -5,6 +5,8 @@
 
 mod array;
 mod array_types;
+mod bigint;
+mod bigint_values;
 pub mod bytes;
 mod clock;
 mod intl;
@@ -344,6 +346,7 @@ mod regex;
 mod strfns;
 pub mod string;
 mod uri;
+pub(crate) use bigint_values::text as bigint_text;
 pub use clock::Clock;
 pub use intl::Intl;
 pub(crate) use strfns::hash_num;
@@ -516,11 +519,11 @@ pub struct ProgramTypes<'a, L> {
     pub closures: Box<[FnIdentity]>,
 }
 
-/// Where `bigint` values have their sign (an `i32`) and their digits (an
-/// array of numbers): the offsets.
+/// Where `bigint` values have their fields (see `bigint_values`): the
+/// offsets.
 pub struct BigintLayout {
-    pub sign: u16,
-    pub digits: u16,
+    pub small: u16,
+    pub big: u16,
 }
 
 /// What the method a closure calls of an object is (see
@@ -860,15 +863,15 @@ impl Heap {
         }
     }
 
-    /// The sign of `v`, an object of type `t`, when it is a `bigint`.
+    /// The fields of `v`, an object of type `t`, when it is a `bigint`.
     ///
     /// # Safety
     ///
     /// It must be a live object of the type.
-    pub unsafe fn bigint_sign(&self, t: u32, v: Raw) -> Option<i32> {
+    pub unsafe fn bigint(&self, t: u32, v: Raw) -> Option<[Raw; 2]> {
         let of = self.classes.as_ref()?.bigint(t)?;
-        // SAFETY: guaranteed by the caller; the offset is of the type.
-        Some(unsafe { *((v as *const u8).add(of.sign as usize) as *const i32) })
+        // SAFETY: guaranteed by the caller; the offsets are of the type.
+        Some(unsafe { [read_ref_field(v, of.small), read_ref_field(v, of.big)] })
     }
 
     /// Whether `a` and `b`, objects of type `t`, are equal `bigint`s.
@@ -877,17 +880,12 @@ impl Heap {
     ///
     /// Both must be live objects of the type.
     pub unsafe fn same_bigint(&self, t: u32, a: Raw, b: Raw) -> bool {
-        let Some(of) = self.classes.as_ref().and_then(|c| c.bigint(t)) else {
-            return false;
-        };
-        // SAFETY: guaranteed by the caller; the offsets are of the type.
+        // SAFETY: guaranteed by the caller.
         unsafe {
-            let sign = |x: Raw| *((x as *const u8).add(of.sign as usize) as *const i32);
-            let (x, y) = (read_ref_field(a, of.digits), read_ref_field(b, of.digits));
-            let digits = array_len(x);
-            sign(a) == sign(b)
-                && digits == array_len(y)
-                && (0..i64::from(digits)).all(|i| array_get(x, i) == array_get(y, i))
+            match (self.bigint(t, a), self.bigint(t, b)) {
+                (Some(a), Some(b)) => Heap::same_integer(a, b),
+                _ => false,
+            }
         }
     }
 
