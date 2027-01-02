@@ -371,6 +371,7 @@ impl<'a> Checker<'a> {
                 _ => None,
             })
             .collect();
+        let top = ast::Stmts::from(top);
         ctx.boxed_names = closure::boxed_names(&[], &top);
         // (Module variables functions of the module assign, too: not
         // narrowed by their initializers, as in TypeScript.)
