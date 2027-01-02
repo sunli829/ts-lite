@@ -2015,14 +2015,30 @@ The parts of a `Date` and `toISOString()` were computed in the prelude, with an 
 strings. `DatePart` takes the time and adds the offset of local time itself, `DateIsoText` writes the text
 (`runtime/date.rs`). The setters and the other formats still use `__civil`.
 
-### 11.26 Reading `any` values (2027-01-03)
+### 11.26 `any` values in the interpreter (2027-01-03)
 
-`a + b` of `any` values asks first whether both are numbers or both texts; before, each was made a primitive and tested
-by five calls.
+**Calls.** `o.f(x)` and `f(x)` of `any` values went through `dyn_call`, which starts a run of the interpreter for the
+function: about 2,600 instructions for `o.f(i)`, now 1,440. `direct_call` finds the function when that runs no code of
+the program (a method of a class, a closure, or one in a property), converts the arguments, and the interpreter enters
+it as by `Op::Call`. What a result needs to become an `any` value depends on the function, so an `ExtOp::DynResult`
+follows each `DynCall`, and a register of its own (`how`) says what it has to do. Everything else still goes through
+`dyn_call`, which steps over the `DynResult`: names like `#spread`, `toJSON`, rest parameters, getters, more than eight
+parameters, arguments that do not fit (the error is made there), and all calls when there is native code. Calls through
+`any` no longer count as runs inside runs, so they can nest as deep as others.
 
-`{ ...o }` of an `any` value read and set each property by its name in two calls. `AnySpread` does it in the runtime as
-far as no getter or setter has to run, and says where it stopped. `o[0]` of a tuple looks the field up without making
-the text `"0"`, and a call of a function in an `any` value needs no memory for its arguments when there are few.
+**Reads.** `DynGet` of a field or property, and `length` of an array, is done by `fast::extended`; leaving for the loop
+of `run` took longer than the read. `checked_cast` returns a number, boolean or text that is of the type already before
+it looks at anything else.
+
+**Operators and loops.** `a + b` asks first whether both are numbers or both texts; before, each was made a primitive
+and tested by five calls. The rest is a function of its own (`__anyAddOther`): entering a function clears its registers
+for references, which costs more the more variables it has. `for...of` over an array is a generator of its own with
+one `yield`. (A step written by hand, as in 11.23, took half as long again: a write of `value` through a
+`Generator<any>` has to find out of which instance the object is.)
+
+**Spread.** `{ ...o }` read and set each property by its name in two calls. `AnySpread` does it in the runtime as far as
+no getter or setter has to run, and says where it stopped. `o[0]` of a tuple looks the field up without making the text
+`"0"`.
 
 ## 12. 主要风险与对策
 

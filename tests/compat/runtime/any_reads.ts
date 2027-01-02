@@ -66,3 +66,32 @@ for (const f of [(): unknown => o.missing(), (): unknown => o.base(), (): unknow
     console.log((e as Error).name);
   }
 }
+{
+  // Loops over `any` values that end early, and arrays that change meanwhile.
+  const list: any = [1, "b", null, undefined, { x: 2 }];
+  const seen: any[] = [];
+  for (const v of list) {
+    seen.push(v);
+    if (seen.length === 2) list.push("late");
+    if (seen.length > 20) break;
+  }
+  console.log(seen, seen.length);
+  const numbers: any = [1.5, 2.5, 3.5];
+  outer: for (const a of numbers) {
+    for (const b of numbers) {
+      if (b > a) continue outer;
+      console.log(a, b);
+    }
+  }
+  const failing = (xs: any): string => {
+    try {
+      for (const v of xs) if (v === "b") throw new Error("at " + v);
+      return "none";
+    } catch (e) {
+      return e instanceof TypeError ? "TypeError" : (e as Error).message;
+    }
+  };
+  console.log(failing(list), failing("abc"), failing(new Set(["b"])), failing(5), failing(null), failing({}), failing([]));
+  const [p, , ...rest]: any[] = list;
+  console.log(p, rest, list.length, "text".length, (list as any).length, ("text" as any).length, (list[4] as any).length);
+}

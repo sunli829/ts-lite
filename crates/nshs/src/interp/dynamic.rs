@@ -163,7 +163,16 @@ pub(crate) unsafe fn checked_cast(
     target: &CastTarget,
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
-    unsafe { cast_to(heap, prog, first_class, v, target, false) }
+    unsafe {
+        match target {
+            // (Most are of the type already.)
+            CastTarget::Prim(p) if heap.kind_of(v) == ValueKind::Prim(p.tag()) => {
+                Ok(crate::runtime::unbox_prim(p.tag(), v))
+            }
+            CastTarget::Str if heap.kind_of(v) == ValueKind::Str => Ok(v),
+            _ => cast_to(heap, prog, first_class, v, target, false),
+        }
+    }
 }
 
 /// As [`checked_cast`]; `exact`: a string is none of other literals' types
@@ -642,6 +651,22 @@ pub(crate) unsafe fn dyn_get_field(
         let class = prog.class_of_type(t, first_class)?;
         let at = class_field(heap, class, t, name, ic)?;
         Some(read_class_field(heap, obj, at))
+    }
+}
+
+/// The `length` of `obj` if that is what `name` is and `obj` an array.
+///
+/// # Safety
+///
+/// `obj` must be 0 or a live object of `heap`.
+pub(super) unsafe fn array_length(heap: &mut Heap, obj: Raw, name: &str) -> Option<Raw> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if name != "length" || heap.kind_of(obj) != ValueKind::Array {
+            return None;
+        }
+        let length = f64::from(array_len(obj));
+        Some(heap.alloc_prim(F64_TAG, length.to_bits()))
     }
 }
 

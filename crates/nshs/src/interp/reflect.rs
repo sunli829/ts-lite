@@ -376,6 +376,14 @@ unsafe fn spread(
             return Ok(0);
         }
         let class = prog.class_of_type(type_id_of(source), first_class);
+        // (These would end it, and the keys are collected again then.)
+        let getters = match class {
+            Some(class) => class.methods.iter().any(|m| m.0.getter_of().is_some()),
+            None => heap.is_dyn(source) && heap.has_dyn_accessors(source),
+        };
+        if getters || heap.is_dict(source) {
+            return Ok(0);
+        }
         let mut keys = own_keys(heap, prog, class, source, false);
         // (Those that are symbols last.)
         keys.sort_by_key(|k| is_symbol(k));

@@ -201,6 +201,12 @@ function __anyAdd(a: unknown, b: unknown): unknown {
   if (typeof a === "string" && typeof b === "string") {
     return a + b;
   }
+  return __anyAddOther(a, b);
+}
+
+/** The rest of {@link __anyAdd}. (Apart, as a function of fewer variables is
+ * quicker to call.) */
+function __anyAddOther(a: unknown, b: unknown): unknown {
   a = __added(a);
   b = __added(b);
   const text = (x: unknown): boolean => typeof x === "string" || (typeof x === "object" && x !== null);
@@ -343,11 +349,21 @@ function __typeofMember(o: any, name: string, optional: boolean): string {
  * when the loop gets there: the characters of a string, the elements an array
  * has then, what an iterable object gives (generic, `T` being `any`: only the
  * programs that use it have it). */
-function* __anyValues<T>(x: any): Generator<T> {
+function __anyValues<T>(x: any): Generator<T> {
+  return __isArray(x) ? __anyElements<T>(x) : __otherValues<T>(x);
+}
+
+/** {@link __anyValues} of an array. (Not a step by hand, as those of a `Map`:
+ * writing `value` of a `Generator<any>` has to look at what it is, which a
+ * `yield` has not.) */
+function* __anyElements<T>(x: any): Generator<T> {
+  for (let i: i32 = 0; i < __arrayLengthAny(x); i++) yield __arrayAtAny(x, i);
+}
+
+/** {@link __anyValues} of a value that is not an array. */
+function* __otherValues<T>(x: any): Generator<T> {
   if (typeof x === "string") {
     for (const c of x) yield c as any;
-  } else if (__isArray(x)) {
-    for (let i: i32 = 0; i < __arrayLengthAny(x); i++) yield __arrayAtAny(x, i);
   } else if (typeof x === "object" && x !== null && Symbol.iterator in x) {
     for (const v of x as Iterable<any>) yield v;
   } else {

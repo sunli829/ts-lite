@@ -207,7 +207,7 @@ fn gen_function(
     alloc: crate::bytecode::regalloc::RegAlloc,
     consts: &mut Consts,
 ) -> Result<(Function, FunctionInfo), CodegenError> {
-    if alloc.n_regs >= NO_REG as u32 {
+    if alloc.n_regs + 1 >= NO_REG as u32 {
         return Err(CodegenError(format!(
             "function `{}` needs {} registers; the limit is {}",
             f.name, alloc.n_regs, NO_REG
@@ -240,6 +240,8 @@ fn gen_function(
         code: Vec::new(),
         ext: Vec::new(),
         arg_pool: Vec::new(),
+        extra: alloc.n_regs as Reg,
+        uses_extra: false,
     };
 
     for (bi, block) in f.blocks.iter().enumerate() {
@@ -327,7 +329,7 @@ fn gen_function(
         null_sites,
     };
     let func = Function {
-        n_regs: alloc.n_regs,
+        n_regs: alloc.n_regs + em.uses_extra as u32,
         n_params: f.params.len() as u32,
         ret: f.ret,
         code: em.code.into(),
@@ -645,6 +647,10 @@ struct Emitter<'a> {
     code: Vec<Op>,
     ext: Vec<ExtOp>,
     arg_pool: Vec<Reg>,
+    /// The register after those of the variables, for [`ExtOp::DynResult`],
+    /// and whether it is used.
+    extra: Reg,
+    uses_extra: bool,
 }
 
 impl Emitter<'_> {
@@ -1285,11 +1291,15 @@ impl Emitter<'_> {
                     ext,
                     ExtOp::DynCall {
                         d: reg(*dst),
+                        how: self.extra,
                         args: pooled,
                         n: fit(f, all.len(), "arguments")?,
                         name: name.map(|n| n.0).unwrap_or(u32::MAX),
                     },
                 ));
+                let (d, how) = (reg(*dst), self.extra);
+                code.push(push_ext(ext, ExtOp::DynResult { d, how }));
+                self.uses_extra = true;
             }
             Inst::CallClosure { dst, args } => {
                 let args = pool(args, arg_pool);

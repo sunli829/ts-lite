@@ -26,3 +26,12 @@ TypeError
 TypeError
 TypeError
 TypeError
+[ 1, 'b', null, undefined, { x: 2 }, 'late' ] 6
+1.5 1.5
+2.5 1.5
+2.5 2.5
+3.5 1.5
+3.5 2.5
+3.5 3.5
+at b at b at b TypeError TypeError TypeError none
+1 [ null, undefined, { x: 2 }, 'late' ] 6 4 6 4 undefined
