@@ -1,6 +1,6 @@
 //! The dates of ISO 8601 `Date.parse` takes.
 
-use crate::runtime::Heap;
+use crate::runtime::{string::Units, Heap};
 
 const DAY: i64 = 86_400_000;
 
@@ -10,8 +10,15 @@ impl Heap {
     /// with `THH:mm` (or a space for the `T`), `:ss`, `.sss` and `Z`,
     /// `±HH:mm` or `±HHmm`. A date with a time and no zone is local time.
     /// `None` for other text, and beyond the times a `Date` can have.
-    pub(crate) fn parse_iso_date(&self, text: &[u8]) -> Option<f64> {
-        let (time, local) = parse(text)?;
+    pub(crate) fn parse_iso_date(&self, text: Units<'_>) -> Option<f64> {
+        let (time, local) = match text {
+            Units::One(text) => parse(text),
+            // (A piece cut out of text in Chinese, say, shares its units.)
+            Units::Two(text) => {
+                let ascii = text.iter().map(|&c| u8::try_from(c).ok());
+                parse(&ascii.collect::<Option<Vec<u8>>>()?)
+            }
+        }?;
         let time = if local { self.utc_of_local(time) } else { time };
         (time.abs() <= 8_640_000_000_000_000).then_some(time as f64)
     }

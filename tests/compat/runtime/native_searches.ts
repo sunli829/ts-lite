@@ -153,3 +153,7 @@ for (const [s, ms] of [["2027-01-02T03:04", 0], ["2027-07-02T03:04:05", 5000], [
   console.log(s, Date.parse(s) === new Date(2027, month, 2, 3, 4, 0, ms).getTime(), new Date(s).getHours());
 }
 for (const s of ["nope", "-", "+", "20", "20270102", "Jan 2, 2027 UTC", "2 Jan 2027 UTC", "2027-01-02 10:20Z", "2027T10:20Z", "2027-02T10:20Z", "2027-01-02T10:20+0800", "-000001-01-01T00:00Z", "+275760-09-13", "+275760-09-14", "2027-01-02T24:00Z"]) console.log(s, Date.parse(s));
+// (Dates cut out of text with wider characters.)
+const log = "时间：2027-01-02T10:20:30.123Z，更新于2027-01-02T10:20:30+08:00。";
+for (const s of [log.slice(3, 27), log.slice(31, 56), log.slice(3, 28), log.slice(2, 27)]) console.log(s, Date.parse(s), new Date(s).getTime());
+for (const s of ["+002027-01-02T00:00:00Z", "-000001-01-01T00:00Z", "2027-01-02T10:20:30.123456789012345678901234567890Z", "2027-01-02T24:00Z", "2027-01-02T10:20é"]) console.log(s, Date.parse(("中" + s).slice(1)));

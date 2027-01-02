@@ -977,11 +977,8 @@ impl Heap {
                 // (Where it was not settled before.)
                 I::Interpreted => 1,
                 I::DateIso => {
-                    let time = match self.units(a[0]) {
-                        Units::One(text) => self.parse_iso_date(text),
-                        Units::Two(_) => None,
-                    };
-                    ret_f(time.unwrap_or(f64::NAN))
+                    let text = self.units(a[0]);
+                    ret_f(self.parse_iso_date(text).unwrap_or(f64::NAN))
                 }
                 I::UriEncode => {
                     let text = self.units(a[0]);
