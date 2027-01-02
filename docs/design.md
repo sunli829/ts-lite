@@ -1947,17 +1947,25 @@ Rule: a loop over bytes or array elements in the prelude that only moves them be
 A comparison of about 85 built-ins with QuickJS, without native code, found prelude loops that took 2 to 27 times as
 long. These are single operations of the runtime now:
 
-- `indexOf` and `includes` of an array with more than 16 elements left, for a string or a number (`ArrayFind`). Shorter
-  arrays keep the loop: in native code it is faster than a call.
+- `indexOf` and `includes` of an array with more than 48 elements left (`ArrayFind`, and `ArrayFindNumber`,
+  which needs no box), after a loop over the first 24. A
+  call costs as much as 10 to 20 steps of the loop, so a short array or a match near the start would take longer with it.
 - `sort()` of strings without a comparator (`ArraySortText`).
 - `indexOf` in strings of UTF-16 units looks for the first unit in blocks of 32, which compiles to vector instructions.
+  It does so only where the unit at hand is another one: text that repeats the first unit took longer with a search for
+  each place.
 - `encodeURI`, `decodeURI` and the `Component` ones (`runtime/uri.rs`).
-- `Date.parse` and `new Date(text)` of the common ISO formats with a zone (`runtime/iso_date.rs`). `__parseDate` reads
-  the rest.
+- `Date.parse` and `new Date(text)` of the ISO format, in place of `__parseDate` (`runtime/iso_date.rs`). `__parseText`
+  reads the rest.
 - Spreading an `any` array, and `for...of` over one (`ArrayAppendAny`, `ArrayAtAny`).
 
 Each tells the prelude when it cannot do the job (-2, false, `undefined`, NaN), and the loop that was there before does
-it.
+it. What they cannot do must not take longer than before either: each was measured with short, empty, mixed and
+unsuitable input too.
+
+Instruction counts of the interpreter have to be compared with `codegen-units=1`. With the default of 16, adding these
+operations made programs that use none of them take 0.9% (reads of `any`) and 1.5% (`replace`) more, because `cast` and
+`substitute` were inlined differently; with one unit, which applications are built with, neither changes.
 
 ### 11.23 Maps, iterators and state machines in the interpreter (2027-01-03)
 
