@@ -55,6 +55,44 @@ pub enum Units<'a> {
     Two(&'a [u16]),
 }
 
+/// The first index of `unit` in `text`.
+fn unit_position(text: &[u16], unit: u16) -> Option<usize> {
+    const WIDTH: usize = 32;
+    let (chunks, rest) = text.as_chunks::<WIDTH>();
+    // (Without a way out in the middle, this is compiled to a few vector
+    // instructions.)
+    let has = |c: &[u16; WIDTH]| c.iter().fold(false, |found, &u| found | (u == unit));
+    let (at, units) = match chunks.iter().position(has) {
+        Some(i) => (i * WIDTH, &chunks[i][..]),
+        None => (chunks.len() * WIDTH, rest),
+    };
+    Some(at + units.iter().position(|&u| u == unit)?)
+}
+
+/// The first index `>= from` where `pat`, which is not empty, occurs in
+/// `text`, which is as long at least.
+fn find_units<P: Copy + Into<u16>>(text: &[u16], pat: &[P], from: usize) -> Option<usize> {
+    let (&first, rest) = pat.split_first()?;
+    let (first, last) = (first.into(), text.len() - pat.len());
+    let mut at = from;
+    while at <= last {
+        // (A call for each place would take longer where the first unit is
+        // repeated.)
+        if text[at] != first {
+            at += unit_position(&text[at..=last], first)?;
+        }
+        if text[at + 1..]
+            .iter()
+            .zip(rest)
+            .all(|(&t, &p)| t == p.into())
+        {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
 impl<'a> Units<'a> {
     pub fn len(&self) -> usize {
         match self {
@@ -157,7 +195,13 @@ impl<'a> Units<'a> {
             };
             return found.map(|i| i + from);
         }
-        (from..=n - m).find(|&i| self.starts_with_at(pat, i))
+        let Units::Two(h) = self else {
+            return (from..=n - m).find(|&i| self.starts_with_at(pat, i));
+        };
+        match pat {
+            Units::One(p) => find_units(h, p, from),
+            Units::Two(p) => find_units(h, p, from),
+        }
     }
 
     /// The last index `<= from` where `pat` occurs.

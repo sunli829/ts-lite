@@ -1,0 +1,166 @@
+true 70
+81 81 -1 83 84
+true false 85 0 0
+49 111 111 52 -1
+1 -1 4 2
+40,40,3 5
+3 2 2 -1 0 2
+3 2 2 -1 true false
+3 -1 true false true
+3 3/true,4/true,5/true,6/true,7/true,-1/false,-1/false,-1/false
+3 2 -1 true
+3 2 true 1 false
+3 2 true false
+16 15 2 -1 0 -1
+16 15 2 -1 true false
+16 -1 true false true
+16 16/true,17/true,18/true,19/true,20/true,-1/false,-1/false,-1/false
+16 15 -1 true
+16 15 true 1 false
+16 15 true false
+17 16 2 -1 0 -1
+17 16 2 -1 true false
+17 -1 true false true
+17 17/true,18/true,19/true,20/true,21/true,-1/false,-1/false,-1/false
+17 16 -1 true
+17 16 true 1 false
+17 16 true false
+33 32 2 -1 0 -1
+33 32 2 -1 true false
+33 -1 true false true
+33 33/true,34/true,35/true,36/true,37/true,-1/false,-1/false,-1/false
+33 32 -1 true
+33 32 true 1 false
+33 32 true false
+48 47 2 -1 0 -1
+48 47 2 -1 true false
+48 -1 true false true
+48 48/true,49/true,50/true,51/true,52/true,-1/false,-1/false,-1/false
+48 47 -1 true
+48 47 true 1 false
+48 47 true false
+49 48 2 -1 0 -1
+49 48 2 -1 true false
+49 -1 true false true
+49 49/true,50/true,51/true,52/true,53/true,-1/false,-1/false,-1/false
+49 48 -1 true
+49 48 true 1 false
+49 48 true false
+60 59 2 -1 0 -1
+60 59 2 -1 true false
+60 -1 true false true
+60 60/true,61/true,62/true,63/true,64/true,-1/false,-1/false,-1/false
+60 59 -1 true
+60 59 true 1 false
+60 59 true false
+true
+true
+49/0/true,-1/-1/false,49/0/true,49/-1/true,49/-1/false,49/0/true,49/0/true,49/0/true,-1/-1/false,-1/-1/false,49/0/true,-1/-1/false,49/0/true
+45 true 40 41 42
+40 41 -1 46
+-1 true true false false true
+false true 20 -1
+48 false
+-1,0,1,2,3,-1,4,5,-1,6,-1
+1 2 false -1 1 -1
+48 false
+49/true,51/true,52/true,-1/false,53/true,54/true,55/true,-1/false,56/true,57/true,-1/false
+1 "two" null [3] {"four":4} true 6 5
+[1.5,2.5] [1.5,2.5]
+[true,false] [true,false]
+["a","b"] ["a","b"]
+[1,"x"] [1,"x"]
+["h","é","y","😀"] ["h","é","y","😀"]
+[1] [1]
+[["k",1]] [["k",1]]
+[7,8] [7,8]
+["a","b",3,{"a":1}] 2
+TypeError
+TypeError
+TypeError
+TypeError
+1b1b1ab
+["","B","a","a","aa","ab","b","é","中","😀","￿"] ["","B","a","a","aa","ab","b","é","中","😀","￿"]
+b a,b 20,3,a,b,true
+-1,1,10,100,9 false,true
+["a","b",null,"nz",null]
+k0,k0,k0,k0,k0,k0,k0,k0,k1,k1,k1,k1,k1,k1,k1,k2,k2,k2,k2,k2,k2,k2,k3,k3,k3,k3,k3,k3,k3,k4,k4,k4,k4,k4,k4,k4,k5,k5,k5,k5,k5,k5,k5,k6,k6,k6,k6,k6,k6,k6 0
+a%20b%26c%3Dd%2F%C3%A9%3F%E4%B8%AD%E6%96%87%F0%9F%98%80~*'()!-_.%3B%2C%3A%40%2B%24%23%00%7F%25
+a%20b&c=d/%C3%A9?%E4%B8%AD%E6%96%87%F0%9F%98%80~*'()!-_.;,:@+$#%00%7F%25
+true true
+%23%24%26%2B%2c%2F%3A%3b%3D%3F%40Aé中 #,A+é中
+  1.5 true
+decoding % URIError: URI malformed
+decoding %1 URIError: URI malformed
+decoding %zz URIError: URI malformed
+decoding %80 URIError: URI malformed
+decoding %c3 URIError: URI malformed
+decoding %c3%28 URIError: URI malformed
+decoding %c0%80 URIError: URI malformed
+decoding %ed%a0%80 URIError: URI malformed
+decoding %f4%90%80%80 URIError: URI malformed
+decoding %f8%80%80%80%80 URIError: URI malformed
+decoding a%é1 URIError: URI malformed
+decoding %E4%b8 URIError: URI malformed
+URIError: URI malformed
+URIError: URI malformed
+URIError: URI malformed
+URIError: URI malformed
+2027-01-02 1798848000000
+2027-01-02T10:20Z 1798885200000
+2027-01-02T10:20:30Z 1798885230000
+2027-01-02T10:20:30.5Z 1798885230500
+2027-01-02T10:20:30.123456Z 1798885230123
+2027-01-02T10:20:30.1239999999Z 1798885230123
+2027-01-02T00:10:00+08:00 1798819800000
+2027-12-31T23:59:59.999-11:30 1830338999999
+2024-02-29 1709164800000
+1970-01-01 0
+1969-12-31T23:59:59.999Z -1
+0000-01-01 -62167219200000
+0099-03-01T00:00Z -59037897600000
+9999-12-31T24:00:00Z 253402300800000
+2027-13-01 NaN
+2027-00-10 NaN
+2027-01-00 NaN
+2027-01-32 NaN
+2027-01-02T25:00Z NaN
+2027-01-02T10:60Z NaN
+2027-01-02T10:20:60Z NaN
+2027-01-02T10:20:30.Z NaN
+2027-01-02T10:20:30Zx NaN
+2027-01 1798761600000
+2027 1798761600000
++002027-01-02T00:00:00Z 1798848000000
+ NaN
+中 NaN
+2027-01-02T10:2aZ NaN
+2027-01-02T02:20:30.000Z 789
+2027-01-02T03:04 true 3
+2027-07-02T03:04:05 true 3
+2027-07-02 03:04:05.25 true 3
+2027-07-02T03:04:05.1239 true 3
+nope NaN
+- NaN
++ NaN
+20 NaN
+20270102 NaN
+Jan 2, 2027 UTC 1798848000000
+2 Jan 2027 UTC 1798848000000
+2027-01-02 10:20Z 1798885200000
+2027T10:20Z 1798798800000
+2027-02T10:20Z 1801477200000
+2027-01-02T10:20+0800 1798856400000
+-000001-01-01T00:00Z -62198755200000
++275760-09-13 8640000000000000
++275760-09-14 NaN
+2027-01-02T24:00Z 1798934400000
+2027-01-02T10:20:30.123Z 1798885230123 1798885230123
+2027-01-02T10:20:30+08:00 1798856430000 1798856430000
+2027-01-02T10:20:30.123Z， NaN NaN
+：2027-01-02T10:20:30.123Z NaN NaN
++002027-01-02T00:00:00Z 1798848000000
+-000001-01-01T00:00Z -62198755200000
+2027-01-02T10:20:30.123456789012345678901234567890Z 1798885230123
+2027-01-02T24:00Z 1798934400000
+2027-01-02T10:20é NaN

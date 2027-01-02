@@ -791,6 +791,7 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 return iface_write(cx.prog, at.heap(), cx.first_class, o, iface, member, v);
             }
             ExtOp::BytesRange { .. } => return byte_range(at.pc, at.fp, at.cx, idx),
+            ExtOp::ArrayFind { .. } => return array_find(at.pc, at.fp, at.cx, idx),
             _ => return false,
         }
     }
@@ -819,6 +820,34 @@ unsafe fn byte_range(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u
         };
         done.is_ok()
     }
+}
+
+/// [`extended`] for a search in an array (apart from it as `byte_range` is).
+#[inline(never)]
+unsafe fn array_find(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32) -> bool {
+    let table = &TABLE;
+    let at = At { pc, fp, cx, table };
+    // SAFETY: as for `At`; the checker gives the operands their types.
+    unsafe {
+        let func = at.cx().func;
+        let ExtOp::ArrayFind { d, op, args, .. } = *func.ext.get_unchecked(idx as usize) else {
+            return false;
+        };
+        let pool = func.arg_pool.as_ptr().add(args as usize);
+        let v = |i| at.get(*pool.add(i));
+        let (heap, array, from) = (at.heap(), v(0), f64::from_bits(v(2)));
+        let found = match op {
+            Intrinsic::ArrayFindNumber => {
+                heap.array_find_number(array, f64::from_bits(v(1)), from, v(3) & 1 == 1)
+            }
+            Intrinsic::ArrayFind => heap.array_find(array, v(1), from),
+            _ => heap.array_find_boolean(array, v(1) & 1 == 1, from),
+        };
+        if d != NO_REG {
+            at.set(d, found as u32 as Raw);
+        }
+    }
+    true
 }
 
 /// Whether `v` is `undefined` (`test` 0), `null` (1) or either.

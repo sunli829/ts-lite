@@ -8,6 +8,7 @@ mod array_types;
 pub mod bytes;
 mod clock;
 mod intl;
+mod iso_date;
 mod keyed;
 pub mod native;
 pub mod num;
@@ -342,6 +343,7 @@ impl std::error::Error for RuntimeError {}
 mod regex;
 mod strfns;
 pub mod string;
+mod uri;
 pub use clock::Clock;
 pub use intl::Intl;
 pub use strfns::{parse_int_raw, Console};

@@ -41,9 +41,18 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     let instances = Lists::new(mir::instances(&prog.classes));
     for batch in prog.funcs.chunks(REGALLOC_BATCH) {
         let allocs = crate::diagnostics::timing::part("bytecode: regalloc", || {
-            mir::par::map(batch, |_, f| crate::bytecode::regalloc::allocate(f))
+            mir::par::map(batch, |_, f| {
+                let own = mir::asks_interpreted(f).then(|| {
+                    let mut f = Box::new(f.clone());
+                    mir::settle_interpreted(&mut f, true);
+                    f
+                });
+                let alloc = crate::bytecode::regalloc::allocate(own.as_deref().unwrap_or(f));
+                (own, alloc)
+            })
         });
-        for (f, alloc) in batch.iter().zip(allocs) {
+        for (f, (own, alloc)) in batch.iter().zip(allocs) {
+            let f = own.as_deref().unwrap_or(f);
             let (func, info) = gen_function(f, alloc, &instances, &mut consts)?;
             funcs.push(func);
             infos.push(info);
@@ -833,6 +842,9 @@ impl Emitter<'_> {
                 let inst = match op {
                     I::BytesCopy | I::BytesRepeat | I::BytesGrow => {
                         ExtOp::BytesRange { d, op, args, n }
+                    }
+                    I::ArrayFind | I::ArrayFindNumber | I::ArrayFindBoolean => {
+                        ExtOp::ArrayFind { d, op, args, n }
                     }
                     _ => ExtOp::Intrinsic { d, op, args, n },
                 };

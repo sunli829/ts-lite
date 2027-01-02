@@ -1,0 +1,10 @@
+number true false false
+number true false false
+true cat speaks 3
+true dog speaks 3
+boolean yes
+array yes
+object yes
+null no
+undefined no
+function 2 yes

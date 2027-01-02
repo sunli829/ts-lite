@@ -549,6 +549,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let are = c.nonzero(are);
             c.set(*d, are);
         }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::Interpreted,
+            ..
+        } => {
+            // (In the rest of a function, entered at a loop.)
+            let no = c.b.ins().iconst(types::I8, 0);
+            c.set(*d, no);
+        }
         Inst::Intrinsic { dst, op, args } if is_bytes_op(*op) => {
             c.bytes_op(ctx, *op, args, *dst);
         }

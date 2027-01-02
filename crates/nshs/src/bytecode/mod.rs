@@ -1100,6 +1100,14 @@ pub enum ExtOp {
         args: u32,
         n: u8,
     },
+    /// As `Intrinsic`, for `ArrayFind`, `ArrayFindNumber` and
+    /// `ArrayFindBoolean`, which `interp::fast` does itself.
+    ArrayFind {
+        d: Reg,
+        op: Intrinsic,
+        args: u32,
+        n: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

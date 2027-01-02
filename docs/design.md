@@ -1976,6 +1976,49 @@ argument pool, after the class tested first, which most objects are of. Native c
 that extend one tested are in the table too, and the first test that an object passes counts, as in the chain. The blocks
 in the middle of a chain get no code. The MIR stays as it is, so its passes need not know.
 
+### 11.22 Searches, sorting and conversions in the runtime (2027-01-02)
+
+A comparison of about 85 built-ins with QuickJS, without native code, found prelude loops that took 2 to 27 times as
+long. These are single operations of the runtime now:
+
+- `indexOf` and `includes` of an array (`ArrayFind`, and `ArrayFindNumber` and `ArrayFindBoolean`, which need no box),
+  the index to start at included. Only the interpreter does this, see below. It calls them where it runs its fast
+  instructions (`interp/fast.rs`), or an array of three elements would take longer with them than with a loop.
+- `sort()` of strings without a comparator (`ArraySortText`).
+- `indexOf` in strings of UTF-16 units looks for the first unit in blocks of 32, which compiles to vector instructions.
+  It does so only where the unit at hand is another one: text that repeats the first unit took longer with a search for
+  each place.
+- `encodeURI`, `decodeURI` and the `Component` ones (`runtime/uri.rs`).
+- `Date.parse` and `new Date(text)` of the ISO format, in place of `__parseDate` (`runtime/iso_date.rs`). `__parseText`
+  reads the rest.
+- Spreading an `any` array, and `for...of` over one (`ArrayAppendAny`, `ArrayAtAny`).
+
+Each tells the prelude when it cannot do the job (-2, false, `undefined`, NaN), and the loop that was there before does
+it. What they cannot do must not take longer than before either: each was measured with short, empty, mixed and
+unsuitable input too.
+
+Native code compares an element in about 18 instructions and calls the runtime in 300 to 480, and the test whether to
+call took 30 to 50 more of each `[1, 2, 3].indexOf(3)`. So `indexOf` and `includes` have two bodies, and
+`if (__interpreted())` chooses. It is no test at run time: `mir::settle_interpreted` puts the answer in when bytecode or
+native code is made of a function, and drops the other body. Blocks keep their numbers, because the interpreter names
+the loop at which native code goes on by its block. Such a rest of a function (`mir::osr`) is made of both bodies, as
+the loop may be one of the interpreter's.
+
+The interpreter's body has no loop that would make `indexOf` hot before its callers. A function that only fills in
+arguments left out, as `indexOf<number>#2` for `indexOf(x)`, is therefore made with the one it calls
+(`forwards_to` in `jit/mod.rs`). Otherwise it is made first, and each call looks the other one up, about 8 instructions.
+
+What a method of arrays is made of costs every program run from its source: an instance is checked for each type of
+elements, also for the calls in the prelude's own functions. Three instances of `includes` and `indexOf` were checked
+for `console.log(1)`, for calls it never makes. Functions that every program has use `__named` or a loop instead.
+
+Instruction counts of the interpreter have to be compared with `codegen-units=1`. With the default of 16, adding these
+operations made programs that use none of them take 0.9% (reads of `any`) and 1.5% (`replace`) more, because `cast` and
+`substitute` were inlined differently; with one unit, which applications are built with, neither changes.
+
+Still slow without native code: `bigint` (decimal digits in the prelude), iterators of `Map` and `Set`, `Date`
+parts.
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |

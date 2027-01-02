@@ -1123,6 +1123,13 @@ pub enum Intrinsic {
     PerfNow,
     /// How far local time is ahead of UTC at a time, in milliseconds.
     DateLocalOffset,
+    /// `DateIso(text)`: the time of a date in the format of ISO, NaN for
+    /// other text.
+    DateIso,
+    /// `UriEncode(text, component)`, `UriDecode(text, component)`: with
+    /// characters as `%XX` escapes, and back; `undefined` when malformed.
+    UriEncode,
+    UriDecode,
     /// What the embedding program's `Intl` answers (see
     /// `crate::runtime::Intl`).
     Intl,
@@ -1152,6 +1159,30 @@ pub enum Intrinsic {
     /// Appends the elements `from..end` of another array:
     /// `ArrayAppend(array, other, from, end)`; false as `ArrayMove`.
     ArrayAppend,
+    /// Appends the elements of a value that is an array to an `any[]`:
+    /// `ArrayAppendAny(array, value)`; false (nothing done) when it is none
+    /// or its elements are not stored as references.
+    ArrayAppendAny,
+    /// Of a value that is an array, its length and its element at an index as
+    /// an `any` value (`undefined` past the end): `ArrayLenAny(value)`,
+    /// `ArrayAtAny(value, index)`.
+    ArrayLenAny,
+    ArrayAtAny,
+    /// Sorts an array of strings by their code units: `ArraySortText(array)`;
+    /// false (nothing done) when it has other elements.
+    ArraySortText,
+    /// The first index from `from` on (from the end if negative) of an
+    /// element that is `value`, or -1: `ArrayFind(array, value, from)`. -2
+    /// when they have to be compared one by one, as for a number or a boolean
+    /// in a box. `ArrayFindNumber(array, value, from, nan)` and
+    /// `ArrayFindBoolean(array, value, from)` are for those, without one;
+    /// `nan`: NaN is found.
+    ArrayFind,
+    ArrayFindNumber,
+    ArrayFindBoolean,
+    /// Whether the interpreter runs this: `Interpreted()`. Known when code is
+    /// made ([`crate::mir::settle_interpreted`]).
+    Interpreted,
     /// The elements' strings joined: `ArrayJoined(array, separator)`;
     /// `undefined` when code of the program may have to make them.
     ArrayJoined,
@@ -1260,7 +1291,10 @@ impl Intrinsic {
                 | RegexNames
                 | RegexReplace
                 | ArrayExtra
+                | ArrayAtAny
                 | ArrayJoined
+                | UriEncode
+                | UriDecode
                 | ArraySetExtra
                 | WeakRefNew
                 | WeakRefDeref
@@ -1271,7 +1305,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 102] = {
+    pub const ALL: [Intrinsic; 113] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1334,6 +1368,9 @@ impl Intrinsic {
             DateNow,
             PerfNow,
             DateLocalOffset,
+            DateIso,
+            UriEncode,
+            UriDecode,
             Intl,
             Inspect,
             RegexCompile,
@@ -1345,6 +1382,14 @@ impl Intrinsic {
             ArrayVacate,
             ArrayMove,
             ArrayAppend,
+            ArrayAppendAny,
+            ArrayLenAny,
+            ArrayAtAny,
+            ArraySortText,
+            ArrayFind,
+            ArrayFindNumber,
+            ArrayFindBoolean,
+            Interpreted,
             ArrayJoined,
             ArrayExtra,
             ArraySetExtra,

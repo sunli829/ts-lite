@@ -463,6 +463,18 @@ unsafe fn write(p: *mut u8, size: u8, v: Raw) {
     }
 }
 
+/// The index `from` names in an array of `len` elements: truncated, from the
+/// end if negative, within `0..=len`, 0 for NaN.
+fn index_from(from: f64, len: u32) -> u32 {
+    let from = from as i64;
+    let from = if from < 0 {
+        from.saturating_add(i64::from(len)).max(0)
+    } else {
+        from
+    };
+    from.min(i64::from(len)) as u32
+}
+
 impl Heap {
     /// Allocates an array of `len` zero elements.
     pub fn alloc_array(&mut self, layout: ElemLayout, len: u32) -> Raw {
@@ -733,6 +745,208 @@ impl Heap {
         }
     }
 
+    /// Appends the elements of `other` to an `any[]` (`ArrayAppendAny`);
+    /// false (nothing is done) unless it is an array of references, which are
+    /// the same as `any` values.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live `any[]` of this heap, `other` any live value.
+    pub unsafe fn array_append_any(&mut self, arr: Raw, other: Raw) -> Result<bool, RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let is_array = self.kind_of(other) == crate::runtime::ValueKind::Array;
+            if !is_array || layout_of(other) != ElemLayout::REFS {
+                return Ok(false);
+            }
+            self.array_append(arr, other, 0, array_len(other))
+        }
+    }
+
+    /// Whether `arr` has elements and all of them are strings.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_is_text(&self, arr: Raw) -> bool {
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length.
+        unsafe {
+            let len = array_len(arr) as usize;
+            len > 0 && layout_of(arr) == ElemLayout::REFS && {
+                let elems = std::slice::from_raw_parts(slot(arr, 0) as *const Raw, len);
+                (elems.iter()).all(|&x| self.kind_of(x) == crate::runtime::ValueKind::Str)
+            }
+        }
+    }
+
+    /// Sorts `arr`, an array of strings, by their code units
+    /// (`ArraySortText`).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap for which
+    /// [`Heap::array_is_text`] is true and whose elements may take each
+    /// other's places.
+    pub unsafe fn array_sort_text(&mut self, arr: Raw) {
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length. (The barrier: a large array is marked in pieces, and a
+        // string may have moved from a piece to come to one that is done.)
+        unsafe {
+            let len = array_len(arr) as usize;
+            let elems = std::slice::from_raw_parts_mut(slot(arr, 0) as *mut Raw, len);
+            elems.sort_by(|&a, &b| crate::runtime::str_cmp(a, b));
+            self.gc.write_barrier_all((*obj(arr)).buffer, elems);
+        }
+    }
+
+    /// The first index from `from` on (from the end if negative) of an
+    /// element of `arr` that is `value`, or -1 (`ArrayFind`). -2 when they
+    /// have to be compared one by one: for a number or a boolean there are
+    /// [`Heap::array_find_number`] and [`Heap::array_find_boolean`].
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap, `value` any live value.
+    pub unsafe fn array_find(&self, arr: Raw, value: Raw, from: f64) -> i32 {
+        use crate::runtime::{missing_value, str_eq, ValueKind as Kind};
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length.
+        unsafe {
+            let len = array_len(arr);
+            if len == 0 {
+                return -1;
+            }
+            let kind = self.kind_of(value);
+            let layout = layout_of(arr);
+            let from = index_from(from, len);
+            let len = (len - from) as usize;
+            let found = if layout == ElemLayout::REFS {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
+                let mut elems = elems.iter();
+                match kind {
+                    Kind::Str => elems.position(|&x| {
+                        x == value || self.kind_of(x) == Kind::Str && str_eq(x, value)
+                    }),
+                    Kind::Object(t) if self.is_closure_type(t) => elems.position(|&x| {
+                        x == value
+                            || matches!(self.kind_of(x), Kind::Object(t) if self.is_closure_type(t))
+                                && self.same_function(x, value)
+                    }),
+                    Kind::Object(t) => elems.position(|&x| {
+                        x == value || self.kind_of(x) == kind && self.same_bigint(t, x, value)
+                    }),
+                    Kind::Undefined | Kind::Null | Kind::Array => elems.position(|&x| x == value),
+                    Kind::Prim(_) => return -2,
+                }
+            } else {
+                // (`undefined` and `null` are values of the elements' slots.)
+                let raw = match kind {
+                    Kind::Undefined => missing_value(layout.prim, false),
+                    Kind::Null => missing_value(layout.prim, true),
+                    _ => None,
+                };
+                let elems = slot(arr, from);
+                match (raw, layout.size) {
+                    (Some(raw), 1) => {
+                        let elems = std::slice::from_raw_parts(elems as *const u8, len);
+                        elems.iter().position(|&x| x == raw as u8)
+                    }
+                    (Some(raw), 8) => {
+                        let elems = std::slice::from_raw_parts(elems as *const u64, len);
+                        elems.iter().position(|&x| x == raw)
+                    }
+                    _ => return -2,
+                }
+            };
+            found.map_or(-1, |i| (i + from as usize) as i32)
+        }
+    }
+
+    /// [`Heap::array_find`] of a number (`ArrayFindNumber`); NaN is found if
+    /// `nan` is set. -2 also when one of them is of another kind of numbers.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_find_number(&self, arr: Raw, value: f64, from: f64, nan: bool) -> i32 {
+        use crate::runtime::{prim_missing, ValueKind, PRIM_BOOL, PRIM_F64};
+        let is_nan = |x: f64| x.is_nan() && prim_missing(PRIM_F64, x.to_bits()).is_none();
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length, and a box has its value at 8.
+        unsafe {
+            let len = array_len(arr);
+            if len == 0 {
+                return -1;
+            }
+            let nan = nan && is_nan(value);
+            let layout = layout_of(arr);
+            let from = index_from(from, len);
+            let len = (len - from) as usize;
+            let found = if layout == ElemLayout::REFS {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
+                let mut other = false;
+                let found = elems.iter().position(|&x| match self.kind_of(x) {
+                    ValueKind::Prim(PRIM_F64) => {
+                        let x = *((x as *const u8).add(8) as *const f64);
+                        x == value || nan && is_nan(x)
+                    }
+                    ValueKind::Prim(kind) => {
+                        other = kind != PRIM_BOOL;
+                        other
+                    }
+                    _ => false,
+                });
+                if other {
+                    return -2;
+                }
+                found
+            } else if layout.prim == PRIM_F64 {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const f64, len);
+                if nan {
+                    elems.iter().position(|&x| is_nan(x))
+                } else {
+                    elems.iter().position(|&x| x == value)
+                }
+            } else {
+                return -2;
+            };
+            found.map_or(-1, |i| (i + from as usize) as i32)
+        }
+    }
+
+    /// [`Heap::array_find`] of a boolean (`ArrayFindBoolean`).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_find_boolean(&self, arr: Raw, value: bool, from: f64) -> i32 {
+        use crate::runtime::{ValueKind, PRIM_BOOL};
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length, and a box has its value at 8.
+        unsafe {
+            let layout = layout_of(arr);
+            let from = index_from(from, array_len(arr));
+            let len = (array_len(arr) - from) as usize;
+            if len == 0 {
+                return -1;
+            }
+            let found = if layout == ElemLayout::REFS {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
+                elems.iter().position(|&x| {
+                    self.kind_of(x) == ValueKind::Prim(PRIM_BOOL)
+                        && *(x as *const u8).add(8) == u8::from(value)
+                })
+            } else if layout.prim == PRIM_BOOL {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const u8, len);
+                elems.iter().position(|&x| x == u8::from(value))
+            } else {
+                return -2;
+            };
+            found.map_or(-1, |i| (i + from as usize) as i32)
+        }
+    }
+
     /// Appends `count` zeros to a `u8[]` (`BytesGrow`).
     ///
     /// # Safety
@@ -941,6 +1155,46 @@ mod tests {
             assert_eq!(array_get(arr, -1), None);
             assert_eq!(array_pop(arr), Some(49));
             assert_eq!(array_len(arr), 101);
+        }
+    }
+
+    #[test]
+    fn strings_sorted_while_their_array_is_marked_stay_alive() {
+        let mut heap = Heap::new(GcConfig {
+            gc_percent: 100,
+            min_heap: 64 << 20,
+            start_heap: 0,
+            burst_heap: 0,
+            incremental: true,
+            memory_limit: 0,
+            verify: true,
+        });
+        // (More elements than one step marks.)
+        let n = 100_000;
+        let arr = heap.alloc_array(ElemLayout::REFS, 0);
+        for i in (0..n).rev() {
+            let s = heap.alloc_str(format!("s{i:06}"));
+            // SAFETY: `arr` is alive.
+            unsafe { heap.array_push(arr, s) }.unwrap();
+        }
+        for _ in 0..2 {
+            heap.step(|m| unsafe { m.mark(arr) });
+            assert!(heap.is_marking());
+        }
+        // The strings at the end come to the beginning, which is marked.
+        // SAFETY: an array of strings.
+        unsafe { heap.array_sort_text(arr) };
+        while heap.is_marking() {
+            heap.step(|m| unsafe { m.mark(arr) });
+        }
+        // (New strings take the places of those that were freed.)
+        for _ in 0..n {
+            heap.alloc_str("garbage");
+        }
+        for i in 0..n {
+            // SAFETY: elements are reachable from `arr`.
+            let s = unsafe { crate::runtime::str_ref(array_get(arr, i).unwrap()) };
+            assert_eq!(s, format!("s{i:06}"));
         }
     }
 

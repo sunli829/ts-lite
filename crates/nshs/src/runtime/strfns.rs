@@ -919,6 +919,8 @@ impl Heap {
                 | I::ClassMethods
                 | I::ArrayMove
                 | I::ArrayAppend
+                | I::ArrayAtAny
+                | I::ArraySortText
                 | I::BytesCopy
                 | I::BytesRepeat
                 | I::BytesGrow
@@ -942,6 +944,45 @@ impl Heap {
                         self.array_reserve(a[0], cap as u32);
                     }
                     0
+                }
+                I::ArrayAppendAny => u64::from(self.array_append_any(a[0], a[1])?),
+                I::ArrayLenAny => u64::from(crate::runtime::array_len(a[0])),
+                I::ArrayFind => self.array_find(a[0], a[1], f(a[2])) as u32 as Raw,
+                I::ArrayFindNumber => {
+                    let (from, nan) = (f(a[2]), a[3] & 1 == 1);
+                    self.array_find_number(a[0], f(a[1]), from, nan) as u32 as Raw
+                }
+                I::ArrayFindBoolean => {
+                    self.array_find_boolean(a[0], a[1] & 1 == 1, f(a[2])) as u32 as Raw
+                }
+                // (Where it was not settled before.)
+                I::Interpreted => 1,
+                I::DateIso => {
+                    let text = self.units(a[0]);
+                    ret_f(self.parse_iso_date(text).unwrap_or(f64::NAN))
+                }
+                I::UriEncode => {
+                    let text = self.units(a[0]);
+                    let kept = crate::runtime::uri::kept(a[1] & 1 == 1);
+                    if crate::runtime::uri::is_encoded(&text, kept) {
+                        return Ok(a[0]);
+                    }
+                    match crate::runtime::uri::encode(&text, kept) {
+                        // (All ASCII.)
+                        Some(text) if text.len() > MAX_LENGTH => return Err(length_error()),
+                        Some(text) => self.alloc_str(text),
+                        None => UNDEFINED,
+                    }
+                }
+                I::UriDecode => {
+                    let text = self.units(a[0]);
+                    if !crate::runtime::uri::has_escapes(&text) {
+                        return Ok(a[0]);
+                    }
+                    match crate::runtime::uri::decode(&text, a[1] & 1 == 1) {
+                        Some(text) => self.alloc_units(text.units()),
+                        None => UNDEFINED,
+                    }
                 }
                 I::ArrayVacate => {
                     crate::runtime::array::array_vacate(a[0], f(a[1]) as u32);

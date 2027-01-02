@@ -22,7 +22,7 @@
  * @module
  */
 
-import { now as __dateNow, localOffset as __localOffset } from "native:date";
+import { now as __dateNow, iso as __isoDate, localOffset as __localOffset } from "native:date";
 
 /** The UTC time of local time `t` (milliseconds as if local time were UTC). */
 function __fromLocal(t: number): number {
@@ -214,127 +214,6 @@ function __pad(n: number, width: number): string {
     s = "0" + s;
   }
   return s;
-}
-
-/** Reads `count` digits of `s` at `at`; -1 if they are not all digits. */
-function __digits(s: string, at: number, count: number): number {
-  if (at + count > s.length) {
-    return -1;
-  }
-  let n = 0;
-  for (let i = at; i < at + count; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 48 || c > 57) {
-      return -1;
-    }
-    n = n * 10 + (c - 48);
-  }
-  return n;
-}
-
-/**
- * Parses the ISO format `Date.parse` accepts (`YYYY`, `YYYY-MM`,
- * `YYYY-MM-DD`, each optionally followed by `THH:mm`, `:ss`, `.sss` and
- * `Z` or `±HH:mm`; years may be `±YYYYYY`), or returns NaN.
- */
-function __parseDate(s: string): number {
-  let i = 0;
-  let year = 0;
-  const c0 = s.length > 0 ? s.charCodeAt(0) : 0;
-  if (c0 === 43 || c0 === 45) {
-    year = __digits(s, 1, 6);
-    if (year < 0 || (c0 === 45 && year === 0)) {
-      return NaN;
-    }
-    if (c0 === 45) {
-      year = -year;
-    }
-    i = 7;
-  } else {
-    year = __digits(s, 0, 4);
-    if (year < 0) {
-      return NaN;
-    }
-    i = 4;
-  }
-  let month = 1;
-  let day = 1;
-  if (i < s.length && s.charAt(i) === "-") {
-    month = __digits(s, i + 1, 2);
-    i += 3;
-    if (i < s.length && s.charAt(i) === "-") {
-      day = __digits(s, i + 1, 2);
-      i += 3;
-    }
-  }
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
-    return NaN;
-  }
-  let h = 0;
-  let min = 0;
-  let sec = 0;
-  let ms = 0;
-  const timed = i < s.length && (s.charAt(i) === "T" || s.charAt(i) === " ");
-  if (timed) {
-    h = __digits(s, i + 1, 2);
-    if (h < 0 || s.charAt(i + 3) !== ":") {
-      return NaN;
-    }
-    min = __digits(s, i + 4, 2);
-    i += 6;
-    if (i < s.length && s.charAt(i) === ":") {
-      sec = __digits(s, i + 1, 2);
-      i += 3;
-      if (i < s.length && s.charAt(i) === ".") {
-        i++;
-        let scale = 100;
-        const from = i;
-        while (i < s.length && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) {
-          ms += (s.charCodeAt(i) - 48) * scale;
-          scale /= 10;
-          i++;
-        }
-        ms = Math.floor(ms);
-        if (i === from) {
-          return NaN;
-        }
-      }
-    }
-    if (min < 0 || sec < 0 || h > 24 || min > 59 || sec > 59 || (h === 24 && min + sec + ms > 0)) {
-      return NaN;
-    }
-  }
-  let offset = 0;
-  // (A date with a time and no zone is local time.)
-  let local = timed;
-  if (i < s.length) {
-    const c = s.charAt(i);
-    local = local && c !== "Z" && c !== "+" && c !== "-";
-    if (c === "Z") {
-      i++;
-    } else if (c === "+" || c === "-") {
-      const oh = __digits(s, i + 1, 2);
-      let om = __digits(s, i + 4, 2);
-      if (oh < 0) {
-        return NaN;
-      }
-      if (s.charAt(i + 3) !== ":") {
-        // (`+0200`.)
-        om = __digits(s, i + 3, 2);
-        i--;
-      }
-      if (om < 0) {
-        return NaN;
-      }
-      offset = (oh * 60 + om) * (c === "-" ? -1 : 1);
-      i += 6;
-    }
-  }
-  if (i !== s.length) {
-    return NaN;
-  }
-  const t = __makeTime(year, month - 1, day, h, min - offset, sec, ms);
-  return local ? __fromLocal(t) : t;
 }
 
 /**
@@ -587,7 +466,7 @@ class Date {
    * ```
    */
   static parse(s: string): number {
-    const t = __parseDate(s);
+    const t = __isoDate(s);
     return isNaN(t) ? __parseText(s) : t;
   }
   /**

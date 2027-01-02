@@ -35,6 +35,34 @@ declare module "native:array" {
    * False: they have to be pushed one by one (stored in another way).
    */
   export function append<T, U>(array: readonly T[], other: readonly U[], from: i32, end: i32): boolean;
+  /**
+   * Appends the elements of `value` to `array`. False: it is no array, or
+   * they have to be pushed one by one (stored in another way).
+   */
+  export function appendAny(array: any[], value: unknown): boolean;
+  /** The length of `value`, an array. */
+  export function lengthAny(value: unknown): i32;
+  /** Element `index` of `value`, an array (`undefined` past the end). */
+  export function atAny(value: unknown, index: i32): any;
+  /** Sorts strings by their code units. False: it has other elements. */
+  export function sortText<T>(array: T[]): boolean;
+  /**
+   * The first index from `from` on (from the end if negative) of an element
+   * that is `value`, or -1. -2: they have to be compared one by one.
+   */
+  export function find(array: unknown, value: unknown, from: number): i32;
+  /**
+   * `find` of a number (`NaN` is found if `nan` says so) or of a boolean,
+   * which need no box.
+   */
+  export function findNumber(array: unknown, value: number, from: number, nan: boolean): i32;
+  export function findBoolean(array: unknown, value: boolean, from: number): i32;
+  /**
+   * Whether the interpreter runs this, where a loop over elements takes many
+   * times as long as the runtime does. Known when code is made: as the
+   * condition of an `if`, it leaves one way only in each kind of code.
+   */
+  export function interpreted(): boolean;
   /** The elements' strings joined by `separator`; `undefined` when it takes
    * code of the program to make them. */
   export function joined<T>(array: readonly T[], separator: string): unknown;
@@ -42,9 +70,17 @@ declare module "native:array" {
 
 import {
   append as __arrayAppend,
+  appendAny as __arrayAppendAny,
+  atAny as __arrayAtAny,
+  find as __arrayFind,
+  findBoolean as __arrayFindBoolean,
+  findNumber as __arrayFindNumber,
+  interpreted as __interpreted,
   joined as __arrayJoined,
+  lengthAny as __arrayLengthAny,
   move as __arrayMove,
   reserve as __arrayReserve,
+  sortText as __arraySortText,
   vacate as __arrayVacate,
 } from "native:array";
 
@@ -67,6 +103,13 @@ function __arrayIndex(x: number, len: i32): i32 {
 function __arrayStringLess<T>(x: T, y: T): number {
   const a = "" + x;
   const b = "" + y;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** `__arrayStringLess`, for elements most of which are strings. */
+function __arrayTextLess<T>(x: T, y: T): number {
+  const a = typeof x === "string" ? x : "" + x;
+  const b = typeof y === "string" ? y : "" + y;
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -370,6 +413,15 @@ Array.prototype.every = function <T, R>(
 
 /** The first index of `searchElement` from `fromIndex` (`-1`: none). */
 Array.prototype.indexOf = function <T>(this: readonly T[], searchElement: T, fromIndex: number = 0): number {
+  if (__interpreted()) {
+    const at =
+      typeof searchElement === "number"
+        ? __arrayFindNumber(this, searchElement, fromIndex, false)
+        : typeof searchElement === "boolean"
+          ? __arrayFindBoolean(this, searchElement, fromIndex)
+          : __arrayFind(this, searchElement, fromIndex);
+    if (at > -2) return at;
+  }
   for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
     if (this[i] === searchElement) {
       return i;
@@ -400,6 +452,15 @@ Array.prototype.includes = function <T>(
   searchElement: T,
   fromIndex: number = 0,
 ): boolean {
+  if (__interpreted()) {
+    const at =
+      typeof searchElement === "number"
+        ? __arrayFindNumber(this, searchElement, fromIndex, true)
+        : typeof searchElement === "boolean"
+          ? __arrayFindBoolean(this, searchElement, fromIndex)
+          : __arrayFind(this, searchElement, fromIndex);
+    if (at > -2) return at >= 0;
+  }
   for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
     const y = this[i];
     if (y === searchElement || (y !== y && searchElement !== searchElement)) {
@@ -495,8 +556,12 @@ function __arrayMergeSort<T>(a: T[], compare: (x: T, y: T) => number): T[] {
   if (n < 2) {
     return a;
   }
-  let src: T[] = a.slice(0, n);
-  let dst: T[] = a.slice(0, n);
+  let src: T[] = [];
+  let dst: T[] = [];
+  if (!__arrayAppend(src, a, 0, n) || !__arrayAppend(dst, a, 0, n)) {
+    src = a.slice(0, n);
+    dst = a.slice(0, n);
+  }
   for (let width: i32 = 1; width < n; width *= 2) {
     for (let lo: i32 = 0; lo < n; lo += 2 * width) {
       const mid = lo + width < n ? lo + width : n;
@@ -545,6 +610,12 @@ function __arraySort<T>(this: T[], ...compareFn: (((a: T, b: T) => number) | und
     if (c !== undefined) {
       return __arrayMergeSort(this, c);
     }
+  }
+  if (this.length < 2) {
+    return this;
+  }
+  if (typeof this[0] === "string") {
+    return __arraySortText(this) ? this : __arrayMergeSort(this, __arrayTextLess);
   }
   return __arrayMergeSort(this, __arrayStringLess);
 }
