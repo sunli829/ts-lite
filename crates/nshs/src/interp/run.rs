@@ -1324,6 +1324,16 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         jmp_rel!(rel);
                     }
                 }
+                Op::JmpEqStr { a, b, rel } => {
+                    if unsafe { str_eq(r!(a), r!(b)) } {
+                        jmp_rel!(rel);
+                    }
+                }
+                Op::JmpNeStr { a, b, rel } => {
+                    if !unsafe { str_eq(r!(a), r!(b)) } {
+                        jmp_rel!(rel);
+                    }
+                }
                 Op::JmpLtF64 { a, b, rel } => {
                     if f64_!(a) < f64_!(b) {
                         jmp_rel!(rel);

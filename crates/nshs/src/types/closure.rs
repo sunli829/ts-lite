@@ -7,7 +7,7 @@
 //! into the closure when it is created. Which names are boxed is decided
 //! by a conservative syntactic analysis of the function body.
 
-use std::ops::Range;
+use std::{cell::OnceCell, ops::Range, rc::Rc};
 
 use crate::{
     diagnostics::{
@@ -17,7 +17,10 @@ use crate::{
         Diagnostic, Span,
     },
     hir::{self as hir, ExprKind, LocalId, Place, Ty},
-    syntax::ast,
+    syntax::{
+        ast,
+        visit::{self, VisitMut},
+    },
     types::{
         classval::short_class_name,
         destructure::name_expr,
@@ -71,6 +74,10 @@ pub(crate) struct Assigned {
     /// Where each name is assigned last, at the end of the loop for one in a
     /// loop: a function made after that sees the variable as it is then.
     last: HashMap<String, u32>,
+    /// The statements of the function, for `loops`.
+    body: Option<ast::Stmts>,
+    /// Its outermost loops, found when one is asked for.
+    loops: OnceCell<Rc<[Loop]>>,
 }
 
 impl Assigned {
@@ -79,14 +86,86 @@ impl Assigned {
     }
 
     fn after(&self, name: &str, position: u32) -> bool {
-        self.by_closure(name) || self.last.get(name).is_some_and(|&at| at > position)
+        self.by_closure(name)
+            || (self.last.get(name))
+                .is_some_and(|&at| at > position && self.last_around(name, position, at) > position)
     }
 
-    fn of(w: Walker) -> Self {
+    /// Where `name`, assigned last at `at`, is assigned last as a function
+    /// made at `position` sees it.
+    fn last_around(&self, name: &str, position: u32, at: u32) -> u32 {
+        let loops = self.loops.get_or_init(|| {
+            let mut loops = Vec::new();
+            outermost_loops(self.body.iter().flatten(), &mut loops);
+            loops.into()
+        });
+        // (They are in the order of the source.)
+        let around = loops.get(loops.partition_point(|l| l.span.end <= position));
+        let around = around.filter(|l| l.span.start <= position && at <= l.span.end);
+        around.map_or(at, |l| l.last.get(name).copied().unwrap_or(0))
+    }
+
+    /// What `w` has found in a function with the statements `body`.
+    fn of(w: Walker, body: Option<ast::Stmts>) -> Self {
         let last = w.last.into_iter();
         Self {
             by_closures: owned(w.nested_assigned),
             last: last.map(|(name, at)| (name.to_string(), at)).collect(),
+            body,
+            loops: OnceCell::new(),
+        }
+    }
+}
+
+/// A loop a function may be made in. A variable declared in it is a new one
+/// each time around, so the function may see what it was narrowed to though the
+/// loop assigns it.
+struct Loop {
+    span: Span,
+    /// As [`Assigned::last`], for the assignments in the loop: at the end of
+    /// the outermost loop the variable lives through.
+    last: HashMap<String, u32>,
+}
+
+/// Adds the outermost loops in `stmts` to `loops`.
+fn outermost_loops<'a>(stmts: impl IntoIterator<Item = &'a ast::Stmt>, loops: &mut Vec<Loop>) {
+    use ast::StmtKind as S;
+    for s in stmts {
+        match &s.kind {
+            S::While { .. }
+            | S::DoWhile { .. }
+            | S::For { .. }
+            | S::ForOf { .. }
+            | S::ForIn { .. } => {
+                let mut lives = Lives::default();
+                lives.visit_stmt(&mut s.clone());
+                loops.push(Loop {
+                    span: s.span,
+                    last: lives.last,
+                });
+            }
+            S::If { then, else_, .. } => {
+                outermost_loops([&**then].into_iter().chain(else_.as_deref()), loops);
+            }
+            S::Labeled { body, .. } => outermost_loops([&**body], loops),
+            S::Block(b) => outermost_loops(&b.stmts, loops),
+            S::Switch { cases, .. } => {
+                outermost_loops(
+                    cases.iter().flat_map(|c| c.body.iter()).collect::<Vec<_>>(),
+                    loops,
+                );
+            }
+            S::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                let catch = catch.as_ref().map(|c| &c.body);
+                for b in [Some(body), catch, finally.as_ref()].into_iter().flatten() {
+                    outermost_loops(&b.stmts, loops);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -104,10 +183,10 @@ fn still_narrowed(outer: &FnCtx, source: CaptureSource, name: &str, position: u3
 }
 
 /// The assignments in the function of `params` and `body`.
-pub(crate) fn closure_assigned(params: &[ast::Param], body: &[ast::Stmt]) -> Assigned {
+pub(crate) fn closure_assigned(params: &[ast::Param], body: &ast::Stmts) -> Assigned {
     let mut w = Walker::of_function(params);
     w.stmts(body);
-    Assigned::of(w)
+    Assigned::of(w, Some(body.clone()))
 }
 
 /// The variables that the function of `params` and `body` assigns.
@@ -120,7 +199,7 @@ pub(crate) fn assigned_names(params: &[ast::Param], body: &[ast::Stmt]) -> HashS
 /// [`closure_assigned`] of a module: its top-level statements `top` and its
 /// functions.
 pub(crate) fn closure_assigned_by<'a>(
-    top: &[ast::Stmt],
+    top: &ast::Stmts,
     functions: impl Iterator<Item = &'a ast::FnDecl>,
 ) -> Assigned {
     let mut w = Walker::default();
@@ -128,14 +207,14 @@ pub(crate) fn closure_assigned_by<'a>(
         w.function(&f.params, |w| w.stmts(&f.body.stmts));
     }
     w.stmts(top);
-    Assigned::of(w)
+    Assigned::of(w, Some(top.clone()))
 }
 
 /// [`closure_assigned`] of an expression body.
 pub(crate) fn closure_assigned_expr(params: &[ast::Param], e: &ast::Expr) -> Assigned {
     let mut w = Walker::of_function(params);
     w.expr(e);
-    Assigned::of(w)
+    Assigned::of(w, None)
 }
 
 pub(crate) fn boxed_names_expr(params: &[ast::Param], e: &ast::Expr) -> HashSet<String> {
@@ -538,6 +617,144 @@ impl<'a> Refs<'a> {
     }
 }
 
+/// Finds [`Loop::last`]. What nested functions assign is left out: it counts
+/// wherever it is (see [`Assigned::by_closure`]).
+#[derive(Default)]
+struct Lives {
+    last: HashMap<String, u32>,
+    /// The ends of the loops being walked, the outermost first.
+    loops: Vec<u32>,
+    /// How many of `loops` are around each variable declared in them.
+    around: HashMap<String, usize>,
+    /// Those declared, innermost last, with what `around` had before.
+    declared: Vec<(String, Option<usize>)>,
+}
+
+impl Lives {
+    fn declare(&mut self, name: &str, around: usize) {
+        let before = self.around.insert(name.to_string(), around);
+        self.declared.push((name.to_string(), before));
+    }
+
+    /// Declares the variables of `s`, where `inside` loops are around them.
+    fn declare_in(&mut self, s: &ast::Stmt, inside: usize) {
+        use ast::StmtKind as S;
+        let around = |kind: ast::LetKind| match kind {
+            ast::LetKind::Var => 0,
+            _ => inside,
+        };
+        match &s.kind {
+            S::Let { name, kind, .. } => self.declare(&name.name, around(*kind)),
+            S::LetPattern { pattern, kind, .. } => {
+                pattern.each_name(&mut |n| self.declare(&n.name, around(*kind)));
+            }
+            _ => {}
+        }
+    }
+
+    /// Forgets the variables declared after the first `n`.
+    fn forget(&mut self, n: usize) {
+        for (name, before) in self.declared.drain(n..).rev() {
+            match before {
+                Some(around) => self.around.insert(name, around),
+                None => self.around.remove(&name),
+            };
+        }
+    }
+
+    fn assigned_at(&mut self, name: &ast::Ident, position: u32) {
+        let around = self.around.get(&name.name).copied().unwrap_or(0);
+        let end = self.loops.get(around).copied().unwrap_or(0);
+        let last = self.last.entry(name.name.clone()).or_default();
+        *last = (*last).max(position).max(end);
+    }
+}
+
+impl VisitMut for Lives {
+    fn visit_fn(&mut self, _: &mut ast::FnDecl) {}
+
+    fn visit_lambda(&mut self, _: &mut ast::Lambda) {}
+
+    fn visit_block(&mut self, b: &mut ast::Block) {
+        let declared = self.declared.len();
+        visit::walk_block(self, b);
+        self.forget(declared);
+    }
+
+    fn visit_stmt(&mut self, s: &mut ast::Stmt) {
+        use ast::StmtKind as S;
+        let (declared, inside) = (self.declared.len(), self.loops.len());
+        let is_loop = matches!(
+            s.kind,
+            S::While { .. } | S::DoWhile { .. } | S::For { .. } | S::ForOf { .. } | S::ForIn { .. }
+        );
+        if is_loop {
+            self.loops.push(s.span.end);
+        }
+        match &s.kind {
+            S::Let { .. } | S::LetPattern { .. } => self.declare_in(s, inside),
+            S::ForOf { name, .. } | S::ForIn { name, .. } => {
+                self.declare(&name.name, self.loops.len());
+            }
+            _ => {}
+        }
+        match &mut s.kind {
+            S::Switch { disc, cases } => {
+                self.visit_expr(disc);
+                // (Those of each case are of all.)
+                for s in cases.iter().flat_map(|c| c.body.iter()) {
+                    self.declare_in(s, inside);
+                }
+                for c in cases {
+                    if let Some(t) = &mut c.test {
+                        self.visit_expr(t);
+                    }
+                    for s in &mut c.body {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            S::For {
+                init: Some(init),
+                cond,
+                update,
+                body,
+            } => {
+                // (Each has the value the last one was given.)
+                self.declare_in(init, inside);
+                visit::walk_stmt(self, init);
+                for e in cond.iter_mut().chain(update) {
+                    self.visit_expr(e);
+                }
+                self.visit_stmt(body);
+            }
+            _ => visit::walk_stmt(self, s),
+        }
+        if is_loop {
+            self.loops.pop();
+        }
+        if is_loop || matches!(s.kind, S::Switch { .. }) {
+            self.forget(declared);
+        }
+    }
+
+    fn visit_expr(&mut self, e: &mut ast::Expr) {
+        use ast::ExprKind as E;
+        match &e.kind {
+            E::Assign { target, .. } | E::Update { target, .. } => {
+                if let E::Ident(name) = &target.kind {
+                    self.assigned_at(name, target.span.end);
+                }
+            }
+            E::AssignPattern { pattern, .. } => {
+                pattern.each_name(&mut |name| self.assigned_at(name, name.span.end));
+            }
+            _ => {}
+        }
+        visit::walk_expr(self, e);
+    }
+}
+
 #[derive(Default)]
 struct Walker<'a> {
     depth: usize,
@@ -671,7 +888,7 @@ impl<'a> Walker<'a> {
         use ast::StmtKind as S;
         let is_loop = matches!(
             s.kind,
-            S::While { .. } | S::DoWhile { .. } | S::For { .. } | S::ForOf { .. }
+            S::While { .. } | S::DoWhile { .. } | S::For { .. } | S::ForOf { .. } | S::ForIn { .. }
         );
         let outer = self.loop_end;
         if is_loop {
@@ -2841,7 +3058,7 @@ struct ClosureSpec<'a> {
     /// (the caller's type without the `undefined` of an omitted argument).
     defaults: Vec<Option<Ty>>,
     ret: Option<Ty>,
-    stmts: &'a [ast::Stmt],
+    stmts: &'a ast::Stmts,
     expr: Option<&'a ast::Expr>,
     boxed: HashSet<String>,
     self_name: Option<(String, Option<Ty>)>,

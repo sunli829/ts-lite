@@ -134,6 +134,7 @@ pub(crate) fn function(
         roots,
         live_across: None,
         known_const: HashMap::default(),
+        literals: None,
         fresh_objs: HashSet::default(),
         cur_loc: func_loc,
         plain: mir::plain_bools(f),
@@ -574,7 +575,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         } => {
             let a = c.get(*lhs);
             let b = c.get(*rhs);
-            let r = compare(c, *op, *ty, a, b);
+            let r = compare(c, *op, *ty, (*lhs, a), (*rhs, b));
             c.set(*dst, r);
         }
         Inst::Convert { dst, op, src } => {

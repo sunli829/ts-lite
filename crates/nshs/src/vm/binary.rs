@@ -21,7 +21,7 @@ use crate::{
 /// Magic header of `.nshsc` precompiled binaries.
 pub const MAGIC: &[u8; 4] = b"NSHS";
 /// Current `.nshsc` binary format version.
-const FORMAT_VERSION: u32 = 31;
+const FORMAT_VERSION: u32 = 32;
 // Bit 0 was the removed `compressed-ptrs` mode; it is rejected as unknown.
 const FLAG_HAS_MIR: u32 = 1 << 1;
 const KNOWN_FLAGS: u32 = FLAG_HAS_MIR;

@@ -520,6 +520,7 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 **当前实现（M1.5）**，与上面设计的差异：
 
 - 单态化在**类型检查阶段**进行：每组不同的类型实参生成一个实例（函数、类、接口、类型别名各自缓存），实例的声明在类型参数绑定到实参的环境中重新检查，因此 HIR 中不存在类型参数，后续阶段无需任何改动。同一问题在多个实例中报出的诊断会去重。
+- A type's display name is limited to 512 UTF-8 bytes and 16 levels of nesting. Formatting stops at the limit and writes `...`. The arguments of a generic instance share the byte limit when the checker builds its name. The checker still identifies each instance by its declaration and its type arguments.
 - 尚未按表示去重：每个实例生成独立的代码（M5 优化）。
 - **泛型函数体只在被实例化时检查**：从未被调用的泛型函数中的错误不会报告。另外，函数体按具体类型检查，因此比 TS 宽松——对 `T` 的操作只要对实际类型合法即可，不要求约束允许；约束 `T extends X` 在实例化时检查（类型实参必须可赋给约束）。
 - 类型实参可以显式写出，也可以从参数推断：先检查非 lambda 参数并与参数类型做结构匹配，再用已推断出的类型检查 lambda 参数（因此 `map(xs, (x) => ...)` 可以从 lambda 的返回值推断 `U`）。`new C(...)` 从构造函数参数推断。推断不出时报错，要求显式写出。
@@ -791,7 +792,7 @@ MIR（类型化，非 SSA，已完成单态化与优化）
 
 - **寄存器式**字节码（而非栈式）：指令数少约 40%，更适合类型化代码。
 - **类型特化指令**：没有通用 `ADD`，只有 `ADD_I32`、`ADD_F64`、`CONCAT_STR`……解释器无需检查类型 tag。
-- 指令格式：定长 32 位（opcode 8 位 + 3×8 位寄存器）为主，宽操作数用扩展前缀。**当前实现**：指令为严格定长 **8 字节**的 `enum Op`（编译期断言 `size_of::<Op>() == 8`，较原先 20 字节压缩 2.5 倍，每条 64 字节 L1 缓存行可容纳 8 条指令），低频多操作数指令外置到 `Function::ext: Vec<ExtOp>` 经 `Op::Ext { idx }` 分派；配合线性扫描寄存器分配（含复制合并与 GC 引用类隔离）、按元素宽度特化的无界检查数组指令（`ArrGet{U8,I32,F64,Ref}Fast` / `ArrSet*Fast`）、热点超级指令（`AddI32Imm`、`Jmp{Lt,Le,Ge,Gt}I32Imm`、16 位相对偏移比较跳转以及 `Inc{Lt,Le}JmpI32{,Imm}` 单指令循环回边）、无边界检查的寄存器与字节码热循环索引以及冷路径（`run_safepoint` / `invoke_native_slow`）`#[inline(never)]` 外提。纯解释器在全部计算基准上提速 **1.45×~1.71×**（几何平均约 **1.53×**），在 15 项基准中的 14 项超越 Python 3.14（最高快 8.8×），在 iOS 等无 JIT 环境下亦具备实用性能。
+- 指令格式：定长 32 位（opcode 8 位 + 3×8 位寄存器）为主，宽操作数用扩展前缀。**当前实现**：指令为严格定长 **8 字节**的 `enum Op`（编译期断言 `size_of::<Op>() == 8`，较原先 20 字节压缩 2.5 倍，每条 64 字节 L1 缓存行可容纳 8 条指令），低频多操作数指令外置到 `Function::ext: Vec<ExtOp>` 经 `Op::Ext { idx }` 分派；配合线性扫描寄存器分配（含复制合并与 GC 引用类隔离）、按元素宽度特化的无界检查数组指令（`ArrGet{U8,I32,F64,Ref}Fast` / `ArrSet*Fast`）、热点超级指令（`AddI32Imm`、`Jmp{Lt,Le,Ge,Gt}I32Imm`、`Jmp{Eq,Ne}Str`、16 位相对偏移比较跳转以及 `Inc{Lt,Le}JmpI32{,Imm}` 单指令循环回边）、无边界检查的寄存器与字节码热循环索引以及冷路径（`run_safepoint` / `invoke_native_slow`）`#[inline(never)]` 外提。纯解释器在全部计算基准上提速 **1.45×~1.71×**（几何平均约 **1.53×**），在 15 项基准中的 14 项超越 Python 3.14（最高快 8.8×），在 iOS 等无 JIT 环境下亦具备实用性能。
 - 超级指令（superinstruction）：`LOAD_FIELD + ADD`、`CMP + JUMP_IF` 等常见组合合并。
 - 分派方式：
   - 默认 `loop { match op { ... } }`，依赖 rustc 生成跳转表；

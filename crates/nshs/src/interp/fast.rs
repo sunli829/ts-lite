@@ -30,7 +30,7 @@ use crate::{
         array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
         array_get_unchecked, array_len, array_set, array_set_u32_unchecked,
         array_set_u64_unchecked, array_set_u8_unchecked, aux_of, is_nullish, native::NativeCode,
-        num, read_ref_field, str_eq, str_len, type_id_of, write_ref_field, ElemLayout, GcTypeId,
+        num, read_ref_field, same_str, str_len, type_id_of, write_ref_field, ElemLayout, GcTypeId,
         Heap, Raw,
     },
 };
@@ -459,9 +459,9 @@ handlers! { at;
     LeF64 { d, a, b } => at.set(d, (at.f64(a) <= at.f64(b)) as Raw);
     EqStr { d, a, b } => {
         let (a, b) = (at.get(a), at.get(b));
-        at.set(d, (a == b || str_eq(a, b)) as Raw)
+        at.set(d, same_str(a, b) as Raw)
     };
-    NeStr { d, a, b } => at.set(d, !str_eq(at.get(a), at.get(b)) as Raw);
+    NeStr { d, a, b } => at.set(d, !same_str(at.get(a), at.get(b)) as Raw);
     ValueEq { d, a, b, equal } => {
         at.set(d, (value_eq(at.heap(), at.get(a), at.get(b)) == equal) as Raw)
     };
@@ -650,6 +650,8 @@ handlers! { at;
     JmpGtI32 { a, b, rel } => branch!(at, rel, at.i32(a) > at.i32(b));
     JmpEqI32 { a, b, rel } => branch!(at, rel, at.i32(a) == at.i32(b));
     JmpNeI32 { a, b, rel } => branch!(at, rel, at.i32(a) != at.i32(b));
+    JmpEqStr { a, b, rel } => branch!(at, rel, same_str(at.get(a), at.get(b)));
+    JmpNeStr { a, b, rel } => branch!(at, rel, !same_str(at.get(a), at.get(b)));
     JmpLtF64 { a, b, rel } => branch!(at, rel, at.f64(a) < at.f64(b));
     JmpNotLtF64 { a, b, rel } => {
         let less = at.f64(a) < at.f64(b);

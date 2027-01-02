@@ -976,12 +976,60 @@ pub unsafe fn str_eq(a: Raw, b: Raw) -> bool {
         if la != str_len(b) {
             return false;
         }
-        if type_of(a) == STR_ONE_TY && type_of(b) == STR_ONE_TY {
-            let sa = std::slice::from_raw_parts((a as *const u8).add(HDR), la);
-            let sb = std::slice::from_raw_parts((b as *const u8).add(HDR), la);
+        same_units(a, b, la)
+    }
+}
+
+/// Whether two strings of `len` units each have the same ones.
+///
+/// # Safety
+///
+/// Both must be live strings of that length, neither `null` nor `undefined`.
+unsafe fn same_units(a: Raw, b: Raw, len: usize) -> bool {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let ty = |s: Raw| (*(s as *const crate::gc::ObjHeader)).type_id;
+        if ty(a) == STR_ONE_TY && ty(b) == STR_ONE_TY {
+            let sa = std::slice::from_raw_parts((a as *const u8).add(HDR), len);
+            let sb = std::slice::from_raw_parts((b as *const u8).add(HDR), len);
             return sa == sb;
         }
         with_both(a, b, |x, y| x.eq_units(&y))
+    }
+}
+
+/// [`str_eq`], deciding most strings where it is called: those that are the
+/// same object, are missing, or differ in length or in their first unit.
+///
+/// # Safety
+///
+/// As for [`str_eq`].
+#[inline(always)]
+pub unsafe fn same_str(a: Raw, b: Raw) -> bool {
+    // SAFETY: guaranteed by the caller; neither is `null` or `undefined`
+    // where the headers are read.
+    unsafe {
+        if a == b {
+            return true;
+        }
+        if crate::runtime::is_nullish(a) || crate::runtime::is_nullish(b) {
+            return false;
+        }
+        let (x, y) = (
+            &*(a as *const crate::gc::ObjHeader),
+            &*(b as *const crate::gc::ObjHeader),
+        );
+        if x.aux != y.aux {
+            return false;
+        }
+        // (One-byte strings of one unit are always the shared ones.)
+        if x.type_id == STR_ONE_TY && y.type_id == STR_ONE_TY {
+            let first = |s: Raw| *(s as *const u8).add(HDR);
+            if x.aux <= 1 || first(a) != first(b) {
+                return false;
+            }
+        }
+        same_units(a, b, x.aux as usize)
     }
 }
 

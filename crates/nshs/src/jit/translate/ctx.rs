@@ -20,7 +20,7 @@ use crate::{
     diagnostics::map::{HashMap, HashSet},
     jit::{clif_ty, sig_code, Callable, Helpers},
     mir,
-    mir::{class_tests::ClassTests, Const, ElemKind, MTy, PrimKind, TypeTest},
+    mir::{class_tests::ClassTests, Const, ElemKind, Inst, MTy, PrimKind, TypeTest},
     runtime::{
         native::{ctx_offset, Helper},
         string, NULL,
@@ -49,6 +49,8 @@ pub(super) struct Ctx<'a, 'b> {
     pub(super) live_across: Option<crate::mir::live::VarSet>,
     /// Per-block known constants (cleared at every block boundary).
     pub(super) known_const: HashMap<mir::Var, Const>,
+    /// The variables that are always one string literal, once asked for.
+    pub(super) literals: Option<HashMap<mir::Var, mir::StrId>>,
     /// Variables holding a freshly allocated `NewObject` with no intervening
     /// safepoint in the current block (guaranteed non-black; write barriers
     /// on stores into them can be skipped).
@@ -1017,10 +1019,77 @@ impl Ctx<'_, '_> {
         (buf, self.b.ins().iadd(buf, off))
     }
 
+    /// The length of the string literal (an ASCII one) that `v` always is.
+    pub(crate) fn literal_len(&mut self, v: mir::Var) -> Option<u32> {
+        if !self.f.is_non_null(v) {
+            return None;
+        }
+        let f = self.f;
+        let literals = self.literals.get_or_insert_with(|| {
+            let defs = mir::def_counts(f);
+            let insts = f.blocks.iter().flat_map(|b| &b.insts);
+            insts
+                .filter_map(|i| match *i {
+                    Inst::Const {
+                        dst,
+                        value: Const::Str(s),
+                    } => (defs[dst.0 as usize] == 1).then_some((dst, s)),
+                    _ => None,
+                })
+                .collect()
+        });
+        self.h.prog.literal_len(*literals.get(&v)?)
+    }
+
+    /// `a === b` (an `I8`) where `b` is an ASCII string literal of `len`
+    /// units: [`Self::str_equal`] with what is known of it left out.
+    /// `missing`: whether `a` may be `null` or `undefined`.
+    pub(crate) fn is_literal(&mut self, a: Value, b: Value, len: u32, missing: bool) -> Value {
+        let same = self.b.ins().icmp(IntCC::Equal, a, b);
+        // (Strings of at most one unit up to `0xFF` are the shared ones.)
+        if len <= 1 {
+            return same;
+        }
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I8);
+        let yes = self.b.ins().iconst(types::I8, 1);
+        let no = self.b.ins().iconst(types::I8, 0);
+        let object = self.b.create_block();
+        let slow = self.b.create_block();
+        self.b
+            .ins()
+            .brif(same, join, &[BlockArg::Value(yes)], object, NO_ARGS);
+
+        self.b.switch_to_block(object);
+        if missing {
+            let nullish = self.is_nullish(a);
+            let length = self.b.create_block();
+            self.b
+                .ins()
+                .brif(nullish, join, &[BlockArg::Value(no)], length, NO_ARGS);
+            self.b.switch_to_block(length);
+        }
+        let la = self.b.ins().load(types::I32, mem(), a, AUX);
+        let differ = self.b.ins().icmp_imm_s(IntCC::NotEqual, la, len as i64);
+        self.b
+            .ins()
+            .brif(differ, join, &[BlockArg::Value(no)], slow, NO_ARGS);
+
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let ord = self.rt1(Helper::StrCmp, &[a, b]);
+        let eq = self.b.ins().icmp_imm_s(IntCC::Equal, ord, 0);
+        self.b.ins().jump(join, &[BlockArg::Value(eq)]);
+
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+
     /// `a === b` on strings (an `I8`): decided inline when they are the
     /// same object, differ in length, or are both one-byte strings of one
     /// unit (which are always the shared ones); otherwise by the runtime.
-    pub(crate) fn str_equal(&mut self, a: Value, b: Value) -> Value {
+    /// `missing`: whether `a` and `b` may be `null` or `undefined`.
+    pub(crate) fn str_equal(&mut self, a: Value, b: Value, missing: (bool, bool)) -> Value {
         let join = self.b.create_block();
         self.b.append_block_param(join, types::I8);
         let yes = self.b.ins().iconst(types::I8, 1);
@@ -1036,13 +1105,20 @@ impl Ctx<'_, '_> {
 
         // (`null` or `undefined` equals only itself.)
         self.b.switch_to_block(lengths);
-        let lo = self.b.ins().umin(a, b);
-        let nullish = self.is_nullish(lo);
-        let lengths = self.b.create_block();
-        self.b
-            .ins()
-            .brif(nullish, join, &[BlockArg::Value(no)], lengths, NO_ARGS);
-        self.b.switch_to_block(lengths);
+        let lo = match missing {
+            (true, true) => Some(self.b.ins().umin(a, b)),
+            (true, false) => Some(a),
+            (false, true) => Some(b),
+            (false, false) => None,
+        };
+        if let Some(lo) = lo {
+            let nullish = self.is_nullish(lo);
+            let lengths = self.b.create_block();
+            self.b
+                .ins()
+                .brif(nullish, join, &[BlockArg::Value(no)], lengths, NO_ARGS);
+            self.b.switch_to_block(lengths);
+        }
         let la = self.b.ins().load(types::I32, mem(), a, AUX);
         let lb = self.b.ins().load(types::I32, mem(), b, AUX);
         let differ = self.b.ins().icmp(IntCC::NotEqual, la, lb);

@@ -418,11 +418,11 @@ impl Lower<'_> {
                 self.emit(self.goto(next));
                 self.cur = next;
                 if let Some(u) = update {
-                    let u = self.expr(u);
+                    let u = self.expr(*u);
                     self.emit(Stmt::Expr(u));
                 }
                 if let Some(c) = post_cond {
-                    let c = self.expr(c);
+                    let c = self.expr(*c);
                     self.exit_unless(c, end);
                 }
                 self.emit(self.goto(head));
