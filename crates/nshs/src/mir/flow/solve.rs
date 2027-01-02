@@ -889,6 +889,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::ArraySortText
         | I::ArrayFind
         | I::ArrayFindNumber
+        | I::ArrayFindBoolean
         | I::Interpreted
         | I::DateIso
         | I::BigBinary

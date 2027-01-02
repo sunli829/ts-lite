@@ -39,7 +39,8 @@ unsafe fn elems_alike(heap: &Heap, prog: &Program, arr: Raw) -> bool {
     types.into_iter().all(|k| checks(k).by_index.is_empty())
 }
 
-/// The functions that need the program: `None` for the others.
+/// The functions that need the program, and those on ranges of bytes: `None`
+/// for the others.
 ///
 /// # Safety
 ///
@@ -153,6 +154,9 @@ pub(crate) unsafe fn program_intrinsic(
             Intrinsic::HashFill => {
                 super::hash_table::fill(heap, a[0], a[1], a[2] as u32);
                 Ok(0)
+            }
+            Intrinsic::BytesCopy | Intrinsic::BytesRepeat | Intrinsic::BytesGrow => {
+                crate::runtime::bytes::range_op(heap, op, a)
             }
             Intrinsic::ArrayMove => {
                 let [array, to, from, count] = [a[0], a[1], a[2], a[3]];

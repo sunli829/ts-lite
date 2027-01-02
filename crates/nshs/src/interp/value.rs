@@ -79,6 +79,17 @@ pub(crate) fn instance_of(
     k == class || prog.instances[class as usize].binary_search(&k).is_ok()
 }
 
+/// The number of the class of `obj`, if it is an instance of one (or a
+/// number past the classes).
+#[inline]
+pub(crate) fn class_number(obj: Raw, first_class: u32) -> Option<u32> {
+    if is_nullish(obj) {
+        return None;
+    }
+    // SAFETY: reference registers hold live objects.
+    unsafe { type_id_of(obj) }.checked_sub(first_class)
+}
+
 /// `===` on union values.
 ///
 /// # Safety

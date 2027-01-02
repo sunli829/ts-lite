@@ -5,7 +5,7 @@
 use crate::{
     gc::HEADER_SIZE,
     hir::Intrinsic,
-    runtime::{array::array_len, Raw, RuntimeError},
+    runtime::{array::array_len, Heap, Raw, RuntimeError},
 };
 
 /// The number of bytes `op` reads or writes.
@@ -105,6 +105,25 @@ pub unsafe fn bytes_op(op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
             }
         })
     }
+}
+
+/// The intrinsics on ranges of bytes.
+///
+/// # Safety
+///
+/// `a` must be the arguments of `op`, its arrays live `u8[]`s of `heap`.
+#[inline(never)]
+pub unsafe fn range_op(heap: &mut Heap, op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
+    let int = |i: usize| a[i] as u32 as i32;
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match op {
+            Intrinsic::BytesCopy => copy(a[0], a[2], [int(1), int(3), int(4)])?,
+            Intrinsic::BytesRepeat => repeat(a[0], [int(1), int(2), int(3)])?,
+            _ => heap.bytes_grow(a[0], int(1))?,
+        }
+    }
+    Ok(0)
 }
 
 /// Copies `count` bytes of the `u8[]` `source` from `from` on to `to` in

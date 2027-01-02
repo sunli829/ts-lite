@@ -17,6 +17,17 @@ import {
 import { callMethod0 as __callIterator, fieldNames as __fieldNames, getField as __field } from "reflect";
 
 /**
+ * Whether `name` is one of `names`. (`includes` in functions every program has
+ * would have it checked for their elements each time one starts.)
+ */
+function __named(names: readonly string[], name: string): boolean {
+  for (let i: i32 = 0; i < names.length; i++) {
+    if (names[i] === name) return true;
+  }
+  return false;
+}
+
+/**
  * `{ ...src }` for a value of a type without known properties (`object`,
  * `unknown`; design doc 11.17): the own enumerable properties of `src`
  * copied into `target`, except `skip` (those written after the spread).
@@ -29,12 +40,12 @@ function __spreadInto(target: any, src: unknown, skip: string[]): void {
   }
   const from: any = src;
   for (const key of __fieldNames(src)) {
-    if (!skip.includes(key)) {
+    if (!__named(skip, key)) {
       target[key] = from[key];
     }
   }
   for (const key of __symbolNames(src)) {
-    if (!skip.includes(key)) {
+    if (!__named(skip, key)) {
       target[key] = from[key];
     }
   }
@@ -80,7 +91,7 @@ function __spreadAll(target: any, sources: unknown[], parts: string[], open: boo
     const names = own[i];
     if (names === undefined) {
       const name = parts[i].slice(1);
-      if (!order.includes(name)) {
+      if (!__named(order, name)) {
         order.push(name);
       }
       continue;
@@ -88,10 +99,10 @@ function __spreadAll(target: any, sources: unknown[], parts: string[], open: boo
     const src: any = sources[n++];
     const given = told[i];
     for (const key of names) {
-      if (given.includes("-" + key)) {
+      if (__named(given, "-" + key)) {
         continue;
       }
-      if (!order.includes(key)) {
+      if (!__named(order, key)) {
         order.push(key);
       }
       // (The object has those its type says, or what is written after it.
@@ -100,7 +111,7 @@ function __spreadAll(target: any, sources: unknown[], parts: string[], open: boo
       let has = tells(given);
       for (let k = i + 1; k < parts.length && !has; k++) {
         const later = own[k];
-        has = later === undefined ? parts[k] === "." + key : later.includes(key) && tells(told[k]);
+        has = later === undefined ? parts[k] === "." + key : __named(later, key) && tells(told[k]);
       }
       if (has) {
         continue;
@@ -235,7 +246,7 @@ function __prototypeNames(o: __Prototype): string[] {
   const names = ["constructor"];
   for (const method of __classMethods(o.of.key)) {
     const name = __withoutAccessor(method);
-    if (!names.includes(name)) names.push(name);
+    if (!__named(names, name)) names.push(name);
   }
   return names;
 }
@@ -275,8 +286,8 @@ function __checkReceiver(self: any, of: __ClassObject, name: string): void {
 /** The descriptor of property `name`, one that prototype `o` has itself. */
 function __prototypeProperty(o: __Prototype, name: string): PropertyDescriptor {
   const methods = __classMethods(o.of.key);
-  const get = methods.includes(`get#${name}`);
-  const set = methods.includes(`set#${name}`);
+  const get = __named(methods, `get#${name}`);
+  const set = __named(methods, `set#${name}`);
   if (!get && !set) {
     const value: any = name === "constructor" ? (o as any)[name] : __prototypeMember(o, name);
     return { value, writable: true, enumerable: false, configurable: true };
@@ -342,8 +353,8 @@ function __prototypeMember(o: any, name: string): any {
   if (!(o instanceof __Prototype)) return undefined;
   for (let of: __ClassObject | null = o.of; of !== null; of = of.base) {
     const methods = __classMethods(of.key);
-    const isMethod = methods.includes(name);
-    if (isMethod || methods.includes(`get#${name}`) || methods.includes(`set#${name}`)) {
+    const isMethod = __named(methods, name);
+    if (isMethod || __named(methods, `get#${name}`) || __named(methods, `set#${name}`)) {
       const like = __likeOf(o);
       if (like !== null) {
         const read: any = like[name];
@@ -499,7 +510,7 @@ function __objectTag(o: unknown): string {
     if (of.base !== null && of.base.name === "TypedArray") {
       break;
     }
-    if (__TAGGED.includes(of.name)) {
+    if (__named(__TAGGED, of.name)) {
       break;
     }
     of = of.base;
@@ -522,7 +533,7 @@ function __hasOwnProperty(o: unknown, key: string | number | symbol): boolean {
   if (o === null || o === undefined) {
     throw new TypeError("Cannot convert undefined or null to object");
   }
-  if (o instanceof __Prototype) return __prototypeNames(o).includes(__propertyName(key));
+  if (o instanceof __Prototype) return __named(__prototypeNames(o), __propertyName(key));
   return __hasOwn(o, __propertyName(key));
 }
 
@@ -817,7 +828,7 @@ const __CONFIGURABLE = 4;
  */
 function __attributes(o: unknown, name: string): number {
   if (o instanceof __Prototype) {
-    return __prototypeNames(o).includes(name) ? __WRITABLE | __CONFIGURABLE : -1;
+    return __named(__prototypeNames(o), name) ? __WRITABLE | __CONFIGURABLE : -1;
   }
   const are = __objectAttributes(o, name);
   if (are < 0 || __fixed === undefined || !__isFixed(o, 2)) return are;
@@ -907,7 +918,7 @@ function __keepsPrototype(same: boolean): void {
 function __anyRest(o: any, taken: string[]): any {
   const rest: Record<string, any> = {};
   for (const key of Object.keys(o)) {
-    if (!taken.includes(key)) {
+    if (!__named(taken, key)) {
       rest[key] = o[key];
     }
   }
