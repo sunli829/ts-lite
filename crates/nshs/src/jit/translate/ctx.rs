@@ -8,7 +8,7 @@ use cranelift_codegen::{
         StackSlotKind, Value,
     },
 };
-use cranelift_frontend::{FunctionBuilder, Variable};
+use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
 
@@ -20,7 +20,7 @@ use crate::{
     diagnostics::map::{HashMap, HashSet},
     jit::{clif_ty, sig_code, Callable, Helpers},
     mir,
-    mir::{Const, ElemKind, Inst, MTy, PrimKind, TypeTest},
+    mir::{class_tests::ClassTests, Const, ElemKind, Inst, MTy, PrimKind, TypeTest},
     runtime::{
         native::{ctx_offset, Helper},
         string, NULL,
@@ -511,6 +511,33 @@ impl Ctx<'_, '_> {
             }
             _ => return None,
         })
+    }
+
+    /// Goes on by the class of the object a chain of class tests is of.
+    pub(crate) fn class_jump(&mut self, chain: &ClassTests) {
+        let v = self.get(chain.src);
+        let other = self.blocks[chain.other.0 as usize];
+        let object = self.b.create_block();
+        let present = self.is_object(v);
+        self.b.ins().brif(present, object, NO_ARGS, other, NO_ARGS);
+        self.b.switch_to_block(object);
+        let tid = self.b.ins().load(types::I32, mem(), v, 0);
+        let first = ctx_offset::FIRST_CLASS;
+        let first = self.b.ins().load(types::I32, fixed(), self.ctx, first);
+        let class = self.b.ins().isub(tid, first);
+        // (The one tested first is most expected.)
+        let (expected, to) = chain.cases[0];
+        let others = self.b.create_block();
+        let is = (self.b.ins()).icmp_imm_s(IntCC::Equal, class, i64::from(expected));
+        let to = self.blocks[to.0 as usize];
+        self.b.ins().brif(is, to, NO_ARGS, others, NO_ARGS);
+        self.b.switch_to_block(others);
+        let instances = &self.h.prog.instances;
+        let mut switch = Switch::new();
+        for (class, to) in chain.targets(|c| &instances[c as usize]) {
+            switch.set_entry(u128::from(class), self.blocks[to.0 as usize]);
+        }
+        switch.emit(&mut self.b, class, other);
     }
 
     /// Whether reference `v` is an object of one of the types `ids`.

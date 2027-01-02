@@ -1195,12 +1195,15 @@ pub enum Intrinsic {
     /// Sorts an array of strings by their code units: `ArraySortText(array)`;
     /// false (nothing done) when it has other elements.
     ArraySortText,
-    /// The first index from `from` on of an element that is `value`,
-    /// or -1: `ArrayFind(array, value, from, nan)`; `nan`: NaN is found. -2
-    /// when they have to be compared one by one. `ArrayFindNumber`: `value`
-    /// is a number, not in a box.
+    /// The first index from `from` on (from the end if negative) of an
+    /// element that is `value`, or -1: `ArrayFind(array, value, from)`. -2
+    /// when they have to be compared one by one, as for a number or a boolean
+    /// in a box. `ArrayFindNumber(array, value, from, nan)` and
+    /// `ArrayFindBoolean(array, value, from)` are for those, without one;
+    /// `nan`: NaN is found.
     ArrayFind,
     ArrayFindNumber,
+    ArrayFindBoolean,
     /// Whether the interpreter runs this: `Interpreted()`. Known when code is
     /// made ([`crate::mir::settle_interpreted`]).
     Interpreted,
@@ -1328,7 +1331,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 125] = {
+    pub const ALL: [Intrinsic; 126] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1424,6 +1427,7 @@ impl Intrinsic {
             ArraySortText,
             ArrayFind,
             ArrayFindNumber,
+            ArrayFindBoolean,
             Interpreted,
             ArrayJoined,
             ArrayExtra,
