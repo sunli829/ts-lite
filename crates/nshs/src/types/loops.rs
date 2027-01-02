@@ -167,7 +167,7 @@ impl<'a> Checker<'a> {
                     pre_cond: None,
                     body,
                     update: None,
-                    post_cond: Some(cond),
+                    post_cond: Some(Box::new(cond)),
                 },
             }
         });
@@ -273,7 +273,7 @@ impl<'a> Checker<'a> {
                     label,
                     pre_cond: cond,
                     body,
-                    update,
+                    update: update.map(Box::new),
                     post_cond: None,
                 },
             }
@@ -1043,7 +1043,7 @@ impl<'a> Checker<'a> {
                 label,
                 pre_cond: Some(cond),
                 body: stmts,
-                update: Some(update),
+                update: Some(Box::new(update)),
                 post_cond: None,
             },
         ])

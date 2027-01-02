@@ -792,7 +792,7 @@ MIR（类型化，非 SSA，已完成单态化与优化）
 
 - **寄存器式**字节码（而非栈式）：指令数少约 40%，更适合类型化代码。
 - **类型特化指令**：没有通用 `ADD`，只有 `ADD_I32`、`ADD_F64`、`CONCAT_STR`……解释器无需检查类型 tag。
-- 指令格式：定长 32 位（opcode 8 位 + 3×8 位寄存器）为主，宽操作数用扩展前缀。**当前实现**：指令为严格定长 **8 字节**的 `enum Op`（编译期断言 `size_of::<Op>() == 8`，较原先 20 字节压缩 2.5 倍，每条 64 字节 L1 缓存行可容纳 8 条指令），低频多操作数指令外置到 `Function::ext: Vec<ExtOp>` 经 `Op::Ext { idx }` 分派；配合线性扫描寄存器分配（含复制合并与 GC 引用类隔离）、按元素宽度特化的无界检查数组指令（`ArrGet{U8,I32,F64,Ref}Fast` / `ArrSet*Fast`）、热点超级指令（`AddI32Imm`、`Jmp{Lt,Le,Ge,Gt}I32Imm`、16 位相对偏移比较跳转以及 `Inc{Lt,Le}JmpI32{,Imm}` 单指令循环回边）、无边界检查的寄存器与字节码热循环索引以及冷路径（`run_safepoint` / `invoke_native_slow`）`#[inline(never)]` 外提。纯解释器在全部计算基准上提速 **1.45×~1.71×**（几何平均约 **1.53×**），在 15 项基准中的 14 项超越 Python 3.14（最高快 8.8×），在 iOS 等无 JIT 环境下亦具备实用性能。
+- 指令格式：定长 32 位（opcode 8 位 + 3×8 位寄存器）为主，宽操作数用扩展前缀。**当前实现**：指令为严格定长 **8 字节**的 `enum Op`（编译期断言 `size_of::<Op>() == 8`，较原先 20 字节压缩 2.5 倍，每条 64 字节 L1 缓存行可容纳 8 条指令），低频多操作数指令外置到 `Function::ext: Vec<ExtOp>` 经 `Op::Ext { idx }` 分派；配合线性扫描寄存器分配（含复制合并与 GC 引用类隔离）、按元素宽度特化的无界检查数组指令（`ArrGet{U8,I32,F64,Ref}Fast` / `ArrSet*Fast`）、热点超级指令（`AddI32Imm`、`Jmp{Lt,Le,Ge,Gt}I32Imm`、`Jmp{Eq,Ne}Str`、16 位相对偏移比较跳转以及 `Inc{Lt,Le}JmpI32{,Imm}` 单指令循环回边）、无边界检查的寄存器与字节码热循环索引以及冷路径（`run_safepoint` / `invoke_native_slow`）`#[inline(never)]` 外提。纯解释器在全部计算基准上提速 **1.45×~1.71×**（几何平均约 **1.53×**），在 15 项基准中的 14 项超越 Python 3.14（最高快 8.8×），在 iOS 等无 JIT 环境下亦具备实用性能。
 - 超级指令（superinstruction）：`LOAD_FIELD + ADD`、`CMP + JUMP_IF` 等常见组合合并。
 - 分派方式：
   - 默认 `loop { match op { ... } }`，依赖 rustc 生成跳转表；

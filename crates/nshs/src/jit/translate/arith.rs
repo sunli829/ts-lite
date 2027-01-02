@@ -16,7 +16,14 @@ use crate::{
     runtime::native::{pending, Helper},
 };
 
-pub(super) fn compare(c: &mut Ctx<'_, '_>, op: CmpOp, ty: MTy, a: Value, b: Value) -> Value {
+pub(super) fn compare(
+    c: &mut Ctx<'_, '_>,
+    op: CmpOp,
+    ty: MTy,
+    lhs: (mir::Var, Value),
+    rhs: (mir::Var, Value),
+) -> Value {
+    let ((x, a), (y, b)) = (lhs, rhs);
     let int_cc = match op {
         CmpOp::Eq => IntCC::Equal,
         CmpOp::Ne => IntCC::NotEqual,
@@ -46,7 +53,13 @@ pub(super) fn compare(c: &mut Ctx<'_, '_>, op: CmpOp, ty: MTy, a: Value, b: Valu
             c.b.ins().fcmp(cc, a, b)
         }
         MTy::Str if matches!(op, CmpOp::Eq | CmpOp::Ne) => {
-            let eq = c.str_equal(a, b);
+            // (Which of them may be `null` or `undefined`: no string literal.)
+            let missing = (!c.f.is_non_null(x), !c.f.is_non_null(y));
+            let eq = match (c.literal_len(x), c.literal_len(y)) {
+                (_, Some(len)) => c.is_literal(a, b, len, missing.0),
+                (Some(len), _) => c.is_literal(b, a, len, missing.1),
+                _ => c.str_equal(a, b, missing),
+            };
             if op == CmpOp::Eq {
                 eq
             } else {

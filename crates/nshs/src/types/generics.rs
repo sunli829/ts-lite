@@ -228,6 +228,11 @@ impl Checker<'_> {
         if self.is_empty_object(bound) {
             return !t.is_nullable() && t != Ty::Void;
         }
+        // (A recursive alias in a union: its members.)
+        let (t, bound) = (t.flat(), bound.flat());
+        if t.is_union() && !t.within(bound) {
+            return t.members().into_iter().all(|m| self.satisfies(m, bound));
+        }
         // (`T extends readonly unknown[] | []`: any member; `unknown[]`
         // takes every array and tuple.)
         if bound.is_union() && !t.is_union() {
@@ -276,7 +281,12 @@ impl Checker<'_> {
             || self.upcasts_to(t, bound)
             // (An interface that extends the class.)
             || self.extends_class(t, bound)
+            // (Nothing is converted to the constraint, so a property may be
+            // stored otherwise: `dir: boolean` for `dir?: boolean`.)
             || self.structural_mismatch(t, bound) == Some(None)
+            || ((t.is_structural() || self.class_index(t).is_some())
+                && bound.is_structural()
+                && self.can_coerce_to(t, bound))
             || self.function_extends(t, bound)
     }
 

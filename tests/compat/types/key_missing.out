@@ -1,0 +1,20 @@
+a 1 aa! aa
+b undefined bb! bb
+cc 3 cccc! cccc
+a aa aa! aa
+undefined undefined
+u! n!
+{"a":"aa","b":"bb","cc":"cccc","undefined":"u","null":"n"} 5
+a 1 number
+b b string
+c null object
+d [ 1, 2 ] object
+f 2 g
+o,k,v,o2,k2 w
+20001 19997 19999
+0123456701234567
+3 9 9 9 9 2
+set 5
+1 5
+set null 5
+1 2
