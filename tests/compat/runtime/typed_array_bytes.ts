@@ -77,3 +77,58 @@ new Uint8Array(part)[0] = 0;
 show("buffer", [list(new Uint8Array(part)), u8[2], u8.buffer.slice(-3).byteLength, u8.buffer.slice(20).byteLength]);
 const zeros = new Uint8Array(100000);
 show("zeros", [zeros.length, zeros.every((b) => b === 0)]);
+
+// Few elements are moved without the runtime: one, two, and around the limit.
+const row = (n: number): Uint8Array => new Uint8Array(n).map((_, i) => i + 1);
+for (const n of [1, 2, 3, 4]) {
+  show(`within ${n}`, [list(row(6).copyWithin(1, 0, n)), list(row(6).copyWithin(0, 1, 1 + n))]);
+  show(`slice ${n}`, [list(row(6).slice(1, 1 + n)), list(new Uint8Array(row(6).buffer.slice(1, 1 + n)))]);
+}
+console.log("fill to", [11, 12, 13, 14, 29].map((n) => new Uint16Array(30).fill(258, 1, 1 + n).join("")).join());
+console.log("fill wide", new Float64Array(20).fill(-0.25, 2, 19).join(), new BigInt64Array(15).fill(-7n, 1).join());
+console.log("fill part", row(20).subarray(2, 18).fill(300).join(), new Float32Array(17).fill(0.1, NaN, -1).join());
+
+// The positions given to constructors, `set` and a `DataView`.
+const memory = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]).buffer;
+show("views", [new Int16Array(memory, 2).length, new Int16Array(memory, 2, 2)[1], new Uint8Array(memory, 8).length]);
+show("view errors", [
+  failure(() => new Int16Array(memory, 1)),
+  failure(() => new Int32Array(memory, 4, 2)),
+  failure(() => new Int32Array(new ArrayBuffer(6))),
+  failure(() => new Uint8Array(memory, 9)),
+  failure(() => new Uint8Array(memory, -1)),
+  failure(() => new Uint8Array(memory, 0, -2)),
+  failure(() => new Uint8Array(-3)),
+  failure(() => new DataView(memory, 9)),
+  failure(() => new DataView(memory, -1)),
+  failure(() => new DataView(memory, 4, 5)),
+]);
+const data = new DataView(memory, 2, 4);
+show("data view", [data.getUint8(0), data.getUint8(3.7), data.getUint8(NaN), data.getUint8(-0.5), data.getInt32(0)]);
+show("data view errors", [
+  failure(() => data.getUint8(4)),
+  failure(() => data.getUint8(-1)),
+  failure(() => data.getInt16(3)),
+  failure(() => data.getFloat64(0)),
+  failure(() => new DataView(memory, 6, 2).setInt32(0, 1)),
+  failure(() => new DataView(memory, 8).getInt8(0)),
+]);
+const some = new Uint8Array(4);
+some.set([7], 1.9);
+some.set([8, 9], NaN);
+show("set at a fraction", [list(some), failure(() => some.set([1], 4)), failure(() => some.set([], 4)), failure(() => some.set([], 5))]);
+show("of a set", list(new Uint8Array(new Set([1, 1, 2]))));
+
+// A subclass that iterates over something else: only `from` asks it.
+class Other extends Uint8Array {
+  *[Symbol.iterator](): Generator<number> {
+    yield 100;
+    yield 101;
+  }
+}
+const other = new Other(3);
+other[0] = 1;
+const plain = new Uint8Array(4);
+plain.set(other, 1);
+console.log("other iterator", Uint8Array.from(other).join(), new Uint8Array(other).join(), plain.join());
+console.log("other iterator mapped", Uint8Array.from(other, (v, k) => v + k).join());

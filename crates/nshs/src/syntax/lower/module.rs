@@ -582,7 +582,9 @@ impl Lowerer {
                     all: None,
                     ns: String::new(),
                     module_ns: None,
-                    type_only: e.export_kind.is_type(),
+                    type_only: e.export_kind.is_type()
+                        || !e.specifiers.is_empty()
+                            && e.specifiers.iter().all(|s| s.export_kind.is_type()),
                     span: self.span(e.span),
                 }));
             }

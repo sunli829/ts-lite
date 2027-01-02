@@ -582,8 +582,9 @@ pub enum Stmt {
         label: LabelId,
         pre_cond: Option<Expr>,
         body: Vec<Stmt>,
-        update: Option<Expr>,
-        post_cond: Option<Expr>,
+        // (Boxed, as the largest statement gives all of them its size.)
+        update: Option<Box<Expr>>,
+        post_cond: Option<Box<Expr>>,
     },
     /// A labeled block that is not a loop; `break label` leaves it.
     Labeled {
@@ -1229,9 +1230,11 @@ pub enum Intrinsic {
     /// Whole ranges of byte memory: `BytesCopy(bytes, to, source, from,
     /// count)` copies `count` bytes of the `u8[]` `source` from `from` on to
     /// `to` in `bytes`, which may be `source` (the ranges may overlap); one
-    /// outside either is a `RangeError`. `BytesGrow(bytes, count)` appends
-    /// `count` zeros.
+    /// outside either is a `RangeError`. `BytesRepeat(bytes, from, end, size)`
+    /// fills `from..end` with the first `size` bytes of it, over and over.
+    /// `BytesGrow(bytes, count)` appends `count` zeros.
     BytesCopy,
+    BytesRepeat,
     BytesGrow,
     /// `SetLength(target, length)`: assigns the `length` of an array or a
     /// string (`Heap::set_length`: shortens an array; a `RangeError` for a
@@ -1299,7 +1302,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 111] = {
+    pub const ALL: [Intrinsic; 112] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1411,6 +1414,7 @@ impl Intrinsic {
             BytesElemIndex,
             BytesElemSlot,
             BytesCopy,
+            BytesRepeat,
             BytesGrow,
             SetLength,
         ]

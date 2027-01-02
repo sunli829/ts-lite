@@ -1027,6 +1027,11 @@ impl Heap {
                     crate::runtime::bytes::copy(a[0], a[2], at)?;
                     0
                 }
+                I::BytesRepeat => {
+                    let at = [a[1], a[2], a[3]].map(|x| x as u32 as i32);
+                    crate::runtime::bytes::repeat(a[0], at)?;
+                    0
+                }
                 I::BytesGrow => {
                     self.bytes_grow(a[0], a[1] as u32 as i32)?;
                     0

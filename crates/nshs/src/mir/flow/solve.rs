@@ -890,6 +890,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::UriEncode
         | I::UriDecode
         | I::BytesCopy
+        | I::BytesRepeat
         | I::BytesGrow
         | I::ArrayJoined
         | I::SetLength
