@@ -21,6 +21,18 @@
 declare module "native:hash" {
   /** The identity hash of an object (not `null` or `undefined`). */
   export function ref<T>(value: T): i32;
+  /** The entry of `key` in `keys`, or `-1 - slot`, the slot a new one goes
+   * to (-1 without slots). */
+  export function find<K>(slots: i32[], keys: K[], live: boolean[], key: unknown): i32;
+  export function findNum<K>(slots: i32[], keys: K[], live: boolean[], key: number): i32;
+  /** As `find`, of the ephemerons of a `WeakMap`. */
+  export function findWeak(slots: i32[], keys: unknown[], live: boolean[], key: unknown): i32;
+  /** Adds the `items` from `from` on that are no keys yet, until there are
+   * too few slots for one more or one has to be added by `set`; the first
+   * one left. */
+  export function addAll<K>(slots: i32[], keys: K[], live: boolean[], items: K[], from: i32): i32;
+  /** Makes `slots`, a new array, the table of `keys`, with `n` slots. */
+  export function fill<K>(slots: i32[], keys: K[], n: i32): void;
 }
 
 import {
@@ -28,6 +40,11 @@ import {
   num as __hashNum,
   value as __hashValue,
   ref as __hashRef,
+  find as __hashFind,
+  findNum as __hashFindNum,
+  findWeak as __hashFindWeak,
+  addAll as __hashAddAll,
+  fill as __hashFill,
 } from "native:hash";
 
 /** Weak references and ephemerons (`WeakRef`, `WeakMap`, `WeakSet`). */
@@ -195,19 +212,6 @@ class Map<K, V> {
       }
     }
   }
-  private resetSlots(capacity: i32): void {
-    let n: i32 = 8;
-    while (n < capacity * 2) {
-      n *= 2;
-    }
-    const slots: i32[] = [];
-    __arrayReserve(slots, n);
-    for (let i: i32 = 0; i < n; i++) {
-      slots.push(-1);
-    }
-    this.slots = slots;
-    this.mask = n - 1;
-  }
   /**
    * The number of key-value entries currently in the map.
    *
@@ -216,7 +220,14 @@ class Map<K, V> {
   get size(): number {
     return this.count;
   }
+  /** The entry of `k`, or `-1 - slot`, the slot a new one goes to (-1
+   * without slots). */
   private find(k: K): i32 {
+    if (__interpreted()) {
+      return typeof k === "number"
+        ? __hashFindNum(this.slots, this.ks, this.live, k)
+        : __hashFind(this.slots, this.ks, this.live, k);
+    }
     const mask = this.mask;
     const ks = this.ks;
     if (mask < 0) {
@@ -224,12 +235,15 @@ class Map<K, V> {
     }
     const slots = this.slots;
     let h = __hash(k) & mask;
+    let firstDel: i32 = -1;
     while (true) {
       const e = slots[h];
       if (e === -1) {
-        return -1;
+        return -1 - (firstDel >= 0 ? firstDel : h);
       }
-      if (e >= 0 && __sameKey(ks[e], k)) {
+      if (e < 0) {
+        firstDel = firstDel < 0 ? h : firstDel;
+      } else if (__sameKey(ks[e], k)) {
         return e;
       }
       h = (h + 1) & mask;
@@ -244,15 +258,6 @@ class Map<K, V> {
       }
     }
     return -1;
-  }
-  private insertSlot(k: K, e: i32): void {
-    const slots = this.slots;
-    const mask = this.mask;
-    let h = __hash(k) & mask;
-    while (slots[h] >= 0) {
-      h = (h + 1) & mask;
-    }
-    slots[h] = e;
   }
   /** The moves an iteration beginning now follows. */
   private followed(): __MapMoves {
@@ -313,10 +318,14 @@ class Map<K, V> {
       this.mask = -1;
       return;
     }
-    this.resetSlots(ks.length + 1);
-    for (let i: i32 = 0; i < ks.length; i++) {
-      this.insertSlot(ks[i], i);
+    let n: i32 = 8;
+    while (n < (ks.length + 1) * 2) {
+      n *= 2;
     }
+    const slots: i32[] = [];
+    __hashFill(slots, ks, n);
+    this.slots = slots;
+    this.mask = n - 1;
   }
   /**
    * Inserts or updates the entry for key `k` with value `v`.
@@ -338,52 +347,52 @@ class Map<K, V> {
    * ```
    */
   set(k: K, v: V): Map<K, V> {
-    const mask = this.mask;
-    const ks = this.ks;
-    if (mask < 0) {
-      const e = this.look(k);
-      if (e >= 0) {
-        this.vs[e] = v;
-        return this;
-      }
-      ks.push(__asKey(k));
-      this.vs.push(v);
-      this.live.push(true);
-      this.count++;
-      if (ks.length >= __FEW) {
-        this.rebuild();
-      }
+    const e = this.find(k);
+    if (e >= 0) {
+      this.vs[e] = v;
       return this;
     }
-    const slots = this.slots;
-    let h = __hash(k) & mask;
-    let firstDel: i32 = -1;
-    while (true) {
-      const e = slots[h];
-      if (e === -1) {
-        break;
-      }
-      if (e >= 0) {
-        if (__sameKey(ks[e], k)) {
-          this.vs[e] = v;
-          return this;
+    return this.__add(k, v, -1 - e);
+  }
+  /** `set(k, v)` for each of `keys` (of a new map). */
+  __addKeys(keys: K[], v: V): void {
+    let i: i32 = 0;
+    while (i < keys.length) {
+      if (this.mask >= 0 && __interpreted()) {
+        const before = this.ks.length;
+        i = __hashAddAll(this.slots, this.ks, this.live, keys, i);
+        for (let n: i32 = before; n < this.ks.length; n++) {
+          this.vs.push(v);
+          this.count++;
         }
-      } else if (firstDel < 0) {
-        firstDel = h;
+        if (i >= keys.length) {
+          return;
+        }
       }
-      h = (h + 1) & mask;
+      this.set(keys[i], v);
+      i++;
     }
+  }
+  /** A new entry, in slot `slot` if there are slots. */
+  private __add(k: K, v: V, slot: i32): Map<K, V> {
+    const ks = this.ks;
+    const slots = this.slots;
+    const few = this.mask < 0;
     // Keep the table at most half full (deleted entries included).
-    if ((ks.length + 1) * 2 > slots.length) {
+    if (!few && (ks.length + 1) * 2 > slots.length) {
       this.rebuild();
       return this.set(k, v);
     }
-    const idx = ks.length;
+    if (!few) {
+      slots[slot] = ks.length;
+    }
     ks.push(__asKey(k));
     this.vs.push(v);
     this.live.push(true);
-    slots[firstDel >= 0 ? firstDel : h] = idx;
     this.count++;
+    if (few && ks.length >= __FEW) {
+      this.rebuild();
+    }
     return this;
   }
   /**
@@ -538,21 +547,8 @@ class Map<K, V> {
    * }
    * ```
    */
-  *keys(): Generator<K> {
-    ("Map Iterator");
-    let moves = this.followed();
-    for (let i: i32 = 0; ; i++) {
-      if (moves.next !== null) {
-        i = moves.now(i);
-        moves = this.followed();
-      }
-      if (i >= this.ks.length) {
-        return;
-      }
-      if (this.live[i]) {
-        yield this.ks[i];
-      }
-    }
+  keys(): Generator<K> {
+    return this.__keys("Map Iterator");
   }
   /** `Set.prototype.forEach` of `set`, whose map this is. */
   __eachKey<S>(f: (x: K, y: K, set: S) => void, set: S): void {
@@ -572,21 +568,32 @@ class Map<K, V> {
     }
   }
   /** The keys, as the elements of the `Set` this is the map of. */
-  *__elements(): Generator<K> {
-    ("Set Iterator");
+  __elements(): Generator<K> {
+    return this.__keys("Set Iterator");
+  }
+  private __keys(kind: string): Generator<K> {
     let moves = this.followed();
-    for (let i: i32 = 0; ; i++) {
+    let next: i32 = 0;
+    return new Generator<K>((g: Generator<K>): boolean => {
       if (moves.next !== null) {
-        i = moves.now(i);
+        next = moves.now(next);
         moves = this.followed();
       }
-      if (i >= this.ks.length) {
-        return;
+      const live = this.live;
+      if (g.mode === 4 && this.count === live.length && __arrayAppend(__wanted as any as K[], this.ks, next, live.length)) {
+        next = live.length;
+        return false;
       }
-      if (this.live[i]) {
-        yield this.ks[i];
+      for (let i = next; i < live.length; i++) {
+        if (live[i]) {
+          next = i + 1;
+          g.value = this.ks[i];
+          return true;
+        }
       }
-    }
+      next = live.length;
+      return false;
+    }, kind);
   }
   /**
    * Returns a generator yielding every value in the map in insertion order.
@@ -603,21 +610,29 @@ class Map<K, V> {
    * console.log(sum); // 30
    * ```
    */
-  *values(): Generator<V> {
-    ("Map Iterator");
+  values(): Generator<V> {
     let moves = this.followed();
-    for (let i: i32 = 0; ; i++) {
+    let next: i32 = 0;
+    return new Generator<V>((g: Generator<V>): boolean => {
       if (moves.next !== null) {
-        i = moves.now(i);
+        next = moves.now(next);
         moves = this.followed();
       }
-      if (i >= this.ks.length) {
-        return;
+      const live = this.live;
+      if (g.mode === 4 && this.count === live.length && __arrayAppend(__wanted as any as V[], this.vs, next, live.length)) {
+        next = live.length;
+        return false;
       }
-      if (this.live[i]) {
-        yield this.vs[i];
+      for (let i = next; i < live.length; i++) {
+        if (live[i]) {
+          next = i + 1;
+          g.value = this.vs[i];
+          return true;
+        }
       }
-    }
+      next = live.length;
+      return false;
+    }, "Map Iterator");
   }
   /**
    * Returns a generator yielding `[key, value]` tuples in insertion order.
@@ -636,22 +651,35 @@ class Map<K, V> {
     return this.__pairs();
   }
   /** The entries, whatever a class made of this one says they are. */
-  private *__pairs(): Generator<[K, V]> {
-    ("Map Iterator");
+  private __pairs(): Generator<[K, V]> {
     let moves = this.followed();
-    for (let i: i32 = 0; ; i++) {
+    let next: i32 = 0;
+    return new Generator<[K, V]>((g: Generator<[K, V]>): boolean => {
       if (moves.next !== null) {
-        i = moves.now(i);
+        next = moves.now(next);
         moves = this.followed();
       }
-      if (i >= this.ks.length) {
-        return;
+      const live = this.live;
+      if (g.mode === 4) {
+        const out = __wanted as any as [K, V][];
+        for (let i = next; i < live.length; i++) {
+          if (live[i]) {
+            out.push([this.ks[i], this.vs[i]]);
+          }
+        }
+        next = live.length;
+        return false;
       }
-      if (this.live[i]) {
-        const e: [K, V] = [this.ks[i], this.vs[i]];
-        yield e;
+      for (let i = next; i < live.length; i++) {
+        if (live[i]) {
+          next = i + 1;
+          g.value = [this.ks[i], this.vs[i]];
+          return true;
+        }
       }
-    }
+      next = live.length;
+      return false;
+    }, "Map Iterator");
   }
   /**
    * Default iterator for `Map`, yielding `[key, value]` tuples in insertion
@@ -694,9 +722,7 @@ class Set<T> {
    */
   constructor(items?: T[]) {
     if (items !== undefined) {
-      for (const x of items) {
-        this.map.set(x, true);
-      }
+      this.map.__addKeys(items, true);
     }
   }
   /**
@@ -935,6 +961,9 @@ class WeakMap<K, V> {
   }
 
   private find(k: K): i32 {
+    if (__interpreted()) {
+      return __hashFindWeak(this.slots, this.eps, this.live, k);
+    }
     const slots = this.slots;
     const mask = this.mask;
     const eps = this.eps;

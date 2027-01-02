@@ -183,6 +183,11 @@ fn prelude_prims() -> Vec<HostSig> {
             "num"(F64) -> I32, I::HashNum;
             "value"(UNKNOWN) -> I32, I::HashValue;
             "ref"(UNKNOWN) -> I32, I::HashRef;
+            "find"(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN) -> I32, I::HashFind;
+            "findNum"(UNKNOWN, UNKNOWN, UNKNOWN, F64) -> I32, I::HashFindNum;
+            "findWeak"(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN) -> I32, I::HashFindWeak;
+            "addAll"(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, I32) -> I32, I::HashAdd;
+            "fill"(UNKNOWN, UNKNOWN, I32) -> VOID, I::HashFill;
         }
         // Typed by the prelude's `declare module` (generic).
         "native:weak" {

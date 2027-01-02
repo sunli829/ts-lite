@@ -973,6 +973,26 @@ impl Heap {
         Ok(())
     }
 
+    /// Makes `arr`, an empty `i32[]`, one of `count` times `value`; gives its
+    /// elements.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap without elements, `count` not
+    /// more than an array has.
+    pub(crate) unsafe fn array_fill_i32(&mut self, arr: Raw, count: u32, value: i32) -> *mut i32 {
+        // SAFETY: guaranteed by the caller; the slots written are within the
+        // capacity.
+        unsafe {
+            debug_assert!(layout_of(arr).size == 4 && array_len(arr) == 0);
+            self.array_reserve(arr, count);
+            let elems = slot(arr, 0) as *mut i32;
+            std::slice::from_raw_parts_mut(elems, count as usize).fill(value);
+            (*obj(arr)).header.aux = count;
+            elems
+        }
+    }
+
     /// The extra reference of an array (0 if none).
     ///
     /// # Safety

@@ -81,7 +81,7 @@ fn mix(mut x: u64) -> Raw {
     (x as u32 & 0x7fff_ffff) as Raw
 }
 
-fn hash_num(x: f64) -> Raw {
+pub(crate) fn hash_num(x: f64) -> Raw {
     // -0 and +0 are equal; all NaNs are the same key.
     let x = if x == 0.0 {
         0.0
@@ -91,6 +91,35 @@ fn hash_num(x: f64) -> Raw {
         x
     };
     mix(x.to_bits())
+}
+
+impl Heap {
+    /// The hash of the key `value` by its kind (`HashValue`).
+    ///
+    /// # Safety
+    ///
+    /// It must be a live value of this heap.
+    pub(crate) unsafe fn hash_value(&mut self, value: Raw) -> Raw {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            match self.kind_of(value) {
+                crate::runtime::ValueKind::Str => mix(self.units(value).hash()),
+                crate::runtime::ValueKind::Prim(k) => {
+                    let raw = *((value as *const u8).add(8) as *const Raw);
+                    let x = match k {
+                        0 => f64::from_bits(raw),
+                        1 => f32::from_bits(raw as u32) as f64,
+                        2 => raw as u32 as i32 as f64,
+                        3 => raw as i64 as f64,
+                        4 => (raw as u8) as f64,
+                        _ => return mix(raw & 1),
+                    };
+                    hash_num(x)
+                }
+                _ => mix(self.identity_bits(value)),
+            }
+        }
+    }
 }
 
 /// ECMAScript `WhiteSpace` and `LineTerminator` (all in the BMP).
@@ -880,22 +909,7 @@ impl Heap {
                 I::HashNum => hash_num(f(a[0])),
                 I::HashStr => mix(self.units(a[0]).hash()),
                 I::HashRef => mix(a[0]),
-                I::HashValue => match self.kind_of(a[0]) {
-                    crate::runtime::ValueKind::Str => mix(self.units(a[0]).hash()),
-                    crate::runtime::ValueKind::Prim(k) => {
-                        let raw = *((a[0] as *const u8).add(8) as *const Raw);
-                        let x = match k {
-                            0 => f64::from_bits(raw),
-                            1 => f32::from_bits(raw as u32) as f64,
-                            2 => raw as u32 as i32 as f64,
-                            3 => raw as i64 as f64,
-                            4 => (raw as u8) as f64,
-                            _ => return Ok(mix(raw & 1)),
-                        };
-                        hash_num(x)
-                    }
-                    _ => mix(self.identity_bits(a[0])),
-                },
+                I::HashValue => self.hash_value(a[0]),
                 I::JsonStringify
                 | I::JsonParse
                 | I::AnyKeys
@@ -921,6 +935,11 @@ impl Heap {
                 | I::ArrayAppend
                 | I::ArrayAtAny
                 | I::ArraySortText
+                | I::HashFind
+                | I::HashFindNum
+                | I::HashFindWeak
+                | I::HashAdd
+                | I::HashFill
                 | I::BytesCopy
                 | I::BytesRepeat
                 | I::BytesGrow

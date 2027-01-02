@@ -346,6 +346,7 @@ pub mod string;
 mod uri;
 pub use clock::Clock;
 pub use intl::Intl;
+pub(crate) use strfns::hash_num;
 pub use strfns::{parse_int_raw, Console};
 pub use string::{same_str, str_cmp, str_eq, str_len, str_ref, with_units, StrBuilder, Units};
 

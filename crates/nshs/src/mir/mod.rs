@@ -40,6 +40,7 @@ mod program;
 mod reach;
 mod reuse;
 mod small;
+mod states;
 mod store_checks;
 pub mod table;
 mod types;
@@ -71,6 +72,7 @@ pub use param_version::{version_int_params, IntVersion};
 pub use program::*;
 pub use reach::drop_unreachable_functions;
 pub use reuse::reuse_reads;
+pub use states::thread_states;
 pub use store_checks::drop_store_checks;
 pub use types::*;
 

@@ -70,6 +70,8 @@ impl Mode {
 /// `gen.throw(e)`.
 #[derive(Clone)]
 pub(crate) struct GenResume {
+    /// (Nothing of the others.)
+    pub is_next: hir::Expr,
     pub is_return: hir::Expr,
     pub is_close: hir::Expr,
     pub is_throw: hir::Expr,
@@ -733,20 +735,19 @@ impl Lower<'_> {
                 if let Some(gr) = self.glue.gen_resume.clone() {
                     let ret_stmt = self.ret(gr.ret_val);
                     let close_stmt = self.ret(None);
-                    self.emit(Stmt::If {
-                        cond: gr.is_return,
-                        then: vec![gr.clear_mode.clone(), ret_stmt],
+                    let left = |cond, then| Stmt::If {
+                        cond,
+                        then,
                         else_: Vec::new(),
-                    });
+                    };
                     self.emit(Stmt::If {
-                        cond: gr.is_close,
-                        then: vec![gr.clear_mode.clone(), close_stmt],
-                        else_: Vec::new(),
-                    });
-                    self.emit(Stmt::If {
-                        cond: gr.is_throw,
-                        then: vec![gr.clear_mode, gr.throw_err],
-                        else_: Vec::new(),
+                        cond: gr.is_next,
+                        then: Vec::new(),
+                        else_: vec![
+                            left(gr.is_return, vec![gr.clear_mode.clone(), ret_stmt]),
+                            left(gr.is_close, vec![gr.clear_mode.clone(), close_stmt]),
+                            left(gr.is_throw, vec![gr.clear_mode, gr.throw_err]),
+                        ],
                     });
                 }
                 *resume

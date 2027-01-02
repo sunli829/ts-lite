@@ -1584,6 +1584,10 @@ impl Checker<'_> {
                             (**inner).clone()
                         }
                     };
+                    let array = name_expr(&name, span);
+                    if self.spread_generator(ctx, &iterable, array, elem_ty, &mut stmts) {
+                        continue;
+                    }
                     self.temps += 1;
                     let x = format!("#x{}", self.temps);
                     let each = stmt(

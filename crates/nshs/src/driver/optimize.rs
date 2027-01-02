@@ -51,6 +51,8 @@ pub(crate) fn optimize(
     crate::mir::fold_constants(mir);
     crate::mir::simplify_branches(mir);
     t.lap("fold_constants");
+    crate::mir::thread_states(mir);
+    t.lap("thread_states");
     crate::mir::hoist_loop_invariants(mir);
     t.lap("hoist_loop_invariants");
     // `i++` lowers to `t = i; u = t + 1; i = u`: copy propagation leaves

@@ -66,6 +66,11 @@ fn hoist_in_func(f: &mut Function) -> bool {
         if latches.is_empty() {
             continue;
         }
+        // (That of a step function: each call goes round once or a few times,
+        // and what is of all its states would run in each.)
+        if crate::mir::states::looks_state_up(f, header) {
+            continue;
+        }
         let body = loop_body(header, &latches, &preds);
         let outside: Vec<usize> = preds[header]
             .iter()

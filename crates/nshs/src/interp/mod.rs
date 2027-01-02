@@ -11,6 +11,7 @@ mod errors;
 mod fast;
 mod fields;
 mod functions;
+mod hash_table;
 mod host;
 mod inspect;
 mod json;
