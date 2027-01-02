@@ -134,8 +134,8 @@ fn prelude_prims() -> Vec<HostSig> {
             "padStart"(STR, F64, STR) -> STR, I::StrPadStart;
             "padEnd"(STR, F64, STR) -> STR, I::StrPadEnd;
             "repeat"(STR, F64) -> STR, I::StrRepeat;
-            "encodeUri"(STR, STR) -> Ty::union([STR, UNDEFINED]), I::UriEncode;
-            "decodeUri"(STR, STR) -> Ty::union([STR, UNDEFINED]), I::UriDecode;
+            "encodeUri"(STR, BOOL) -> Ty::union([STR, UNDEFINED]), I::UriEncode;
+            "decodeUri"(STR, BOOL) -> Ty::union([STR, UNDEFINED]), I::UriDecode;
             "normalize"(STR, STR) -> STR, I::StrNormalize;
             "charCodeAt"(STR, F64) -> F64, InstPrim::StrCodeUnit;
             "compare"(STR, STR) -> F64, I::StrCompare;
@@ -193,7 +193,6 @@ fn prelude_prims() -> Vec<HostSig> {
             "num"(F64) -> I32, I::HashNum;
             "value"(UNKNOWN) -> I32, I::HashValue;
             "ref"(UNKNOWN) -> I32, I::HashRef;
-            "interpreted"() -> BOOL, I::Interpreted;
             "find"(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN) -> I32, I::HashFind;
             "findNum"(UNKNOWN, UNKNOWN, UNKNOWN, F64) -> I32, I::HashFindNum;
             "findWeak"(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN) -> I32, I::HashFindWeak;
@@ -220,6 +219,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "sortText"(UNKNOWN) -> BOOL, I::ArraySortText;
             "find"(UNKNOWN, UNKNOWN, I32, BOOL) -> I32, I::ArrayFind;
             "findNumber"(UNKNOWN, F64, I32, BOOL) -> I32, I::ArrayFindNumber;
+            "interpreted"() -> BOOL, I::Interpreted;
             "joined"(UNKNOWN, STR) -> UNKNOWN, I::ArrayJoined;
             "templateStrings"(UNKNOWN, UNKNOWN) -> UNKNOWN, I::ArraySetExtra;
         }
@@ -267,6 +267,7 @@ fn prelude_prims() -> Vec<HostSig> {
             "elemIndex"(F64, I32) -> I32, I::BytesElemIndex;
             "elemSlot"(F64, I32) -> I32, I::BytesElemSlot;
             "copy"(UNKNOWN, I32, UNKNOWN, I32, I32) -> VOID, I::BytesCopy;
+            "repeat"(UNKNOWN, I32, I32, I32) -> VOID, I::BytesRepeat;
             "grow"(UNKNOWN, I32) -> VOID, I::BytesGrow;
         }
     }

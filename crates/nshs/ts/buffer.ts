@@ -660,12 +660,21 @@ export class Buffer extends Uint8Array {
     encoding?: string
   ): Buffer {
     const len = f64(this.__len);
-    const s = offset !== undefined ? clampIndex(offset, len) : 0;
-    const e = end !== undefined ? clampIndex(end, len) : len;
+    const s: i32 = offset !== undefined ? i32(clampIndex(offset, len)) : 0;
+    const e: i32 = end !== undefined ? i32(clampIndex(end, len)) : this.__len;
     if (s >= e) return this;
     if (typeof value === "number") {
       const byte = u8(Math.trunc(value) & 0xff);
-      super.fill(f64(byte), s, e);
+      const bytes = this.__bytes;
+      const from = this.__offset + s;
+      const to = this.__offset + e;
+      // (For a few, the runtime is not worth calling.)
+      if (to - from <= 12) {
+        for (let i = from; i < to; i++) bytes[i] = byte;
+      } else {
+        bytes[from] = byte;
+        __repeatBytes(bytes, from, to, 1);
+      }
       return this;
     }
     const pat: u8[] =
@@ -673,13 +682,13 @@ export class Buffer extends Uint8Array {
         ? viewBytes(value)
         : _core.strToBytes(value, encoding !== undefined ? encoding : "utf8");
     if (pat.length === 0) {
-      for (let i = i32(s); i < i32(e); i++) {
+      for (let i = s; i < e; i++) {
         this.__bytes[this.__offset + i] = u8(0);
       }
       return this;
     }
     let p: i32 = 0;
-    for (let i = i32(s); i < i32(e); i++) {
+    for (let i = s; i < e; i++) {
       this.__bytes[this.__offset + i] = pat[p];
       p++;
       if (p >= pat.length) p = 0;
@@ -720,13 +729,15 @@ export class Buffer extends Uint8Array {
     const given = typeof offset === "string" ? offset : typeof length === "string" ? length : encoding;
     const name = given ?? "utf8";
     const src = _core.strToBytes(str, name);
-    let n = i32(Math.min(src.length, room));
+    let n: i32 = src.length;
+    if (n > room) n = i32(room);
     // No part of a character of UTF-8.
     if (n < src.length && _core.isUtf8(name)) {
       while (n > 0 && (f64(src[n]) & 0xc0) === 0x80) n--;
     }
+    const bytes = this.__bytes;
     const to = this.__offset + i32(at);
-    __copyBytes(this.__bytes, to, src, 0, n);
+    __copyBytes(bytes, to, src, 0, n);
     return n;
   }
 

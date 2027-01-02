@@ -3,10 +3,32 @@
 
 use crate::runtime::string::{StrBuilder, Units};
 
-/// `text` with the characters that are no ASCII letters or digits nor in
-/// `keep` as escapes; `None` when it has half of a surrogate pair.
-pub fn encode(text: &Units<'_>, keep: &Units<'_>) -> Option<String> {
-    let kept = ascii_set(keep);
+/// ASCII characters, by code.
+type Set = [bool; 128];
+
+/// The characters `encodeURIComponent` leaves as they are, if `component`,
+/// or `encodeURI`.
+pub fn kept(component: bool) -> &'static Set {
+    const COMPONENT: Set = with_alphanumeric(b"-_.!~*'()");
+    const URI: Set = with_alphanumeric(b"-_.!~*'();,/?:@&=+$#");
+    if component {
+        &COMPONENT
+    } else {
+        &URI
+    }
+}
+
+/// Whether `text` has only characters that are `kept`.
+pub fn is_encoded(text: &Units<'_>, kept: &Set) -> bool {
+    match text {
+        Units::One(text) => text.iter().all(|&c| c < 128 && kept[usize::from(c)]),
+        Units::Two(text) => text.iter().all(|&c| c < 128 && kept[usize::from(c)]),
+    }
+}
+
+/// `text` with the characters that are not `kept` as escapes; `None` when it
+/// has half of a surrogate pair.
+pub fn encode(text: &Units<'_>, kept: &Set) -> Option<String> {
     let mut out = String::with_capacity(text.len() * 3);
     let mut i = 0;
     while i < text.len() {
@@ -34,9 +56,18 @@ pub fn encode(text: &Units<'_>, keep: &Units<'_>) -> Option<String> {
     Some(out)
 }
 
-/// `text` with its escapes as characters, but those of ASCII characters in
-/// `reserved`; `None` when one is malformed.
-pub fn decode(text: &Units<'_>, reserved: &Units<'_>) -> Option<StrBuilder> {
+/// Whether `text` has escapes.
+pub fn has_escapes(text: &Units<'_>) -> bool {
+    match text {
+        Units::One(text) => text.contains(&b'%'),
+        Units::Two(text) => text.contains(&u16::from(b'%')),
+    }
+}
+
+/// `text` with its escapes as characters, unless it is no `component`: then
+/// those that separate the parts of a URI stay. `None` when one is malformed.
+pub fn decode(text: &Units<'_>, component: bool) -> Option<StrBuilder> {
+    let reserved: &[u8] = if component { b"" } else { b";/?:@&=+$,#" };
     let hex = |i: usize| {
         let c = u8::try_from((i < text.len()).then(|| text.at(i))?).ok()?;
         char::from(c).to_digit(16)
@@ -57,11 +88,10 @@ pub fn decode(text: &Units<'_>, reserved: &Units<'_>) -> Option<StrBuilder> {
         let first = byte(i)?;
         let n = match first {
             0..=0x7F => {
-                let unit = u16::from(first);
-                if (0..reserved.len()).any(|k| reserved.at(k) == unit) {
+                if reserved.contains(&first) {
                     (i..i + 3).for_each(|k| out.push_unit(text.at(k)));
                 } else {
-                    out.push_unit(unit);
+                    out.push_unit(u16::from(first));
                 }
                 i += 3;
                 continue;
@@ -84,15 +114,17 @@ pub fn decode(text: &Units<'_>, reserved: &Units<'_>) -> Option<StrBuilder> {
 }
 
 /// The ASCII letters and digits, and the characters of `more`.
-fn ascii_set(more: &Units<'_>) -> [bool; 128] {
+const fn with_alphanumeric(more: &[u8]) -> Set {
     let mut set = [false; 128];
-    for (c, is) in (0u8..).zip(&mut set) {
-        *is = c.is_ascii_alphanumeric();
+    let mut c = 0;
+    while c < set.len() {
+        set[c] = (c as u8).is_ascii_alphanumeric();
+        c += 1;
     }
-    for i in 0..more.len() {
-        if let Some(is) = set.get_mut(more.at(i) as usize) {
-            *is = true;
-        }
+    let mut i = 0;
+    while i < more.len() {
+        set[more[i] as usize] = true;
+        i += 1;
     }
     set
 }

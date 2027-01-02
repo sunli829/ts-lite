@@ -470,7 +470,7 @@ impl Checker<'_> {
     }
 
     /// Pushes the values of `iterable` to `array`, of `elem`s, when they come
-    /// from a generator of these: by its `__all`, which has the library's
+    /// from a generator of these: by `__allOf`, which has the library's
     /// iterators give them at once. False when they do not.
     pub(crate) fn spread_generator(
         &mut self,
@@ -499,8 +499,11 @@ impl Checker<'_> {
         }
         let generator = self.check_expr(ctx, &generator, None);
         let generator = self.bind_temp(ctx, generator, out);
-        let all = expr_stmt(call(&generator, "__all", vec![array], span));
-        self.check_stmt(ctx, &all, out);
+        let (elem, returned, sent) = self.generator_args(ty).expect("a generator");
+        let args = [&generator, &array].map(|e| self.check_expr(ctx, e, None));
+        let types = [elem, returned, sent];
+        let all = self.call_prelude_fn_hir(PreludeFn::AllOf, &types, args.into(), span);
+        out.push(hir::Stmt::Expr(all));
         true
     }
 

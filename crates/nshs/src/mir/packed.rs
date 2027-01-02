@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mir::{
     table::{Lists, Table, Words},
-    CastTarget, Function, PrimKind, Program,
+    CastTarget, Function, PrimKind, Program, StrId,
 };
 
 /// An interface method with more implementing classes than this is called
@@ -44,6 +44,8 @@ pub struct Packed {
     class_init: Lists,
     /// By class: the classes whose objects are instances of it.
     pub instances: Lists,
+    /// By string literal: its length and 1, or 0 when it is not ASCII.
+    literals: Words,
     /// How many functions closures are made of, and array types there are:
     /// each has a type id, after those of the classes in this order.
     pub n_closures: u32,
@@ -108,6 +110,11 @@ impl Packed {
             ),
             class_init: Lists::new(init.map(Iterator::collect::<Vec<u32>>)),
             instances: Lists::new(crate::mir::instances(&prog.classes)),
+            literals: Words::new(
+                (prog.strings.iter())
+                    .map(|s| if s.is_ascii() { s.len() as u32 + 1 } else { 0 })
+                    .collect(),
+            ),
             n_closures: prog.funcs.iter().filter(|f| f.captures.is_some()).count() as u32,
             n_array_types: prog.array_types.len() as u32,
             casts: (prog.casts.iter())
@@ -137,6 +144,11 @@ impl Packed {
     pub fn class(&self, class: u32) -> (u32, bool) {
         let c = self.classes[class as usize];
         (c >> 1, c & 1 != 0)
+    }
+
+    /// The length of string literal `s`, when it is ASCII.
+    pub fn literal_len(&self, s: StrId) -> Option<u32> {
+        self.literals.get(s.0 as usize)?.checked_sub(1)
     }
 
     /// The non-zero words of a new object of `class`, with their offsets

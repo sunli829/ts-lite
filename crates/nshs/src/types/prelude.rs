@@ -112,6 +112,8 @@ pub(crate) enum PreludeFn {
     AsyncIterated,
     AsyncIteratedByName,
     ValuesOf,
+    /// `[...x]` of a generator.
+    AllOf,
     AsyncValuesOf,
     AwaitedValuesOf,
     NoSetter,
@@ -186,6 +188,7 @@ impl PreludeFn {
             Self::AsyncIterated => "__asyncIterated",
             Self::AsyncIteratedByName => "__asyncIteratedByName",
             Self::ValuesOf => "__valuesOf",
+            Self::AllOf => "__allOf",
             Self::AsyncValuesOf => "__asyncValuesOf",
             Self::AwaitedValuesOf => "__awaitedValuesOf",
             Self::NoSetter => "__noSetter",

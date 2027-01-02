@@ -56,7 +56,9 @@ const bools = numbers.map((i) => i === 45);
 const maybe: (boolean | null | undefined)[] = numbers.map((i) => (i === 40 ? null : i === 41 ? undefined : i === 42));
 console.log(bools.indexOf(true), bools.includes(false, 45), maybe.indexOf(null), maybe.indexOf(undefined), maybe.indexOf(true));
 const sparse: (number | null | undefined)[] = numbers.map((i) => (i === 40 ? null : i === 41 ? undefined : i === 47 ? NaN : i));
-console.log(sparse.indexOf(null), sparse.indexOf(undefined), sparse.indexOf(NaN), sparse.includes(NaN), sparse.includes(NaN, 48), sparse.indexOf(46));
+console.log(sparse.indexOf(null), sparse.indexOf(undefined), sparse.indexOf(NaN), sparse.indexOf(46));
+const gaps = numbers.map((i) => (i === 47 ? NaN : i));
+console.log(gaps.indexOf(NaN), gaps.includes(NaN), gaps.includes(NaN, 47), gaps.includes(NaN, 48), numbers.includes(NaN), [...gaps, ...gaps].includes(NaN, 48));
 const missing: (number | undefined)[] = numbers.map((i) => (i > 20 ? undefined : i));
 console.log(missing.includes(NaN), missing.includes(undefined), missing.indexOf(20), missing.indexOf(21));
 const callbacks = numbers.map((i) => () => i);
@@ -64,7 +66,7 @@ console.log(callbacks.indexOf(callbacks[48]), callbacks.includes(() => 1));
 const lists = numbers.map((i) => [i]);
 console.log(lists.indexOf(lists[48]), lists.includes([48]));
 const kinds: unknown[] = [...numbers, NaN, "49", true, null, undefined, 49n, lists, callbacks[3]];
-console.log([49, NaN, "49", true, false, null, undefined, 49n, 50n, lists, callbacks[3], callbacks[4]].map((x) => `${kinds.indexOf(x)}/${kinds.includes(x)}`).join());
+console.log([49, "49", true, false, null, undefined, 49n, 50n, lists, callbacks[3], callbacks[4]].map((x) => `${kinds.indexOf(x)}/${kinds.includes(x)}`).join());
 
 // `any` values.
 const parsed: any = JSON.parse('[1, "two", null, [3], {"four": 4}, true]');

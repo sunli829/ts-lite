@@ -282,20 +282,20 @@ function __uriResult(s: string | undefined): string {
 
 /** `uriComponent` with all but `A-Z a-z 0-9 - _ . ! ~ * ' ( )` as `%XX` escapes of their UTF-8 bytes. */
 function encodeURIComponent(uriComponent: string | number | boolean): string {
-  return __uriResult(__string_encodeUri(`${uriComponent}`, "-_.!~*'()"));
+  return __uriResult(__string_encodeUri(`${uriComponent}`, true));
 }
 
 /** `uri` with all but letters, digits and `- _ . ! ~ * ' ( ) ; , / ? : @ & = + $ #` as `%XX` escapes. */
 function encodeURI(uri: string): string {
-  return __uriResult(__string_encodeUri(uri, "-_.!~*'();,/?:@&=+$#"));
+  return __uriResult(__string_encodeUri(uri, false));
 }
 
 /** `encodedURIComponent` with its `%XX` escapes decoded (a `URIError` if malformed). */
 function decodeURIComponent(encodedURIComponent: string): string {
-  return __uriResult(__string_decodeUri(encodedURIComponent, ""));
+  return __uriResult(__string_decodeUri(encodedURIComponent, true));
 }
 
 /** `encodedURI` with its `%XX` escapes decoded, but those of `; / ? : @ & = + $ , #`. */
 function decodeURI(encodedURI: string): string {
-  return __uriResult(__string_decodeUri(encodedURI, ";/?:@&=+$,#"));
+  return __uriResult(__string_decodeUri(encodedURI, false));
 }

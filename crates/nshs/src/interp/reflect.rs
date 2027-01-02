@@ -132,7 +132,6 @@ pub(crate) unsafe fn program_intrinsic(
                 }
                 Ok(u64::from(sorts))
             }
-            Intrinsic::Interpreted => Ok(1),
             Intrinsic::HashFind => {
                 let at = super::hash_table::find_value(heap, [a[0], a[1], a[2]], a[3]);
                 Ok(at as u32 as u64)

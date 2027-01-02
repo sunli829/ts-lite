@@ -71,6 +71,31 @@ pub(super) unsafe extern "C" fn parse_int_h(s: u64, radix: f64) -> f64 {
     unsafe { crate::runtime::parse_int_raw(s, radix) }
 }
 
+pub(super) unsafe extern "C" fn bytes_copy_h(
+    bytes: u64,
+    source: u64,
+    to: i32,
+    from: i32,
+    count: i32,
+) -> u32 {
+    unsafe { crate::runtime::bytes::copy(bytes, source, [to, from, count]).is_ok() as u32 }
+}
+
+pub(super) unsafe extern "C" fn bytes_grow_h(ctx: *mut VmCtx, bytes: u64, count: i32) {
+    unsafe {
+        match env(ctx).heap.bytes_grow(bytes, count) {
+            Ok(()) => {
+                safepoint(ctx, 0);
+            }
+            Err(err) => raise(ctx, err),
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn bytes_repeat_h(bytes: u64, from: i32, end: i32, size: i32) -> u32 {
+    unsafe { crate::runtime::bytes::repeat(bytes, [from, end, size]).is_ok() as u32 }
+}
+
 pub(super) unsafe extern "C" fn regex_exec_parts_h(
     ctx: *mut VmCtx,
     handle: f64,

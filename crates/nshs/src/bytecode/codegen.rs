@@ -39,9 +39,18 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     // (Registers on several threads; the code in order, sharing constants.)
     for batch in prog.funcs.chunks(REGALLOC_BATCH) {
         let allocs = crate::diagnostics::timing::part("bytecode: regalloc", || {
-            mir::par::map(batch, |_, f| crate::bytecode::regalloc::allocate(f))
+            mir::par::map(batch, |_, f| {
+                let own = mir::asks_interpreted(f).then(|| {
+                    let mut f = Box::new(f.clone());
+                    mir::settle_interpreted(&mut f, true);
+                    f
+                });
+                let alloc = crate::bytecode::regalloc::allocate(own.as_deref().unwrap_or(f));
+                (own, alloc)
+            })
         });
-        for (f, alloc) in batch.iter().zip(allocs) {
+        for (f, (own, alloc)) in batch.iter().zip(allocs) {
+            let f = own.as_deref().unwrap_or(f);
             let (func, info) = gen_function(f, alloc, &mut consts)?;
             funcs.push(func);
             infos.push(info);
@@ -346,8 +355,6 @@ enum Test {
     None,
     Compare(CmpOp, MTy, mir::Var, mir::Var),
     CompareImm(CmpOp, mir::Var, i16),
-    /// Nothing either: the condition holds ([`mir::Intrinsic::Interpreted`]).
-    Always,
     /// A `test` of [`Op::NullTest`].
     Null(u8, mir::Var),
 }
@@ -388,10 +395,6 @@ fn fuse_branch_test(
     };
     let last = (block.insts.last()).filter(|i| i.def() == Some(*cond) && !live_out.contains(*cond));
     match last {
-        Some(Inst::Intrinsic {
-            op: mir::Intrinsic::Interpreted,
-            ..
-        }) => (Test::Always, n - 1),
         Some(Inst::TypeTest { src, test, .. }) if f.vars[src.0 as usize].prim().is_none() => {
             match null_test(test) {
                 Some(test) => (Test::Null(test, *src), n - 1),
@@ -400,15 +403,17 @@ fn fuse_branch_test(
         }
         Some(&Inst::Compare {
             op,
-            ty: ty @ (MTy::I32 | MTy::F64),
+            ty: ty @ (MTy::I32 | MTy::F64 | MTy::Str),
             lhs,
             rhs,
             ..
         }) if allow_rel_jumps => {
             use CmpOp::*;
             let ordered = matches!(op, Lt | Le | Gt | Ge);
-            if ty == MTy::F64 && !ordered {
-                return (Test::None, n);
+            match ty {
+                MTy::F64 if !ordered => return (Test::None, n),
+                MTy::Str if ordered => return (Test::None, n),
+                _ => {}
             }
             // With an `i32` constant just before it.
             if let (
@@ -500,11 +505,6 @@ fn gen_term(
         code.push(op);
     };
     match term {
-        Terminator::Branch { then: t, .. } if matches!(test, Test::Always) => {
-            if t.0 as usize != next {
-                jump(code, Op::Jmp { t: 0 }, *t);
-            }
-        }
         Terminator::Jump(t) => {
             if t.0 as usize != next {
                 jump(code, Op::Jmp { t: 0 }, *t);
@@ -513,7 +513,6 @@ fn gen_term(
         Terminator::Branch { cond, then, else_ } => {
             // The jump when the condition is `when`.
             let op = |when: bool| match test {
-                Test::Always => unreachable!("a jump"),
                 Test::None if when => Op::JmpIf {
                     c: reg(*cond),
                     t: 0,
@@ -615,6 +614,8 @@ fn patch_jumps(
             | Op::JmpGtI32 { rel, .. }
             | Op::JmpEqI32 { rel, .. }
             | Op::JmpNeI32 { rel, .. }
+            | Op::JmpEqStr { rel, .. }
+            | Op::JmpNeStr { rel, .. }
             | Op::JmpLtF64 { rel, .. }
             | Op::JmpNotLtF64 { rel, .. }
             | Op::JmpLeF64 { rel, .. }
@@ -1718,6 +1719,8 @@ fn jmp_cmp(op: CmpOp, ty: MTy, a: Reg, b: Reg, jump_if_true: bool) -> Op {
         (MTy::I32, Eq, false) => Op::JmpNeI32 { a, b, rel: 0 },
         (MTy::I32, Ne, true) => Op::JmpNeI32 { a, b, rel: 0 },
         (MTy::I32, Ne, false) => Op::JmpEqI32 { a, b, rel: 0 },
+        (MTy::Str, Eq, true) | (MTy::Str, Ne, false) => Op::JmpEqStr { a, b, rel: 0 },
+        (MTy::Str, Eq, false) | (MTy::Str, Ne, true) => Op::JmpNeStr { a, b, rel: 0 },
         // IEEE-754 float: preserve NaN semantics by inverting via
         // `NotLt`/`NotLe`.
         (MTy::F64, Lt, true) => Op::JmpLtF64 { a, b, rel: 0 },

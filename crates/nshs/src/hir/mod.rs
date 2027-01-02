@@ -582,8 +582,9 @@ pub enum Stmt {
         label: LabelId,
         pre_cond: Option<Expr>,
         body: Vec<Stmt>,
-        update: Option<Expr>,
-        post_cond: Option<Expr>,
+        // (Boxed, as the largest statement gives all of them its size.)
+        update: Option<Box<Expr>>,
+        post_cond: Option<Box<Expr>>,
     },
     /// A labeled block that is not a loop; `break label` leaves it.
     Labeled {
@@ -1042,9 +1043,6 @@ pub enum Intrinsic {
     HashStr,
     HashRef,
     HashValue,
-    /// Whether the interpreter runs this (see `interp::hash_table`): native
-    /// code is faster in the loops of the prelude than in calls.
-    Interpreted,
     /// The entry of a key in a `Map`, or -1 less the place for it:
     /// `HashFind(slots, keys, live, key)`, `HashFindNum` of a number.
     HashFind,
@@ -1147,7 +1145,7 @@ pub enum Intrinsic {
     /// `DateIso(text)`: the time of a date in the format of ISO, NaN for
     /// other text.
     DateIso,
-    /// `UriEncode(text, kept)`, `UriDecode(text, reserved)`: with the other
+    /// `UriEncode(text, component)`, `UriDecode(text, component)`: with
     /// characters as `%XX` escapes, and back; `undefined` when malformed.
     UriEncode,
     UriDecode,
@@ -1198,6 +1196,9 @@ pub enum Intrinsic {
     /// is a number, not in a box.
     ArrayFind,
     ArrayFindNumber,
+    /// Whether the interpreter runs this: `Interpreted()`. Known when code is
+    /// made ([`crate::mir::settle_interpreted`]).
+    Interpreted,
     /// The elements' strings joined: `ArrayJoined(array, separator)`;
     /// `undefined` when code of the program may have to make them.
     ArrayJoined,
@@ -1248,9 +1249,11 @@ pub enum Intrinsic {
     /// Whole ranges of byte memory: `BytesCopy(bytes, to, source, from,
     /// count)` copies `count` bytes of the `u8[]` `source` from `from` on to
     /// `to` in `bytes`, which may be `source` (the ranges may overlap); one
-    /// outside either is a `RangeError`. `BytesGrow(bytes, count)` appends
-    /// `count` zeros.
+    /// outside either is a `RangeError`. `BytesRepeat(bytes, from, end, size)`
+    /// fills `from..end` with the first `size` bytes of it, over and over.
+    /// `BytesGrow(bytes, count)` appends `count` zeros.
     BytesCopy,
+    BytesRepeat,
     BytesGrow,
     /// `SetLength(target, length)`: assigns the `length` of an array or a
     /// string (`Heap::set_length`: shortens an array; a `RangeError` for a
@@ -1319,7 +1322,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 122] = {
+    pub const ALL: [Intrinsic; 123] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1360,7 +1363,6 @@ impl Intrinsic {
             HashStr,
             HashRef,
             HashValue,
-            Interpreted,
             HashFind,
             HashFindNum,
             HashFindWeak,
@@ -1414,6 +1416,7 @@ impl Intrinsic {
             ArraySortText,
             ArrayFind,
             ArrayFindNumber,
+            Interpreted,
             ArrayJoined,
             ArrayExtra,
             ArraySetExtra,
@@ -1442,6 +1445,7 @@ impl Intrinsic {
             BytesElemIndex,
             BytesElemSlot,
             BytesCopy,
+            BytesRepeat,
             BytesGrow,
             SetLength,
         ]
