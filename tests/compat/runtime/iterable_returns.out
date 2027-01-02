@@ -1,0 +1,23 @@
+finally
+finally
+finally
+[ 'a', 'b' ] [ 'a', 'b' ] [ 'a', 'b' ]
+finally
+finally
+finally
+a a 2
+[ 1, 2 ] [ 3 ] [ 'a', 'b' ] [ [ 1, 'x' ] ]
+finally
+{ value: 'a', done: false } { value: 'b', done: false } { value: 1, done: true } { value: undefined, done: true }
+finally
+A { value: 5, done: true }
+finally
+a b
+finally
+{ value: 'a', done: false } { value: 7, done: true }
+{ value: 0, done: false } { value: 4, done: false } { value: 'total 11', done: true }
+[ 'x', 'y', 'z' ] p
+1 number n 1,2 object undefined
+5 5.0
+42 42
+4 true

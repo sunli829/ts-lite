@@ -14,6 +14,7 @@ use crate::{
         class::MethodInfo,
         defaults::Given,
         hir_build::mk,
+        iface::conform::gives_iterator,
         prelude::{PreludeClass, PreludeFn},
         synth::{return_call, Params},
         Checker,
@@ -385,6 +386,21 @@ impl Checker<'_> {
         (!d.has_errors() && value.ty == ret).then(|| return_call(value, ret))
     }
 
+    /// [`Checker::return_converted`], for the iterator method of an iterable
+    /// if `iterates`: then `call` may give a generator that returns something
+    /// where one that returns nothing is expected.
+    fn iterator_result(
+        &mut self,
+        call: hir::Expr,
+        ret: Ty,
+        iterates: bool,
+    ) -> Option<Vec<hir::Stmt>> {
+        self.iterates = iterates;
+        let body = self.return_converted(call, ret);
+        self.iterates = false;
+        body
+    }
+
     /// Whether a result of type `from` may be a `to`, checked at run time.
     pub(crate) fn result_narrows(&mut self, from: Ty, to: Ty) -> bool {
         let result = mk(
@@ -430,6 +446,7 @@ impl Checker<'_> {
     /// (Promises too, which convert nowhere else: an `async` method returns
     /// one of whatever its body does.)
     pub(crate) fn convert_result(&mut self, mut call: hir::Expr, ret: Ty) -> hir::Expr {
+        let iterates = std::mem::take(&mut self.iterates);
         let span = call.span;
         if self.same_repr_subtype(call.ty, ret) {
             call.ty = ret;
@@ -459,6 +476,20 @@ impl Checker<'_> {
                 };
                 let it = self.coerce(call, protocol);
                 return self.call_prelude_fn_hir(iterated, &[elem], vec![it], span);
+            }
+            if iterates {
+                // (`Generator<string, number>`: the iterator of an `Iterable`
+                // has no use for what it returns.)
+                let (same, d) = self.speculate(|c| c.coerce(call.clone(), ret));
+                if !d.has_errors() {
+                    self.diags.extend(d);
+                    return same;
+                }
+                let (it, d) = self.speculate(|c| c.coerce(call.clone(), protocol));
+                if !d.has_errors() {
+                    self.diags.extend(d);
+                    return self.call_prelude_fn_hir(iterated, &[elem], vec![it], span);
+                }
             }
         }
         let (from, to) = match (self.promise_elem(call.ty), self.promise_elem(ret)) {
@@ -513,13 +544,14 @@ impl Checker<'_> {
 
     /// Whether calls made with signature `want` can be passed on to a method
     /// of signature `have`: that of a class, or any without default values.
-    /// Its result may be narrower when `narrow`: checked at run time.
+    /// Its result may be narrower when `narrow`: checked at run time. Both are
+    /// of iterator methods when `iterates`.
     pub(crate) fn signature_converts(
         &mut self,
         have: &Signature,
         want: &Signature,
         method: Option<(usize, &MethodInfo)>,
-        narrow: bool,
+        [narrow, iterates]: [bool; 2],
     ) -> bool {
         let params = Params::function(&want.params, Span::default());
         let Some((given, _)) = self.method_args(&params, have, want, method.map(|m| m.1)) else {
@@ -536,7 +568,7 @@ impl Checker<'_> {
             Span::default(),
         );
         complete
-            && (self.return_converted(result, want.ret).is_some()
+            && (self.iterator_result(result, want.ret, iterates).is_some()
                 || narrow && self.result_narrows(have.ret, want.ret))
     }
 
@@ -594,7 +626,8 @@ impl Checker<'_> {
             .expect("the default values of a method that fits");
         let call = mk(ExprKind::Call { func, args }, given_ret, Span::default());
         let call = self.narrow_expr(call, have.ret);
-        let mut body = match self.return_converted(call.clone(), want.ret) {
+        let iterates = gives_iterator(&m.name);
+        let mut body = match self.iterator_result(call.clone(), want.ret, iterates) {
             Some(body) => body,
             None => return_call(self.narrowed_result(call, want.ret), want.ret),
         };
@@ -626,7 +659,7 @@ impl Checker<'_> {
         let slot = m.slot;
         let call = ExprKind::CallVirtual { slot, args };
         let call = mk(call, have.ret, Span::default());
-        let body = self.return_converted(call, want.ret)?;
+        let body = self.iterator_result(call, want.ret, gives_iterator(&m.name))?;
         let name = format!("{}#view", self.funcs[m.func.0 as usize].name);
         let id = self.build_func(name, params, want.ret, body, &[]);
         // (Its `this` is not of the class: a use of a view.)

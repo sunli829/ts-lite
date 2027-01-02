@@ -6,6 +6,7 @@ use crate::{
     hir::{ExprKind, Place, Ty},
     types::{
         hir_build::mk,
+        iface::conform::takes_all,
         signature::Signature,
         synth::{return_call, Params},
         Checker,
@@ -99,7 +100,7 @@ impl Checker<'_> {
             let v = entry.arg(0);
             let value = if self.fn_field_converts(want, field_ty) {
                 self.coerce(v, field_ty)
-            } else if want == Ty::Unknown || self.by_name_fits_deep(field_ty, want) {
+            } else if takes_all(want) || self.by_name_fits_deep(field_ty, want) {
                 // Check a wider value before writing the narrower field.
                 self.as_cast(v, field_ty, Span::default())
             } else if field_ty.within(want) {

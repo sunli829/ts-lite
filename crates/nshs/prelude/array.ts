@@ -400,9 +400,18 @@ Array.prototype.includes = function <T>(
   searchElement: T,
   fromIndex: number = 0,
 ): boolean {
-  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
-    const y = this[i];
-    if (y === searchElement || (y !== y && searchElement !== searchElement)) {
+  const from: i32 = __arrayIndex(fromIndex, this.length);
+  if (searchElement !== searchElement) {
+    for (let i = from; i < this.length; i++) {
+      const y = this[i];
+      if (y !== y) {
+        return true;
+      }
+    }
+    return false;
+  }
+  for (let i = from; i < this.length; i++) {
+    if (this[i] === searchElement) {
       return true;
     }
   }

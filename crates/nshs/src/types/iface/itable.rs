@@ -4,7 +4,7 @@
 use std::{ops::Range, rc::Rc};
 
 use super::{
-    conform::{optional_field, Slot},
+    conform::{optional_field, takes_all, Slot},
     Members,
 };
 use crate::{
@@ -1235,7 +1235,7 @@ impl Checker<'_> {
                 }
                 // A tag needs the exact literal check even through `unknown`.
                 Some((_, f))
-                    if (params[0] == Ty::Unknown || f.ty.within(params[0]))
+                    if (takes_all(params[0]) || f.ty.within(params[0]))
                         && self.is_tag(class, prop) =>
                 {
                     self.dyn_setter_thunk(class, prop, params[0])
