@@ -16,6 +16,9 @@
 //! [`ConvOp::NullSafeAddr`], which stands a zeroed object in for a missing
 //! one, and its value is used only where the check has passed.
 //!
+//! A field read behind a test of the object's type is not valid for every
+//! object and stays behind it ([`crate::mir::guards`]).
+//!
 //! A variable non-null because of a check in the loop (the receiver of an
 //! inlined method, a copy of the object checked before the call) is not known
 //! to be when its copy has moved ahead of that check. The loop then reads what
@@ -30,6 +33,7 @@ use crate::{
     diagnostics::map::HashSet,
     mir::{
         cfg::{def_counts, dominators, goes_back, preds},
+        guards::{Guards, Types},
         nullcheck::makes_non_null,
         par,
         small::SmallMap,
@@ -40,12 +44,16 @@ use crate::{
 /// Moves loop-invariant instructions to loop preheaders; whether anything
 /// moved.
 pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
+    let types = Types {
+        classes: &prog.classes,
+        casts: &prog.casts,
+    };
     par::any_mut(&mut prog.funcs, |f| {
         let mut changed = false;
         // Rounds: what moved out of an inner loop may move out of the
         // outer one.
         for _ in 0..4 {
-            if !hoist_in_func(f) {
+            if !hoist_in_func(f, types) {
                 break;
             }
             changed = true;
@@ -54,7 +62,7 @@ pub fn hoist_loop_invariants(prog: &mut Program) -> bool {
     })
 }
 
-fn hoist_in_func(f: &mut Function) -> bool {
+fn hoist_in_func(f: &mut Function, types: Types) -> bool {
     let n = f.blocks.len();
     if n == 0 || !goes_back(f) {
         return false;
@@ -86,7 +94,7 @@ fn hoist_in_func(f: &mut Function) -> bool {
         if f.blocks[pre].term != Terminator::Jump(crate::mir::BlockId(header as u32)) {
             continue;
         }
-        changed |= hoist_loop(f, &body, pre, &defs);
+        changed |= hoist_loop(f, types, &body, (pre, header), &defs);
     }
     changed
 }
@@ -104,7 +112,15 @@ fn loop_body(header: usize, latches: &[usize], preds: &crate::mir::cfg::Preds) -
     body
 }
 
-fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32]) -> bool {
+/// Moves what it can out of the loop of blocks `body` with header `header` to
+/// `pre`; whether anything moved.
+fn hoist_loop(
+    f: &mut Function,
+    types: Types,
+    body: &HashSet<usize>,
+    (pre, header): (usize, usize),
+    defs: &[u32],
+) -> bool {
     let mut blocks: Vec<usize> = body.iter().copied().collect();
     blocks.sort_unstable();
     let mut calls = false;
@@ -133,6 +149,10 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
             }
         }
     }
+    // (Only field reads ask.)
+    let mut reads = blocks.iter().flat_map(|&b| &f.blocks[b].insts);
+    let reads = !calls && reads.any(|i| matches!(i, Inst::FieldGet { .. }));
+    let mut guards = reads.then(|| Guards::new(f, types, header, &blocks, defs));
     let mut moved = false;
     // What the variables set by the copies that moved are copies of.
     let mut copies: SmallMap<Var, Var> = SmallMap::default();
@@ -163,13 +183,20 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                             matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
                         }
                         Inst::GlobalGet { global, .. } => !calls && !global_sets.contains(global),
-                        Inst::FieldGet { object, offset, .. } => {
+                        Inst::FieldGet {
+                            object,
+                            offset,
+                            class,
+                            ..
+                        } => {
                             !calls
                                 && !field_sets.contains(offset)
                                 && (f.is_non_null(*object)
                                     || (f.vars[object.0 as usize] == MTy::Ref
                                         && offset + 8 <= NULL_SAFE_BYTES))
                                 && !inst.effects(f).may_fail
+                                && (guards.as_mut())
+                                    .is_some_and(|g| g.allows(b, *object, *offset, *class))
                         }
                         _ => false,
                     };

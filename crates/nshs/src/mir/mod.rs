@@ -17,6 +17,7 @@ mod escape;
 mod first_values;
 mod flow;
 mod fold;
+mod guards;
 mod inline;
 mod inst;
 mod int_arith;

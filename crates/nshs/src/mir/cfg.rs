@@ -16,6 +16,26 @@ pub(crate) struct Preds {
     list: Vec<usize>,
 }
 
+impl Preds {
+    /// Those of `n` blocks, by the ways from one to another.
+    pub(crate) fn new(n: usize, edges: impl Iterator<Item = (usize, usize)> + Clone) -> Self {
+        // (The start of the next block's, until the list is filled.)
+        let mut starts = vec![0u32; n + 2];
+        for (_, t) in edges.clone() {
+            starts[t + 2] += 1;
+        }
+        for i in 2..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut list = vec![0; starts[starts.len() - 1] as usize];
+        for (b, t) in edges {
+            list[starts[t + 1] as usize] = b;
+            starts[t + 1] += 1;
+        }
+        Self { starts, list }
+    }
+}
+
 impl std::ops::Index<usize> for Preds {
     type Output = [usize];
 
@@ -38,22 +58,11 @@ pub(crate) fn preds(f: &Function, handlers: bool) -> Preds {
         }
         to.into_iter().flatten()
     };
-    // (The start of the next block's, until the list is filled.)
-    let mut starts = vec![0u32; f.blocks.len() + 2];
-    for t in f.blocks.iter().flat_map(targets) {
-        starts[t + 2] += 1;
-    }
-    for i in 2..starts.len() {
-        starts[i] += starts[i - 1];
-    }
-    let mut list = vec![0; starts[starts.len() - 1] as usize];
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for t in targets(b) {
-            list[starts[t + 1] as usize] = bi;
-            starts[t + 1] += 1;
-        }
-    }
-    Preds { starts, list }
+    let edges = f.blocks.iter().enumerate();
+    Preds::new(
+        f.blocks.len(),
+        edges.flat_map(|(bi, b)| targets(b).map(move |t| (bi, t))),
+    )
 }
 
 /// The blocks of `f`, each with the one it comes after when that alone leads
