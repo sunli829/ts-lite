@@ -131,7 +131,7 @@ macro_rules! walks {
                     stmts = [Some(then), Some(else_), None];
                 }
                 S::Loop { pre_cond, body, update, post_cond, .. } => {
-                    exprs = [pre_cond.$as_opt(), update.$as_opt(), post_cond.$as_opt()];
+                    exprs = [pre_cond.$as_opt(), update.$as_opt().map(|x| &$($mut)? **x), post_cond.$as_opt().map(|x| &$($mut)? **x)];
                     stmts[0] = Some(body);
                 }
                 S::Labeled { body, .. } | S::Block(body) => stmts[0] = Some(body),

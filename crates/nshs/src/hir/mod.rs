@@ -582,8 +582,9 @@ pub enum Stmt {
         label: LabelId,
         pre_cond: Option<Expr>,
         body: Vec<Stmt>,
-        update: Option<Expr>,
-        post_cond: Option<Expr>,
+        // (Boxed, as the largest statement gives all of them its size.)
+        update: Option<Box<Expr>>,
+        post_cond: Option<Box<Expr>>,
     },
     /// A labeled block that is not a loop; `break label` leaves it.
     Labeled {

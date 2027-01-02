@@ -835,6 +835,23 @@ impl Checker<'_> {
                 let props_only = (t.is_structural() || self.class_index(t).is_some())
                     && self.index_type(t).is_none()
                     && self.ctor_sig_of(t).is_none();
+                // (Of a union of object types: the properties all of them
+                // have.)
+                let of_objects = t.is_union()
+                    && t.flat().members().into_iter().all(|m| {
+                        (m.is_structural() || self.class_index(m).is_some())
+                            && m.elem().is_none()
+                            && !m.is_tuple()
+                            && self.index_type(m).is_none()
+                            && self.ctor_sig_of(m).is_none()
+                    });
+                if of_objects {
+                    let names = self.key_literals(t);
+                    return match names.is_empty() {
+                        true => Ty::Never,
+                        false => Ty::literal(Ty::Str, names.into_iter().map(Lit::Str).collect()),
+                    };
+                }
                 match self.property_names(t) {
                     Some(names) if props_only && !names.is_empty() => {
                         Ty::literal(Ty::Str, names.into_iter().map(Lit::Str).collect())
@@ -1326,6 +1343,10 @@ impl Checker<'_> {
                     // (No type says what a generic one is.)
                     None if self.has_generic_method(obj, &n) => tys.push(Ty::Any),
                     None => {
+                        if let Some(t) = self.early_property(obj, &n) {
+                            tys.push(t);
+                            continue;
+                        }
                         self.error(
                             codes::NO_PROPERTY,
                             format!("type `{obj}` has no property `{n}`"),

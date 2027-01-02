@@ -394,15 +394,17 @@ fn fuse_branch_test(
         }
         Some(&Inst::Compare {
             op,
-            ty: ty @ (MTy::I32 | MTy::F64),
+            ty: ty @ (MTy::I32 | MTy::F64 | MTy::Str),
             lhs,
             rhs,
             ..
         }) if allow_rel_jumps => {
             use CmpOp::*;
             let ordered = matches!(op, Lt | Le | Gt | Ge);
-            if ty == MTy::F64 && !ordered {
-                return (Test::None, n);
+            match ty {
+                MTy::F64 if !ordered => return (Test::None, n),
+                MTy::Str if ordered => return (Test::None, n),
+                _ => {}
             }
             // With an `i32` constant just before it.
             if let (
@@ -603,6 +605,8 @@ fn patch_jumps(
             | Op::JmpGtI32 { rel, .. }
             | Op::JmpEqI32 { rel, .. }
             | Op::JmpNeI32 { rel, .. }
+            | Op::JmpEqStr { rel, .. }
+            | Op::JmpNeStr { rel, .. }
             | Op::JmpLtF64 { rel, .. }
             | Op::JmpNotLtF64 { rel, .. }
             | Op::JmpLeF64 { rel, .. }
@@ -1706,6 +1710,8 @@ fn jmp_cmp(op: CmpOp, ty: MTy, a: Reg, b: Reg, jump_if_true: bool) -> Op {
         (MTy::I32, Eq, false) => Op::JmpNeI32 { a, b, rel: 0 },
         (MTy::I32, Ne, true) => Op::JmpNeI32 { a, b, rel: 0 },
         (MTy::I32, Ne, false) => Op::JmpEqI32 { a, b, rel: 0 },
+        (MTy::Str, Eq, true) | (MTy::Str, Ne, false) => Op::JmpEqStr { a, b, rel: 0 },
+        (MTy::Str, Eq, false) | (MTy::Str, Ne, true) => Op::JmpNeStr { a, b, rel: 0 },
         // IEEE-754 float: preserve NaN semantics by inverting via
         // `NotLt`/`NotLe`.
         (MTy::F64, Lt, true) => Op::JmpLtF64 { a, b, rel: 0 },

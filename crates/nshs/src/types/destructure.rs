@@ -408,7 +408,7 @@ impl Checker<'_> {
         value: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
-        if let Some(x) = self.assign_array_literal(ctx, pattern, value, span) {
+        if let Some(x) = self.assign_array_literal(ctx, pattern, value, false, span) {
             return x;
         }
         if let Some(filled) = with_missing(pattern, value) {
@@ -420,6 +420,26 @@ impl Checker<'_> {
             }
             *ctx = before;
             return self.assign_pattern(ctx, pattern, &filled, span);
+        }
+        // (`[this.at, this.alpha] = [at, alpha]`, values of several types:
+        // each is checked against its own target, as those of variables.)
+        if matches!(pattern, ast::Pattern::Array { .. })
+            && matches!(value.kind, ast::ExprKind::Array(_))
+        {
+            let before = ctx.clone();
+            let (x, d) = self.speculate(|c| c.assign_pattern(ctx, pattern, value, span));
+            if !d.has_errors() {
+                self.diags.extend(d);
+                return x;
+            }
+            *ctx = before.clone();
+            let (y, e) =
+                self.speculate(|c| c.assign_array_literal(ctx, pattern, value, true, span));
+            if let Some(y) = y.filter(|_| !e.has_errors()) {
+                self.diags.extend(e);
+                return y;
+            }
+            *ctx = before;
         }
         self.assign_pattern(ctx, pattern, value, span)
     }
@@ -448,12 +468,14 @@ impl Checker<'_> {
     /// `[a, b] = [x, y]` with variables: each value checked against its
     /// variable's type (as TypeScript types the literal by the pattern:
     /// `[outcome, note] = ["abort", "low"]` for `outcome: Outcome`), all
-    /// evaluated before any is assigned.
+    /// evaluated before any is assigned. `any_target`: also with properties
+    /// and elements, whose types are those they are read with.
     fn assign_array_literal(
         &mut self,
         ctx: &mut FnCtx,
         pattern: &ast::Pattern,
         value: &ast::Expr,
+        any_target: bool,
         span: Span,
     ) -> Option<hir::Expr> {
         let (
@@ -483,7 +505,18 @@ impl Checker<'_> {
                 return None;
             };
             let ast::ExprKind::Ident(id) = &t.kind else {
-                return None;
+                if !any_target {
+                    return None;
+                }
+                // (As declared, not as narrowed here.)
+                let mut at = ctx.clone();
+                self.forget_target(&mut at, t);
+                let (x, d) = self.speculate(|c| c.check_expr(&mut at, t, None));
+                if d.has_errors() || !x.ty.is_value() {
+                    return None;
+                }
+                targets.push((t, x.ty));
+                continue;
             };
             let ty = match self.resolve_name(ctx, &id.name)? {
                 Binding::Local { id, .. } => ctx.locals[id.0 as usize].ty,

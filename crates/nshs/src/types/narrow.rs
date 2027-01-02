@@ -1025,10 +1025,9 @@ impl Checker<'_> {
                 }
                 true
             };
+            // (Also when no object may be missing: the test is still one of
+            // the plain chain.)
             let (found, plain) = self.chain_object_facts(ctx, x);
-            if found.is_empty() {
-                continue;
-            }
             let saved = ctx.narrow.clone();
             self.apply_facts(ctx, &found);
             let plain = if is_typeof {
