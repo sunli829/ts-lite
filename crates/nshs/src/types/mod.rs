@@ -648,6 +648,9 @@ struct Checker<'a> {
     narrowed_ifaces: HashSet<Ty>,
     /// Matching a class with one of `narrowed_ifaces`.
     narrow_results: bool,
+    /// The result converted next is what the iterator method of an iterable
+    /// gives ([`Checker::iterator_result`]).
+    iterates: bool,
     /// The classes whose objects are used as an object type with optional
     /// properties they may lack, with that type (trials among them), see
     /// `Checker::open_partial_ifaces`.
@@ -1386,6 +1389,7 @@ impl<'a> Checker<'a> {
             indexed_objects: HashMap::default(),
             narrowed_ifaces: HashSet::default(),
             narrow_results: false,
+            iterates: false,
             partial_uses: HashSet::default(),
             sticky_opened: HashSet::default(),
             called_dynamically: HashSet::default(),

@@ -20,10 +20,15 @@ pub(crate) fn optional_field(t: Ty) -> bool {
     t.has_member(Ty::Undefined)
 }
 
-/// Any stored value can be read as `unknown`. Unlike `Ty::within`, this
-/// does not imply that the interface and field share a representation.
+/// Any stored value can be read as `unknown` or `any`. Unlike `Ty::within`,
+/// this does not imply that the interface and field share a representation.
 fn fits_unknown(have: Ty, want: Ty) -> bool {
-    want == Ty::Unknown && have.is_value()
+    takes_all(want) && have.is_value()
+}
+
+/// Whether a property of type `t` holds any value.
+pub(super) fn takes_all(t: Ty) -> bool {
+    matches!(t, Ty::Unknown | Ty::Any)
 }
 
 /// Whether a class field of type `have`, not of interface field type
@@ -92,11 +97,22 @@ pub(crate) fn fn_like(t: Ty) -> bool {
     fns().next().is_some() && fns().all(|m| m.signature().is_some())
 }
 
+/// Whether the method of an iterable named `name` gives its iterator.
+pub(crate) fn gives_iterator(name: &str) -> bool {
+    matches!(name, "@@iterator" | "@@asyncIterator")
+}
+
 /// What [`Checker::signature_fits`] finds out: whether the first signature
 /// stands for the second, of the method of a class when it has default
 /// values.
-/// The last: also with a narrower result (`Checker::narrowed_ifaces`).
-pub(crate) type FitKey = (Signature, Signature, Option<(usize, hir::FuncId)>, bool);
+/// The last: also with a narrower result (`Checker::narrowed_ifaces`), and
+/// whether they are of iterator methods (`Checker::iterates`).
+pub(crate) type FitKey = (
+    Signature,
+    Signature,
+    Option<(usize, hir::FuncId)>,
+    [bool; 2],
+);
 
 /// The signature of the functions of type `t`.
 fn signature_of(t: Ty) -> Option<Signature> {
@@ -474,7 +490,10 @@ impl Checker<'_> {
         }
         have.ret = self.method_ret_of(class, m, have.ret);
         let defaulted = self.defaulted(m.func).contains(&true);
-        self.signature_fits(&have, want, defaulted.then_some((class, m)))
+        self.iterates = gives_iterator(&m.name);
+        let fits = self.signature_fits(&have, want, defaulted.then_some((class, m)));
+        self.iterates = false;
+        fits
     }
 
     /// Whether a method of signature `have` stands for one of signature
@@ -490,7 +509,8 @@ impl Checker<'_> {
         }
         // (Not those of the types in the signatures.)
         let narrow = std::mem::take(&mut self.narrow_results);
-        let fits = self.signature_fits_(have, want, method, narrow);
+        let iterates = std::mem::take(&mut self.iterates);
+        let fits = self.signature_fits_(have, want, method, [narrow, iterates]);
         self.narrow_results = narrow;
         fits
     }
@@ -500,13 +520,13 @@ impl Checker<'_> {
         have: &Signature,
         want: &Signature,
         method: Option<(usize, &MethodInfo)>,
-        narrow: bool,
+        results: [bool; 2],
     ) -> bool {
         let key = (
             have.clone(),
             want.clone(),
             method.map(|(c, m)| (c, m.func)),
-            narrow,
+            results,
         );
         if let Some(fits) = self.signature_fits.get(&key) {
             // (Matching classes to an interface uses none.)
@@ -522,7 +542,7 @@ impl Checker<'_> {
         }
         self.fit_trials.push(key);
         let opened = self.opened_ifaces.len();
-        let fits = self.signature_converts(have, want, method, narrow);
+        let fits = self.signature_converts(have, want, method, results);
         // (The object types the conversions read by name.)
         let read = self.opened_ifaces[opened..].to_vec();
         if self.quiet_mismatch || !fits {

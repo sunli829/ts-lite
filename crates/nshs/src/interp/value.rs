@@ -87,7 +87,8 @@ pub(crate) fn instance_of(
 #[inline]
 pub(crate) unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
     if a == b {
-        return true;
+        // SAFETY: guaranteed by the caller.
+        return unsafe { heap.equals_itself(a) };
     }
     // SAFETY: guaranteed by the caller.
     unsafe {

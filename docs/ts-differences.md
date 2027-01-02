@@ -305,7 +305,7 @@ The methods and accessors of the prototypes of built-in classes can be read (`Ob
 | 场景 | TS | nshs |
 |------|----|---------|
 | 类的兼容性 | 结构化：形状相同的两个类互相兼容，对象字面量可以赋给类类型 | 类之间是**名义**的：只有子类可以赋给父类。成员全为公有（且没有泛型方法）的类，其类型的位置可以写对象字面量（含展开、`Object.assign({}, x)`、`JSON.parse`）：与 JS 相同，它不是实例（`instanceof` 为假，打印为普通对象），缺少的方法调用时抛 `TypeError`；已有的对象变量、`any` 中的普通对象仍不能当作类类型 |
-| Property types in structural assignments and `implements` | Allows subtypes | A typed property can stand for an `unknown` property. Reads and writes use the same object. Writing a value the original field cannot hold throws `TypeError` and leaves the field unchanged. Not all other property subtypes are accepted. |
+| Property types in structural assignments and `implements` | Allows subtypes | A typed property can stand for an `unknown` or `any` property. Reads and writes use the same object. Writing a value the original field cannot hold throws `TypeError` and leaves the field unchanged. Not all other property subtypes are accepted. |
 | 对象赋给可选属性更多或更宽的接口 / 对象类型（`const o = { width: 1 }; open(o)`，`width?: number \| null`） | 结构化兼容 | 兼容，与 TS 相同（不给警告）：对象缺少的可选属性、以及类型只是可选属性类型一部分的属性（`number` 当 `number \| null \| undefined`，`"small"` 当 `"small" \| "big" \| undefined`），经接口在运行时按名字读写（对象的动态区，design.md 11.17；缺少时读到 `undefined`，写入放进动态区）。经接口给这类字段写入它的类型放不下的值（`"small"` 字段写 `"big"`）抛 `TypeError`（JS 照常写入）。数组元素仍走下文的 P2005 规则 |
 | 函数类型的兼容性 | 参数双变/逆变、返回值协变，可以少写参数 | 可以少写参数（包装为接受全部参数的函数）；参数可以是期望参数的同表示超类型（`(e: Error & { code?: string }) => void` 当作 `(e: Error) => void`），返回值可以是同表示子类型，期望返回 `void` 时任意；期望参数为 `any` 时可以是任意类型（包装为在运行时检查实参的函数，不符抛 `TypeError`）；其余须完全相同 |
 | 数组下标的类型 | 任意 `number` | 读取同 JS（非整数下标得到 `undefined`）；写入须为非负整数，否则抛 `RangeError`（见 3.3） |

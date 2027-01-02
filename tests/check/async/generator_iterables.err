@@ -1,0 +1,35 @@
+error[NSHS2001]: expected `Iterable<number>`, found `Generator<string, number, undefined>`
+ --> generator_iterables.ts:3:35
+  |
+3 | const numbers: Iterable<number> = g();
+  |                                   ^^^
+  |
+  = note: method `@@iterator` has a different signature
+
+error[NSHS2001]: expected `Iterator<number, any, undefined>`, found `Generator<string, number, undefined>`
+ --> generator_iterables.ts:4:36
+  |
+4 | const iterator: Iterator<number> = g();
+  |                                    ^^^
+  |
+  = note: method `next` has a different signature
+
+error[NSHS2001]: expected `{ more: number; value: any }`, found `{ value: number }`
+ --> generator_iterables.ts:6:45
+  |
+6 | const other: { value: any; more: number } = given;
+  |                                             ^^^^^
+  |
+  = note: property `more` is missing
+
+error[NSHS2001]: expected `() => Generator<string, undefined, undefined>`, found `() => Generator<string, number, undefined>`
+ --> generator_iterables.ts:8:45
+  |
+8 | const ends: () => Generator<string, void> = g;
+  |                                             ^
+
+error[NSHS2001]: expected `() => Generator<string, undefined, undefined>`, found `() => Generator<string, number, undefined>`
+ --> generator_iterables.ts:9:60
+  |
+9 | const named: { steps: () => Generator<string> } = { steps: g };
+  |                                                            ^
