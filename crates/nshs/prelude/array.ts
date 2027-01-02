@@ -53,6 +53,12 @@ declare module "native:array" {
   export function find<T>(array: readonly T[], value: unknown, from: i32, nan: boolean): i32;
   /** `find` of a number, which needs no box. */
   export function findNumber<T>(array: readonly T[], value: number, from: i32, nan: boolean): i32;
+  /**
+   * Whether the interpreter runs this, where a loop over elements takes many
+   * times as long as the runtime does. Known when code is made: as the
+   * condition of an `if`, it leaves one way only in each kind of code.
+   */
+  export function interpreted(): boolean;
   /** The elements' strings joined by `separator`; `undefined` when it takes
    * code of the program to make them. */
   export function joined<T>(array: readonly T[], separator: string): unknown;
@@ -64,6 +70,7 @@ import {
   atAny as __arrayAtAny,
   find as __arrayFind,
   findNumber as __arrayFindNumber,
+  interpreted as __interpreted,
   joined as __arrayJoined,
   lengthAny as __arrayLengthAny,
   move as __arrayMove,
@@ -400,42 +407,57 @@ Array.prototype.every = function <T, R>(
 };
 
 /**
- * How far an array is searched here before it is left to the runtime. A call
- * costs about as much as looking at as many elements again, so it has to have
- * more than that to look at.
+ * How far the interpreter searches an array before it leaves the rest to the
+ * runtime. A call costs about as much as looking at as many elements again, so
+ * it has to have more than that to look at.
  */
 const __SEARCHED_HERE: i32 = 24;
 
+/** The first index of `value` from `from` on, or of `NaN` if `nan`, where many elements are left. */
+function __arraySearch<T>(array: readonly T[], value: T, from: i32, nan: boolean): i32 {
+  // (The runtime does not compare functions.)
+  if (typeof value !== "function") {
+    const at =
+      typeof value === "number" ? __arrayFindNumber(array, value, from, nan) : __arrayFind(array, value, from, nan);
+    if (at > -2) {
+      return at;
+    }
+  }
+  for (let i = from; i < array.length; i++) {
+    const y = array[i];
+    if (y === value || (nan && y !== y)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 /** The first index of `searchElement` from `fromIndex` (`-1`: none). */
 Array.prototype.indexOf = function <T>(this: readonly T[], searchElement: T, fromIndex: number = 0): number {
-  // (As `__arrayIndex`, without the call when an `i32` can have the index.)
-  let i = i32(fromIndex);
-  if (i !== fromIndex && !(fromIndex > -2147483648 && fromIndex < 2147483648)) {
-    i = __arrayIndex(fromIndex, this.length);
-  }
-  if (i < 0) {
-    i += this.length;
-    if (i < 0) i = 0;
-  }
-  let end: i32 = this.length - i > 2 * __SEARCHED_HERE ? i + __SEARCHED_HERE : this.length;
-  while (true) {
+  if (__interpreted()) {
+    // (As `__arrayIndex`, without the call when an `i32` can have the index.)
+    let i = i32(fromIndex);
+    if (i !== fromIndex && !(fromIndex > -2147483648 && fromIndex < 2147483648)) {
+      i = __arrayIndex(fromIndex, this.length);
+    }
+    if (i < 0) {
+      i += this.length;
+      if (i < 0) i = 0;
+    }
+    const end: i32 = this.length - i > 2 * __SEARCHED_HERE ? i + __SEARCHED_HERE : this.length;
     for (; i < end; i++) {
       if (this[i] === searchElement) {
         return i;
       }
     }
-    if (end === this.length) {
-      return -1;
-    }
-    const at =
-      typeof searchElement === "number"
-        ? __arrayFindNumber(this, searchElement, i, false)
-        : __arrayFind(this, searchElement, i, false);
-    if (at > -2) {
-      return at;
-    }
-    end = this.length;
+    return end === this.length ? -1 : __arraySearch(this, searchElement, i, false);
   }
+  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
+    if (this[i] === searchElement) {
+      return i;
+    }
+  }
+  return -1;
 };
 
 /** The last index of `searchElement` at or before `fromIndex` (`-1`: none). */
@@ -460,35 +482,32 @@ Array.prototype.includes = function <T>(
   searchElement: T,
   fromIndex: number = 0,
 ): boolean {
-  // (As `__arrayIndex`, without the call when an `i32` can have the index.)
-  let i = i32(fromIndex);
-  if (i !== fromIndex && !(fromIndex > -2147483648 && fromIndex < 2147483648)) {
-    i = __arrayIndex(fromIndex, this.length);
-  }
-  if (i < 0) {
-    i += this.length;
-    if (i < 0) i = 0;
-  }
-  let end: i32 = this.length - i > 2 * __SEARCHED_HERE ? i + __SEARCHED_HERE : this.length;
-  while (true) {
+  if (__interpreted()) {
+    // (As in `indexOf`.)
+    let i = i32(fromIndex);
+    if (i !== fromIndex && !(fromIndex > -2147483648 && fromIndex < 2147483648)) {
+      i = __arrayIndex(fromIndex, this.length);
+    }
+    if (i < 0) {
+      i += this.length;
+      if (i < 0) i = 0;
+    }
+    const end: i32 = this.length - i > 2 * __SEARCHED_HERE ? i + __SEARCHED_HERE : this.length;
     for (; i < end; i++) {
       const y = this[i];
       if (y === searchElement || (y !== y && searchElement !== searchElement)) {
         return true;
       }
     }
-    if (end === this.length) {
-      return false;
-    }
-    const at =
-      typeof searchElement === "number"
-        ? __arrayFindNumber(this, searchElement, i, true)
-        : __arrayFind(this, searchElement, i, true);
-    if (at > -2) {
-      return at >= 0;
-    }
-    end = this.length;
+    return end !== this.length && __arraySearch(this, searchElement, i, searchElement !== searchElement) >= 0;
   }
+  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
+    const y = this[i];
+    if (y === searchElement || (y !== y && searchElement !== searchElement)) {
+      return true;
+    }
+  }
+  return false;
 };
 
 /** The elements' strings joined by `separator`. */

@@ -22,7 +22,8 @@
 //! the program is known non-null after it is assigned a known one.
 
 use crate::mir::{
-    cfg, par, BlockId, Function, Inst, MTy, NullKey, NullOp, Program, Terminator, TypeTest, Var,
+    cfg, par, BlockId, CmpOp, Function, Inst, MTy, NullKey, NullOp, Program, Terminator, TypeTest,
+    Var,
 };
 
 /// Completes the null checks of every function and removes redundant ones.
@@ -134,9 +135,10 @@ pub(crate) fn makes_non_null(inst: &Inst, known: &dyn Fn(Var) -> bool) -> bool {
         | Inst::NewObject { .. }
         | Inst::BoxNew { .. }
         | Inst::NewClosure { .. }
-        | Inst::BoxPrim { .. }
         | Inst::DictNew { .. }
         | Inst::DictKeys { .. } => true,
+        // (A `number` or `boolean` may be `undefined` in its representation.)
+        Inst::BoxPrim { kind, .. } => !kind.holds_missing(),
         // Formatting makes a string.
         Inst::Convert { op, .. } => matches!(
             op,
@@ -555,6 +557,37 @@ fn always_non_null(f: &Function) -> Vec<bool> {
     }
     for (o, a) in out.iter_mut().zip(assigned) {
         *o &= a;
+    }
+    // Nor those read where nothing may have been assigned yet (a `var` of a
+    // block that did not run). Asked only where comparing strings relies on it,
+    // as finding out takes a pass of its own, and not for those assigned
+    // before in the same block or in the first one (most literals).
+    let assigns = |insts: &[Inst], v: Var| insts.iter().rev().any(|i| i.def() == Some(v));
+    let first = &f.blocks[0].insts;
+    let relies = |b: usize, i: usize, v: Var| {
+        out[v.0 as usize]
+            && !assigns(&f.blocks[b].insts[..i], v)
+            && (b == 0 || !assigns(first, v))
+            && !f.params.contains(&v)
+    };
+    let compares = |b: usize, i: usize, inst: &Inst| match *inst {
+        Inst::Compare {
+            op: CmpOp::Eq | CmpOp::Ne,
+            ty: MTy::Str,
+            lhs,
+            rhs,
+            ..
+        } => relies(b, i, lhs) || relies(b, i, rhs),
+        _ => false,
+    };
+    let unsure =
+        f.blocks.iter().enumerate().any(|(b, block)| {
+            (block.insts.iter().enumerate()).any(|(i, inst)| compares(b, i, inst))
+        });
+    if unsure {
+        for v in crate::mir::live::liveness(f).live_in.of(0).iter() {
+            out[v.0 as usize] &= f.params.contains(&v);
+        }
     }
     out
 }

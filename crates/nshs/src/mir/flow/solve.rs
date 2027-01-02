@@ -869,7 +869,6 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::HashStr
         | I::HashRef
         | I::HashValue
-        | I::Interpreted
         | I::HashFind
         | I::HashFindNum
         | I::HashFindWeak
@@ -890,6 +889,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::ArraySortText
         | I::ArrayFind
         | I::ArrayFindNumber
+        | I::Interpreted
         | I::DateIso
         | I::DatePart
         | I::DateIsoText
@@ -902,6 +902,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::UriEncode
         | I::UriDecode
         | I::BytesCopy
+        | I::BytesRepeat
         | I::BytesGrow
         | I::ArrayJoined
         | I::SetLength

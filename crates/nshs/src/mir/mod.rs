@@ -45,7 +45,9 @@ pub mod table;
 mod types;
 
 pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
-pub use cfg::{merge_blocks, simplify_branches};
+#[cfg(feature = "jit")]
+pub(crate) use cfg::def_counts;
+pub use cfg::{asks_interpreted, merge_blocks, settle_interpreted, simplify_branches};
 pub use const_globals::fold_constant_globals;
 pub use copyprop::propagate_copies;
 pub use devirt::devirtualize_interfaces;

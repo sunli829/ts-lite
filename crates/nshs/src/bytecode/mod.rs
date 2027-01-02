@@ -734,6 +734,16 @@ pub enum Op {
         b: Reg,
         rel: i16,
     },
+    JmpEqStr {
+        a: Reg,
+        b: Reg,
+        rel: i16,
+    },
+    JmpNeStr {
+        a: Reg,
+        b: Reg,
+        rel: i16,
+    },
     JmpLtF64 {
         a: Reg,
         b: Reg,
@@ -1116,6 +1126,8 @@ impl Op {
             | Op::JmpGtI32 { rel, .. }
             | Op::JmpEqI32 { rel, .. }
             | Op::JmpNeI32 { rel, .. }
+            | Op::JmpEqStr { rel, .. }
+            | Op::JmpNeStr { rel, .. }
             | Op::JmpLtF64 { rel, .. }
             | Op::JmpNotLtF64 { rel, .. }
             | Op::JmpLeF64 { rel, .. }
