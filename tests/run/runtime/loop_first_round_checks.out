@@ -31,3 +31,6 @@ console.log: TypeError Cannot read properties of undefined (reading 'x')
 console.log: 6
 console.log: TypeError Cannot read properties of undefined (reading '1')
 console.log: 3 5
+console.log: 3
+console.log: TypeError Cannot set properties of undefined (setting 'a')
+console.log: 9

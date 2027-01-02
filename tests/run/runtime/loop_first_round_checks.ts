@@ -1,5 +1,5 @@
-// A check every round of a loop starts with is done in the first one: not when
-// there is none, and after what comes before it.
+// Whether the objects a loop uses are there is found out before it: a missing
+// one is noticed in the round that uses it, and after what comes before that.
 class A {
   a = 1;
   m(k: number): number {
@@ -171,3 +171,34 @@ function test(x: A | undefined): number {
   return t;
 }
 console.log(test(new A()), test(undefined));
+
+// An object assigned right before the loop.
+function assigned(o: A | undefined, b: A | undefined, p: A, n: number): number {
+  let t = 0;
+  for (let i = 0; i < n; i++) t += o!.a;
+  o = b;
+  for (let i = 0; i < n; i++) {
+    p.a = i;
+    o!.a = i;
+  }
+  return t;
+}
+attempt(() => assigned(new A(), new A(), new A(), 3));
+attempt(() => assigned(new A(), undefined, new A(), 3));
+
+// What one run of the inner loop leaves for the next, with another object.
+function left(os: (A | undefined)[], n: number): number {
+  let t = 0;
+  for (let r = 0; r < 2; r++) {
+    const o = os[r];
+    for (let j = 0; j < n; j++) {
+      if (r === 0) {
+        var x: number | undefined = j + 1;
+      }
+      t += x ?? 0;
+      if (r === 0) t += o!.a;
+    }
+  }
+  return t;
+}
+attempt(() => left([new A(), undefined], 2));

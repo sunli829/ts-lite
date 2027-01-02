@@ -23,6 +23,7 @@ use crate::{
     mir::{
         cfg::{def_counts, dominators, goes_back, preds},
         licm::{calls_nothing, loop_body},
+        live::liveness,
         Block, BlockId, ConvOp, Function, Inst, MTy, Terminator, TypeTest, Var,
     },
 };
@@ -125,11 +126,16 @@ fn version(f: &mut Function, l: &Loop, cold: &mut HashSet<usize>) {
     let once = |v: Var| defs.get(v.0 as usize) == Some(&1);
 
     // The copy. What only the loop sets and reads has names of its own there:
-    // a variable set once stays so.
+    // a variable set once stays so. (Not what one run of the loop leaves for the
+    // next: they may not be of the same copy.)
+    let live = liveness(f);
     let inside = |b: usize| l.blocks.binary_search(&b).is_ok();
     let mut names: HashMap<Var, Var> = HashMap::default();
     for inst in l.blocks.iter().flat_map(|&b| &f.blocks[b].insts) {
-        if let Some(d) = inst.def().filter(|d| once(*d)) {
+        if let Some(d) = inst
+            .def()
+            .filter(|d| once(*d) && !live.live_in.of(l.head).contains(*d))
+        {
             names.insert(d, d);
         }
     }
@@ -179,7 +185,9 @@ fn version(f: &mut Function, l: &Loop, cold: &mut HashSet<usize>) {
         ..Block::empty(Terminator::Jump(BlockId(head as u32)), loc)
     };
     let (mut warm, mut copy) = (enter(l.head), enter(copy_of(l.head)));
-    let first = first_values(f, &f.blocks[l.pre], &once);
+    // (Not an object: the tests come before.)
+    let stays = |v: Var| once(v) || l.objects.contains(&v);
+    let first = first_values(f, &f.blocks[l.pre], &stays);
     for &i in &first {
         let (inst, loc) = (&f.blocks[l.pre].insts[i], f.blocks[l.pre].loc_at(i));
         warm.push(inst.clone(), loc);
@@ -218,8 +226,9 @@ fn version(f: &mut Function, l: &Loop, cold: &mut HashSet<usize>) {
 }
 
 /// The instructions of `pre` that give variables the loop assigns their first
-/// values: constants and copies of what is still there at its end.
-fn first_values(f: &Function, pre: &Block, once: &dyn Fn(Var) -> bool) -> Vec<usize> {
+/// values, constants and copies of what is still there at its end: of all
+/// variables but those that `stays` tells.
+fn first_values(f: &Function, pre: &Block, stays: &dyn Fn(Var) -> bool) -> Vec<usize> {
     let mut found = Vec::new();
     // (A handler sees what was set before a failure.)
     let fails = |i: &Inst| pre.handler.is_some() && i.effects(f).may_fail;
@@ -228,7 +237,7 @@ fn first_values(f: &Function, pre: &Block, once: &dyn Fn(Var) -> bool) -> Vec<us
         let (Inst::Const { dst, .. } | Inst::Copy { dst, .. }) = *inst else {
             continue;
         };
-        let mut last = !once(dst);
+        let mut last = !stays(dst);
         for after in &pre.insts[i + 1..] {
             last &= after.def() != Some(dst);
             after.uses(|v| last &= v != dst);
