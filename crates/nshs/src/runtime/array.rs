@@ -751,62 +751,146 @@ impl Heap {
         }
     }
 
-    /// Sorts `arr`, an array of strings, by their code units
-    /// (`ArraySortText`); false (nothing is done) when it has other elements.
+    /// Whether `arr` has elements and all of them are strings.
     ///
     /// # Safety
     ///
-    /// `arr` must be a live array of this heap whose elements may take each
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_is_text(&self, arr: Raw) -> bool {
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length.
+        unsafe {
+            let len = array_len(arr) as usize;
+            len > 0 && layout_of(arr) == ElemLayout::REFS && {
+                let elems = std::slice::from_raw_parts(slot(arr, 0) as *const Raw, len);
+                (elems.iter()).all(|&x| self.kind_of(x) == crate::runtime::ValueKind::Str)
+            }
+        }
+    }
+
+    /// Sorts `arr`, an array of strings, by their code units
+    /// (`ArraySortText`).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap for which
+    /// [`Heap::array_is_text`] is true and whose elements may take each
     /// other's places.
-    pub unsafe fn array_sort_text(&self, arr: Raw) -> bool {
+    pub unsafe fn array_sort_text(&self, arr: Raw) {
         // SAFETY: guaranteed by the caller; the elements are within the
         // length. (No write barrier: see `array_move`.)
         unsafe {
             let len = array_len(arr) as usize;
-            if len == 0 || layout_of(arr) != ElemLayout::REFS {
-                return len == 0;
-            }
             let elems = std::slice::from_raw_parts_mut(slot(arr, 0) as *mut Raw, len);
-            let text = |&x: &Raw| self.kind_of(x) == crate::runtime::ValueKind::Str;
-            if !elems.iter().all(text) {
-                return false;
-            }
             elems.sort_by(|&a, &b| crate::runtime::str_cmp(a, b));
-            true
         }
     }
 
-    /// The first index from `from` on of an element of `arr` that is the
-    /// string or number `value`, or -1 (`ArrayFind`); -2 when the elements
-    /// are of another kind.
+    /// The first index from `from` on of an element of `arr` that is
+    /// `value`, or -1 (`ArrayFind`); NaN is found if `nan` is set. -2 when
+    /// they have to be compared one by one: functions, and numbers of other
+    /// kinds than `number`.
     ///
     /// # Safety
     ///
     /// `arr` must be a live array of this heap, `value` any live value.
-    pub unsafe fn array_find(&self, arr: Raw, value: Raw, from: u32) -> i32 {
-        use crate::runtime::{str_eq, ValueKind, PRIM_F64};
+    pub unsafe fn array_find(&self, arr: Raw, value: Raw, from: u32, nan: bool) -> i32 {
+        use crate::runtime::{missing_value, str_eq, ValueKind as Kind, PRIM_BOOL, PRIM_F64};
         // SAFETY: guaranteed by the caller; the elements are within the
-        // length.
+        // length, and a box has its value at 8.
+        unsafe {
+            let kind = self.kind_of(value);
+            let boxed = |x: Raw| *((x as *const u8).add(8) as *const u64);
+            if kind == Kind::Prim(PRIM_F64) {
+                return self.array_find_number(arr, f64::from_bits(boxed(value)), from, nan);
+            }
+            let layout = layout_of(arr);
+            let len = array_len(arr).saturating_sub(from) as usize;
+            if len == 0 {
+                return -1;
+            }
+            let found = if layout == ElemLayout::REFS {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
+                let mut elems = elems.iter();
+                match kind {
+                    Kind::Str => elems.position(|&x| {
+                        x == value || self.kind_of(x) == Kind::Str && str_eq(x, value)
+                    }),
+                    Kind::Object(t) if !self.is_closure_type(t) => elems.position(|&x| {
+                        x == value || self.kind_of(x) == kind && self.same_bigint(t, x, value)
+                    }),
+                    Kind::Undefined | Kind::Null | Kind::Array => elems.position(|&x| x == value),
+                    Kind::Prim(_) | Kind::Object(_) => return -2,
+                }
+            } else {
+                // (`undefined` and `null` are values of the elements' slots.)
+                let raw = match kind {
+                    Kind::Prim(PRIM_BOOL) if layout.prim == PRIM_BOOL => Some(boxed(value)),
+                    Kind::Undefined => missing_value(layout.prim, false),
+                    Kind::Null => missing_value(layout.prim, true),
+                    _ => None,
+                };
+                let elems = slot(arr, from);
+                match (raw, layout.size) {
+                    (Some(raw), 1) => {
+                        let elems = std::slice::from_raw_parts(elems as *const u8, len);
+                        elems.iter().position(|&x| x == raw as u8)
+                    }
+                    (Some(raw), 8) => {
+                        let elems = std::slice::from_raw_parts(elems as *const u64, len);
+                        elems.iter().position(|&x| x == raw)
+                    }
+                    _ => return -2,
+                }
+            };
+            found.map_or(-1, |i| (i + from as usize) as i32)
+        }
+    }
+
+    /// [`Heap::array_find`] of a number (`ArrayFindNumber`).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_find_number(&self, arr: Raw, value: f64, from: u32, nan: bool) -> i32 {
+        use crate::runtime::{prim_missing, ValueKind, PRIM_BOOL, PRIM_F64};
+        let is_nan = |x: f64| x.is_nan() && prim_missing(PRIM_F64, x.to_bits()).is_none();
+        let nan = nan && is_nan(value);
+        // SAFETY: guaranteed by the caller; the elements are within the
+        // length, and a box has its value at 8.
         unsafe {
             let layout = layout_of(arr);
             let len = array_len(arr).saturating_sub(from) as usize;
-            let found = match self.kind_of(value) {
-                _ if len == 0 => None,
-                ValueKind::Str if layout == ElemLayout::REFS => {
-                    let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
-                    (elems.iter()).position(|&x| {
-                        x == value || self.kind_of(x) == ValueKind::Str && str_eq(x, value)
-                    })
-                }
-                ValueKind::Prim(PRIM_F64) if !layout.is_ref && layout.prim == PRIM_F64 => {
-                    let value = f64::from_bits(*((value as *const u8).add(8) as *const u64));
-                    if value.is_nan() {
-                        return -2;
+            if len == 0 {
+                return -1;
+            }
+            let found = if layout == ElemLayout::REFS {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const Raw, len);
+                let mut other = false;
+                let found = elems.iter().position(|&x| match self.kind_of(x) {
+                    ValueKind::Prim(PRIM_F64) => {
+                        let x = *((x as *const u8).add(8) as *const f64);
+                        x == value || nan && is_nan(x)
                     }
-                    let elems = std::slice::from_raw_parts(slot(arr, from) as *const f64, len);
+                    ValueKind::Prim(kind) => {
+                        other = kind != PRIM_BOOL;
+                        other
+                    }
+                    _ => false,
+                });
+                if other {
+                    return -2;
+                }
+                found
+            } else if layout.prim == PRIM_F64 {
+                let elems = std::slice::from_raw_parts(slot(arr, from) as *const f64, len);
+                if nan {
+                    elems.iter().position(|&x| is_nan(x))
+                } else {
                     elems.iter().position(|&x| x == value)
                 }
-                _ => return -2,
+            } else {
+                return -2;
             };
             found.map_or(-1, |i| (i + from as usize) as i32)
         }

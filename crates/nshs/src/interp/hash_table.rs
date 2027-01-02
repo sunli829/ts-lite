@@ -86,9 +86,16 @@ pub(super) unsafe fn find_weak(heap: &mut Heap, table: [Raw; 3], key: Raw) -> i3
     // SAFETY: guaranteed by the caller.
     unsafe {
         let hash = hash_value(heap, key);
+        // (Two values of one function without variables are the same.)
+        let function =
+            matches!(heap.kind_of(key), ValueKind::Object(ty) if heap.is_closure_type(ty));
+        let heap = &*heap;
         // (None where an entry was deleted.)
         find(table, hash, |x| {
-            x != UNDEFINED && Heap::ephemeron_key(x) == key
+            x != UNDEFINED && {
+                let other = Heap::ephemeron_key(x);
+                other == key || function && value_eq(heap, other, key)
+            }
         })
     }
 }
