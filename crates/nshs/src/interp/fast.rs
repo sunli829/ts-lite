@@ -681,8 +681,8 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
     let at = At { pc, fp, cx, table };
     // SAFETY: as for `At`.
     unsafe {
-        let (cx, heap) = (at.cx(), at.heap());
-        let (prog, first_class) = (cx.prog, cx.first_class);
+        // (What only some need is read there: many are left to the loop.)
+        let cx = at.cx();
         let args = |args: u32, n: u16| {
             let pool = cx.func.arg_pool.as_ptr().add(args as usize);
             (0..n as usize).map(move |i| at.get(*pool.add(i)))
@@ -698,7 +698,7 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                     return false;
                 }
                 let ty = GcTypeId(*cx.closure_types.add(func as usize));
-                let closure = heap.alloc_object_aux(ty, 8 + 8 * n as u32, func);
+                let closure = at.heap().alloc_object_aux(ty, 8 + 8 * n as u32, func);
                 for (i, v) in args(list, n).enumerate() {
                     set_field::<u64>(closure, 8 + 8 * i as u16, v);
                 }
@@ -716,8 +716,10 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 if at.collects() {
                     return false;
                 }
-                let array = heap.alloc_array(ElemLayout { size, is_ref, prim }, n as u32);
-                crate::runtime::set_array_type(array, heap.array_type_id(ty));
+                let array = at
+                    .heap()
+                    .alloc_array(ElemLayout { size, is_ref, prim }, n as u32);
+                crate::runtime::set_array_type(array, at.heap().array_type_id(ty));
                 for (i, v) in args(list, n).enumerate() {
                     // (The array is new to the collector.)
                     array_set(array, i as i64, v);
@@ -725,11 +727,11 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 at.set(d, array);
             }
             ExtOp::ArrTag { a, ty } => {
-                crate::runtime::set_array_type(at.get(a), heap.array_type_id(ty));
+                crate::runtime::set_array_type(at.get(a), at.heap().array_type_id(ty));
             }
             ExtOp::ArrStoreCheck { d, a, i, v, ty } => {
                 let (array, i, v) = (at.get(a), at.i32(i) as i64, at.get(v));
-                match array_store_check(heap, prog, first_class, array, i, v, Some(ty)) {
+                match array_store_check(at.heap(), cx.prog, cx.first_class, array, i, v, Some(ty)) {
                     Ok(v) => at.set(d, v),
                     Err(_) => return false,
                 }
@@ -738,21 +740,28 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 let v = at.get(s);
                 let is = match prim {
                     Some(kind) => prim_type_test(kind, v, test),
-                    None => type_test(prog, heap, first_class, cx.closure_range, v, test),
+                    None => type_test(
+                        cx.prog,
+                        at.heap(),
+                        cx.first_class,
+                        cx.closure_range,
+                        v,
+                        test,
+                    ),
                 };
                 at.set(d, is as Raw);
             }
             ExtOp::InstOf { d, o, class } => {
-                let n = prog.classes.len() as u32;
-                let is = instance_of(prog, at.get(o), first_class, n, class);
+                let n = cx.prog.classes.len() as u32;
+                let is = instance_of(cx.prog, at.get(o), cx.first_class, n, class);
                 at.set(d, is as Raw);
             }
             ExtOp::CheckedCast { d, s, t } => {
                 if at.collects() {
                     return false;
                 }
-                let to = &prog.casts[t as usize];
-                match checked_cast(heap, prog, first_class, at.get(s), to) {
+                let to = &cx.prog.casts[t as usize];
+                match checked_cast(at.heap(), cx.prog, cx.first_class, at.get(s), to) {
                     Ok(v) => at.set(d, v),
                     Err(_) => return false,
                 }
@@ -762,7 +771,7 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 o,
                 iface,
                 member,
-            } => match iface_read(prog, heap, first_class, at.get(o), iface, member) {
+            } => match iface_read(cx.prog, at.heap(), cx.first_class, at.get(o), iface, member) {
                 Some(v) => at.set(d, v),
                 None => return false,
             },
@@ -773,38 +782,37 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 v,
             } => {
                 let (o, v) = (at.get(o), at.get(v));
-                return iface_write(prog, heap, first_class, o, iface, member, v);
+                return iface_write(cx.prog, at.heap(), cx.first_class, o, iface, member, v);
             }
-            ExtOp::Intrinsic {
-                op: Intrinsic::BytesCopy | Intrinsic::BytesRepeat,
-                args: list,
-                n,
-                ..
-            } => {
-                let v = |i: usize| at.get(*cx.func.arg_pool.as_ptr().add(list as usize + i));
-                let int = |i: usize| v(i) as u32 as i32;
-                let done = if n == 5 {
-                    bytes::copy(v(0), v(2), [int(1), int(3), int(4)])
-                } else {
-                    bytes::repeat(v(0), [int(1), int(2), int(3)])
-                };
-                return done.is_ok();
-            }
-            ExtOp::Intrinsic {
-                op: Intrinsic::BytesGrow,
-                args: list,
-                ..
-            } => {
-                if at.collects() {
-                    return false;
-                }
-                let v = |i: usize| at.get(*cx.func.arg_pool.as_ptr().add(list as usize + i));
-                return heap.bytes_grow(v(0), v(1) as u32 as i32).is_ok();
-            }
+            ExtOp::BytesRange { .. } => return byte_range(at.pc, at.fp, at.cx, idx),
             _ => return false,
         }
     }
     true
+}
+
+/// [`extended`] for an intrinsic on a range of bytes. (Done there, it would
+/// make the others take longer: they would save more registers.)
+#[inline(never)]
+unsafe fn byte_range(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32) -> bool {
+    let table = &TABLE;
+    let at = At { pc, fp, cx, table };
+    // SAFETY: as for `At`; the checker gives the operands their types.
+    unsafe {
+        let func = at.cx().func;
+        let ExtOp::BytesRange { op, args, .. } = *func.ext.get_unchecked(idx as usize) else {
+            return false;
+        };
+        let pool = func.arg_pool.as_ptr().add(args as usize);
+        let (v, int) = (|i| at.get(*pool.add(i)), |i| at.i32(*pool.add(i)));
+        let done = match op {
+            Intrinsic::BytesCopy => bytes::copy(v(0), v(2), [int(1), int(3), int(4)]),
+            Intrinsic::BytesRepeat => bytes::repeat(v(0), [int(1), int(2), int(3)]),
+            Intrinsic::BytesGrow if !at.collects() => at.heap().bytes_grow(v(0), int(1)),
+            _ => return false,
+        };
+        done.is_ok()
+    }
 }
 
 /// Whether `v` is `undefined` (`test` 0), `null` (1) or either.

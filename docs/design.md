@@ -1944,8 +1944,8 @@ over its source, because a subclass may override its iterator and only `from` as
 Short ranges are common, and there the call costs more than the loop did. What keeps them as fast as before:
 
 - Native code calls the three directly (`Helper::BytesCopy` and so on). The general call of an intrinsic takes about 250
-  instructions more. The interpreter does them among its common instructions (`interp/fast.rs`) instead of leaving them
-  to the loop of `interp/run.rs`.
+  instructions more. The interpreter does them in `interp/fast.rs` (`ExtOp::BytesRange`) instead of leaving them to the
+  loop of `interp/run.rs`.
 - `fill` of up to 12 elements is a loop, and one or two bytes are copied by `__copyBytes` itself.
 - The messages of a `RangeError` are made where it is thrown (`__asIndex` gives -1). They used to be made for each
   `new Uint8Array(n)` and `subarray`, which took two thirds of the time of a `subarray`.
@@ -1953,6 +1953,12 @@ Short ranges are common, and there the call costs more than the loop did. What k
 The methods of `__TypedArray` are compiled for each of its 12 classes, so each line there is paid 12 times when a program
 starts, and small functions called there are inlined 12 times. What does not depend on the element type is in functions
 outside the class (`__copyWithin`, `__setBytes`, `__viewLength`, `__mapped`).
+
+Three more intrinsics also made the others slower in the interpreter, `indexOf` by 6%: `Heap::intrinsic` is one `match`,
+LLVM inlines a call in it by the share of its case among all of them, and below 2% it takes the call for a cold one. With
+99 intrinsics a case of two was just above, with 102 it was below, so `Heap::units` was no longer inlined. The cases of
+two now ask for it (`units_inlined`). Measure programs that do not use a new intrinsic as well. An instruction (`Op`) of
+its own for the three was worse: one more case changed what is inlined into `run`, and interface calls took 0.85% more.
 
 Rule: a loop over bytes or array elements in the prelude that only moves them belongs in the runtime. Measure it with
 `--no-jit`, where it costs 100 to 1000 times as much as a `memmove`.

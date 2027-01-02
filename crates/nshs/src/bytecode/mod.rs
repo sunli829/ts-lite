@@ -1049,6 +1049,14 @@ pub enum ExtOp {
         args: u32,
         n: u16,
     },
+    /// As `Intrinsic`, for the ones on ranges of bytes (`BytesCopy`,
+    /// `BytesRepeat`, `BytesGrow`), which `interp::fast` does itself.
+    BytesRange {
+        d: Reg,
+        op: Intrinsic,
+        args: u32,
+        n: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

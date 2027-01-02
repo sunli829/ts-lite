@@ -912,7 +912,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 }
 
                 Op::Ext { idx } => match unsafe { *func.ext.get_unchecked(idx as usize) } {
-                    ExtOp::Intrinsic { d, op, args, n } => {
+                    ExtOp::Intrinsic { d, op, args, n } | ExtOp::BytesRange { d, op, args, n } => {
                         let mut argv = [0 as Raw; crate::bytecode::MAX_INTRINSIC_ARGS];
                         for (i, slot) in argv.iter_mut().enumerate().take(n as usize) {
                             *slot = r!(func.arg_pool[args as usize + i]);
