@@ -889,6 +889,7 @@ fn intrinsic(op: Intrinsic) -> Keeps {
         | I::ArrayLenAny
         | I::ArraySortText
         | I::ArrayFind
+        | I::ArrayFindNumber
         | I::DateIso
         | I::UriEncode
         | I::UriDecode

@@ -1137,8 +1137,8 @@ pub enum Intrinsic {
     PerfNow,
     /// How far local time is ahead of UTC at a time, in milliseconds.
     DateLocalOffset,
-    /// `DateIso(text)`: the time of a date written in the common ISO
-    /// formats, NaN for others.
+    /// `DateIso(text)`: the time of a date in the format of ISO, NaN for
+    /// other text.
     DateIso,
     /// `UriEncode(text, kept)`, `UriDecode(text, reserved)`: with the other
     /// characters as `%XX` escapes, and back; `undefined` when malformed.
@@ -1185,10 +1185,12 @@ pub enum Intrinsic {
     /// Sorts an array of strings by their code units: `ArraySortText(array)`;
     /// false (nothing done) when it has other elements.
     ArraySortText,
-    /// The first index from `from` on of an element that is the string or
-    /// number `value`, or -1: `ArrayFind(array, value, from)`; -2 when they
-    /// have to be compared one by one.
+    /// The first index from `from` on of an element that is `value`,
+    /// or -1: `ArrayFind(array, value, from, nan)`; `nan`: NaN is found. -2
+    /// when they have to be compared one by one. `ArrayFindNumber`: `value`
+    /// is a number, not in a box.
     ArrayFind,
+    ArrayFindNumber,
     /// The elements' strings joined: `ArrayJoined(array, separator)`;
     /// `undefined` when code of the program may have to make them.
     ArrayJoined,
@@ -1309,7 +1311,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 115] = {
+    pub const ALL: [Intrinsic; 116] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -1397,6 +1399,7 @@ impl Intrinsic {
             ArrayAtAny,
             ArraySortText,
             ArrayFind,
+            ArrayFindNumber,
             ArrayJoined,
             ArrayExtra,
             ArraySetExtra,

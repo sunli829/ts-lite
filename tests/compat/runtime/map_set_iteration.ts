@@ -119,3 +119,14 @@ for (const pad of [0, 20]) {
   for (const k of keys) sum += (w.get(k) ?? 1000) + (s.has(k) ? 1 : 0);
   console.log(sum, w.has(keys[3]), w.has({ i: 1 }), s.has(keys[2]));
 }
+{
+  // Functions are keys of a WeakMap by what they are, not by their value.
+  function named(): void {}
+  const weak = new WeakMap<object, string>();
+  const held = (n: number) => () => n;
+  const [one, two] = [held(1), held(2)];
+  weak.set(named, "named").set(one, "one").set(two, "two");
+  const members = new WeakSet<object>([named, one]);
+  console.log(weak.get(named), weak.get(one), weak.get(two), weak.has(held(1)));
+  console.log(members.has(named), members.has(one), members.has(two), weak.delete(named), weak.has(named));
+}

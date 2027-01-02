@@ -17,12 +17,14 @@ console.log(places.every((p, i) => p === i), places.length);
 const long = pad(40) + "文" + pad(40) + "文y" + "😀";
 console.log(long.indexOf("文y"), long.indexOf("文", 41), long.indexOf("文z"), long.indexOf("😀"), long.indexOf("\ude00"));
 console.log(long.includes("y😀"), long.includes("y", 83), long.indexOf("", 500), long.indexOf("中中"), long.indexOf(long));
+const repeated = "中".repeat(50) + "文" + "中x".repeat(30) + "中文x";
+console.log(repeated.indexOf("中文"), repeated.indexOf("中文", 50), repeated.indexOf("中文x"), repeated.indexOf("x中x"), repeated.indexOf("xx"));
 const narrow = long.slice(0, 1) + "abcabd";
 console.log("xabcabdx".indexOf(narrow.slice(1)), "abcab".indexOf(narrow.slice(1)), narrow.indexOf("abd"), "é中é".indexOf("é", 1));
 console.log(long.split("文").map((s) => s.length).join(), long.replaceAll("中", "").length);
 
 // Arrays, short and long.
-for (const n of [3, 16, 17, 40]) {
+for (const n of [3, 16, 17, 33, 48, 49, 60]) {
   const nums: number[] = [];
   const strs: string[] = [];
   for (let i = 0; i < n; i++) {
@@ -43,6 +45,26 @@ for (const n of [3, 16, 17, 40]) {
   const big = nums.map((_, i) => BigInt(i));
   console.log(n, big.indexOf(BigInt(n - 1)), big.includes(2n), big.includes(99n));
 }
+
+// Each place of an array the runtime searches the end of.
+const numbers = Array.from({ length: 50 }, (_, i) => i);
+const letters = numbers.map((i) => "s" + i);
+console.log(numbers.every((i) => numbers.indexOf(i) === i && letters.indexOf("s" + i) === i && letters.includes("s" + i)));
+console.log(numbers.every((i) => numbers.indexOf(49, i) === 49 && numbers.indexOf(-1, i) === -1 && !letters.includes("s", i)));
+console.log([NaN, Infinity, -Infinity, 1.9, -1.9, -0.5, -50, -51, 50, 2 ** 31, -(2 ** 31), 2 ** 32 + 1, -1e300].map((i) => `${numbers.indexOf(49, i)}/${numbers.indexOf(0, i)}/${letters.includes("s1", i)}`).join());
+const bools = numbers.map((i) => i === 45);
+const maybe: (boolean | null | undefined)[] = numbers.map((i) => (i === 40 ? null : i === 41 ? undefined : i === 42));
+console.log(bools.indexOf(true), bools.includes(false, 45), maybe.indexOf(null), maybe.indexOf(undefined), maybe.indexOf(true));
+const sparse: (number | null | undefined)[] = numbers.map((i) => (i === 40 ? null : i === 41 ? undefined : i === 47 ? NaN : i));
+console.log(sparse.indexOf(null), sparse.indexOf(undefined), sparse.indexOf(NaN), sparse.includes(NaN), sparse.includes(NaN, 48), sparse.indexOf(46));
+const missing: (number | undefined)[] = numbers.map((i) => (i > 20 ? undefined : i));
+console.log(missing.includes(NaN), missing.includes(undefined), missing.indexOf(20), missing.indexOf(21));
+const callbacks = numbers.map((i) => () => i);
+console.log(callbacks.indexOf(callbacks[48]), callbacks.includes(() => 1));
+const lists = numbers.map((i) => [i]);
+console.log(lists.indexOf(lists[48]), lists.includes([48]));
+const kinds: unknown[] = [...numbers, NaN, "49", true, null, undefined, 49n, lists, callbacks[3]];
+console.log([49, NaN, "49", true, false, null, undefined, 49n, 50n, lists, callbacks[3], callbacks[4]].map((x) => `${kinds.indexOf(x)}/${kinds.includes(x)}`).join());
 
 // `any` values.
 const parsed: any = JSON.parse('[1, "two", null, [3], {"four": 4}, true]');
@@ -85,6 +107,7 @@ console.log(visited);
 // Sorted by their strings.
 const names = ["b", "a", "中", "é", "B", "", "ab", "a", "😀", "\uffff", "aa"];
 console.log(JSON.stringify([...names].sort()), JSON.stringify(names.toSorted()));
+console.log(["b"].sort().join(), ["b", "a"].sort().join(), ([3, "b", 20, "a", true] as unknown[]).sort().join());
 console.log([10, 9, 1, -1, 100].sort().join(), [true, false].sort().join());
 console.log(JSON.stringify(["b", undefined, "a", null, "nz"].sort()));
 const ties = Array.from({ length: 50 }, (_, i) => "k" + (i % 7));
@@ -111,3 +134,9 @@ for (const s of [
   "2027-01-02T10:20:30Zx", "2027-01", "2027", "+002027-01-02T00:00:00Z", "", "中", "2027-01-02T10:2aZ",
 ]) console.log(s, Date.parse(s));
 console.log(new Date("2027-01-02T10:20:30+08:00").toISOString(), new Date("2027-01-02T10:20:30.789Z").getUTCMilliseconds());
+// (Local times: the same as of the parts, whatever the zone.)
+for (const [s, ms] of [["2027-01-02T03:04", 0], ["2027-07-02T03:04:05", 5000], ["2027-07-02 03:04:05.25", 5250], ["2027-07-02T03:04:05.1239", 5123]] as [string, number][]) {
+  const month = s.startsWith("2027-01") ? 0 : 6;
+  console.log(s, Date.parse(s) === new Date(2027, month, 2, 3, 4, 0, ms).getTime(), new Date(s).getHours());
+}
+for (const s of ["nope", "-", "+", "20", "20270102", "Jan 2, 2027 UTC", "2 Jan 2027 UTC", "2027-01-02 10:20Z", "2027T10:20Z", "2027-02T10:20Z", "2027-01-02T10:20+0800", "-000001-01-01T00:00Z", "+275760-09-13", "+275760-09-14", "2027-01-02T24:00Z"]) console.log(s, Date.parse(s));
