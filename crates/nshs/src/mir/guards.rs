@@ -468,10 +468,10 @@ impl<'a> Guards<'a> {
     /// computed ones. (Another may hold what was read from an
     /// object: `x?.kind`, or a `const` of a `finally` block, which is there
     /// twice.)
-    fn counters(
+    fn counters<'i>(
         &self,
-        f: &Function,
-        set: &HashMap<Var, &Inst>,
+        f: &'i Function,
+        set: &HashMap<Var, &'i Inst>,
         body: &[usize],
         defs: &[u32],
     ) -> HashSet<Var> {
@@ -481,14 +481,14 @@ impl<'a> Guards<'a> {
                 MTy::I32 | MTy::I64 | MTy::F32 | MTy::F64
             )
         };
-        let sets: Vec<(Var, &Inst)> = (body.iter().flat_map(|&b| &f.blocks[b].insts))
+        let sets: Vec<(Var, &'i Inst)> = (body.iter().flat_map(|&b| &f.blocks[b].insts))
             .filter_map(|i| Some((i.def()?, i)))
             .filter(|(d, _)| number(*d) && defs.get(d.0 as usize) != Some(&1))
             .collect();
         let mut counters: HashSet<Var> = sets.iter().map(|s| s.0).collect();
         // (Those set to another, until it turns out to be none.)
         loop {
-            let computed = |mut inst: &Inst| {
+            let computed = |mut inst: &'i Inst| {
                 for _ in 0..8 {
                     let (Inst::Copy { src, .. } | Inst::Convert { src, .. }) = inst else {
                         return computes(inst) || matches!(inst, Inst::Const { .. });
