@@ -192,10 +192,6 @@ impl<'a> FnBuilder<'a> {
                     let check = needs_store_check(ty).then(|| self.tables.array_type_of(it.ty));
                     let elem = arr.elem().expect("array type");
                     let boxed = elem.is_reference() && !ty.is_reference();
-                    let array_tuple = matches!(
-                        it.ty.kind(),
-                        hir::TyKind::Object(_, kind) if kind.is_array_tuple()
-                    );
                     let required = it.ty.tuple_required().unwrap_or_default();
                     return PlaceRef::Elem {
                         array: object,
@@ -207,7 +203,7 @@ impl<'a> FnBuilder<'a> {
                         check,
                         site: self.tables.array_type_of(it.ty),
                         // (`[number, number]` as `[number, unknown]`.)
-                        view: array_tuple && self.is_view(arr),
+                        view: self.is_view(arr) && it.ty.tuple_holds_prims(),
                         optional: i as usize >= required,
                     };
                 }

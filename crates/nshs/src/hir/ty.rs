@@ -1018,6 +1018,23 @@ impl Ty {
         shared.then(|| Ty::array(Ty::union(elems)))
     }
 
+    /// Whether a tuple of numbers or one of booleans, an array of those, may
+    /// be used as one of this tuple type, an array of references: where each
+    /// element may be a number, or each a boolean, and where they are boxed
+    /// whatever they are (see [`crate::hir::ViewFns`]).
+    pub fn tuple_holds_prims(self) -> bool {
+        if matches!(self.kind(), TyKind::Object(_, kind) if kind.is_array_tuple()) {
+            return true;
+        }
+        let Some(elems) = self.tuple_fields() else {
+            return false;
+        };
+        let all = |prim: Ty| {
+            (elems.iter()).all(|e| e.is_dynamic() || e.members().iter().any(|m| m.repr() == prim))
+        };
+        all(Ty::F64) || all(Ty::Bool)
+    }
+
     /// Whether this is a numeric type (or numeric literal type).
     pub fn is_numeric(self) -> bool {
         matches!(self.repr(), Ty::F64 | Ty::F32 | Ty::I32 | Ty::I64 | Ty::U8)
