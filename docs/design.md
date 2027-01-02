@@ -1927,6 +1927,19 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **性能**（基准程序，best of 5，与改动前 ed39bc4 对比）：多数在噪声范围内；JIT 下 spectral_norm 慢约 8%（越界读改为得到 `undefined` 后多一个分支），解释器下 nbody 慢约 5%（每条字段指令判一次空）。
 
+### 11.21 One jump for a chain of class tests (2027-01-02)
+
+Uses of an object through another instance of its generic class go to a function that tests the object's class
+(`types/views.rs`): a test and a branch for each instance whose objects may turn up there. A program has an instance of
+`Generator` for each type it yields, and `Generator<any, any, any>` may be all of them: one step of a `for...of` over
+such a value tested up to 300 classes, three times. Nothing but the size of the program decided how slow it was.
+
+`mir/class_tests.rs` finds chains of at least four such blocks (each only tests the same object for a class, and no one
+else reads the result). Bytecode has `JmpClass` for one, which looks the object's class up in a sorted table in the
+argument pool, after the class tested first, which most objects are of. Native code has a Cranelift `Switch`. Classes
+that extend one tested are in the table too, and the first test that an object passes counts, as in the chain. The blocks
+in the middle of a chain get no code. The MIR stays as it is, so its passes need not know.
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |

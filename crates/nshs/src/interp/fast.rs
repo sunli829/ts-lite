@@ -16,7 +16,7 @@
 //! nothing then.
 
 use crate::{
-    bytecode::{ConvOp, ExtOp, Function, MathOp, Op, PrimKind, Program, Reg, NO_REG},
+    bytecode::{class_target, ConvOp, ExtOp, Function, MathOp, Op, PrimKind, Program, Reg, NO_REG},
     interp::{
         arrays::array_store_check,
         dynamic::checked_cast,
@@ -24,7 +24,7 @@ use crate::{
         fields::{field, iface_read, iface_write, set_field},
         machine::alloc_new,
         run::{clear_ptr_regs, init_from_image, Frame},
-        value::{convert, instance_of, prim_type_test, type_test, value_eq},
+        value::{class_number, convert, instance_of, prim_type_test, type_test, value_eq},
     },
     runtime::{
         array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
@@ -637,6 +637,12 @@ handlers! { at;
         if jumps {
             return at.jump_to(t);
         }
+    };
+    JmpClass { s, args } => {
+        let cx = at.cx();
+        let table = &cx.func.arg_pool[args as usize..];
+        let class = class_number(at.get(s), cx.first_class);
+        return at.jump_to(class_target(table, class));
     };
     JmpLtI32 { a, b, rel } => branch!(at, rel, at.i32(a) < at.i32(b));
     JmpLeI32 { a, b, rel } => branch!(at, rel, at.i32(a) <= at.i32(b));
