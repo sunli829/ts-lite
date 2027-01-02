@@ -529,7 +529,8 @@ impl Checker<'_> {
         // as of its type (see `array_has`).
         let ext = |t: &Ty| t.array_ext().is_some();
         let from = e.ty;
-        if (from.array_ext().is_some() || target.members().iter().any(ext))
+        if (from.has_ext() || target.has_ext())
+            && (from.array_ext().is_some() || target.members().iter().any(ext))
             && !target.members().contains(&from)
         {
             let to = target.members().into_iter().find(|t| {

@@ -678,26 +678,25 @@ impl Checker<'_> {
         if ty == Ty::Never {
             return false;
         }
-        ty.members()
-            .into_iter()
-            .all(|m| match m.without_ext().kind() {
-                hir::TyKind::AnyObject
-                | hir::TyKind::AnyFunction
-                | hir::TyKind::Array(_)
-                | hir::TyKind::MatchArray(_)
-                | hir::TyKind::MatchGroups
-                | hir::TyKind::MatchIndices(_)
-                | hir::TyKind::TemplateStrings
-                | hir::TyKind::Dict(_)
-                | hir::TyKind::Interface(_)
-                | hir::TyKind::Object(..)
-                | hir::TyKind::Func(..) => true,
-                hir::TyKind::Class(_) => !["__bigint", "__symbol"].into_iter().any(|p| {
-                    matches!(self.prelude_get(p).as_ref(),
+        ty.members().into_iter().all(|m| match m.kind() {
+            hir::TyKind::AnyObject
+            | hir::TyKind::AnyFunction
+            | hir::TyKind::Array(_)
+            | hir::TyKind::MatchArray(_)
+            | hir::TyKind::MatchGroups
+            | hir::TyKind::MatchIndices(_)
+            | hir::TyKind::TemplateStrings
+            | hir::TyKind::Dict(_)
+            | hir::TyKind::Interface(_)
+            | hir::TyKind::Object(..)
+            | hir::TyKind::Func(..) => true,
+            hir::TyKind::Class(_) => !["__bigint", "__symbol"].into_iter().any(|p| {
+                matches!(self.prelude_get(p).as_ref(),
                     Some(crate::types::Binding::Class(c)) if self.classes[*c].ty == m)
-                }),
-                _ => false,
-            })
+            }),
+            hir::TyKind::Ext(base, _) => self.is_non_primitive(*base),
+            _ => false,
+        })
     }
 
     /// Whether every value of `ty` is a function or a class: a value of type

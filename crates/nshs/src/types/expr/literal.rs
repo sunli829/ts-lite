@@ -1260,7 +1260,8 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> Option<hir::Expr> {
-        let arrays = expected?
+        let arrays = expected
+            .filter(|t| t.has_ext())?
             .members()
             .into_iter()
             .filter(|t| t.elem().is_some());

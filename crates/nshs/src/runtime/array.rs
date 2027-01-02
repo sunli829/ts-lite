@@ -892,22 +892,23 @@ impl Heap {
     /// caller's safepoint, which goes on with [`Heap::list_names`].
     pub(crate) fn index_names(&mut self, len: u32) -> Raw {
         let arr = self.alloc_array(ElemLayout::REFS, len);
-        self.unlisted = Some((arr, 0));
+        (self.unlisted, self.unlisted_from) = (arr, 0);
         self.list_names();
         arr
     }
 
     /// The list that is not finished, which a collection must keep, or 0.
     pub(crate) fn unlisted(&self) -> Raw {
-        self.unlisted.map_or(0, |(arr, _)| arr)
+        self.unlisted
     }
 
     /// Goes on with the list that is not finished, if any. Whether it is
     /// time to collect again before the rest.
     pub(crate) fn list_names(&mut self) -> bool {
-        let Some((arr, start)) = self.unlisted.take() else {
+        let (arr, start) = (std::mem::take(&mut self.unlisted), self.unlisted_from);
+        if arr == 0 {
             return false;
-        };
+        }
         // (The digits of the index, at the end: counted up in place.)
         let (mut digits, mut from) = ([b'0'; 10], 9);
         let (mut rest, mut at) = (start, 9);
@@ -920,7 +921,7 @@ impl Heap {
         // SAFETY: a live array, kept by the collections in between.
         for i in start..unsafe { array_len(arr) } {
             if i % NAMES_AT_ONCE == 0 && i > start && self.should_collect() {
-                self.unlisted = Some((arr, i));
+                (self.unlisted, self.unlisted_from) = (arr, i);
                 return true;
             }
             let name = self.alloc_units(Units::One(&digits[from..]));

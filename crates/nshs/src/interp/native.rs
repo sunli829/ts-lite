@@ -125,34 +125,48 @@ unsafe fn raise(ctx: *mut VmCtx, err: RuntimeError) {
 ///
 /// As for [`env`].
 unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let e = env(ctx);
+        if e.vm.gc_stress || e.heap.should_collect() {
+            collect_now(ctx, fresh);
+        }
+    }
+    fresh
+}
+
+/// Collects garbage for [`safepoint`]. (On its own: most safepoints do not.)
+///
+/// # Safety
+///
+/// As for [`env`].
+#[cold]
+#[inline(never)]
+unsafe fn collect_now(ctx: *mut VmCtx, fresh: Raw) {
     // SAFETY: guaranteed by the caller; native code is paused in this
     // helper, so the globals and the shadow stack are not being written.
     unsafe {
         let e = env(ctx);
-        if e.vm.gc_stress || e.heap.should_collect() {
-            let c = &*ctx;
-            let globals = std::slice::from_raw_parts(c.globals, e.vm.prog.globals.len());
-            let roots = native_roots(ctx, e.vm.native.as_ref());
-            let pins = e.vm.pins.lock().expect("pins");
-            loop {
-                let fresh = [fresh, e.heap.unlisted()];
-                collect(
-                    e.vm,
-                    e.heap,
-                    globals,
-                    &e.seg,
-                    &[&roots, &fresh, pins.slots()],
-                    Collect::at_safepoint(e.vm),
-                );
-                e.limits.after_gc(e.heap, &mut *ctx);
-                if !e.heap.list_names() {
-                    break;
-                }
+        let c = &*ctx;
+        let globals = std::slice::from_raw_parts(c.globals, e.vm.prog.globals.len());
+        let roots = native_roots(ctx, e.vm.native.as_ref());
+        let pins = e.vm.pins.lock().expect("pins");
+        loop {
+            let fresh = [fresh, e.heap.unlisted()];
+            collect(
+                e.vm,
+                e.heap,
+                globals,
+                &e.seg,
+                &[&roots, &fresh, pins.slots()],
+                Collect::at_safepoint(e.vm),
+            );
+            e.limits.after_gc(e.heap, &mut *ctx);
+            if !e.heap.list_names() {
+                break;
             }
-            drop(pins);
         }
     }
-    fresh
 }
 
 /// The value of a helper that may fail: after a safepoint, or 0 with the

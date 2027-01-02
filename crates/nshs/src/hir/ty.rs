@@ -257,7 +257,14 @@ impl Kinds {
         (block as usize, Self::FIRST << block)
     }
 
-    #[inline]
+    /// [`Self::get`] in the first table, where nearly all are.
+    #[inline(always)]
+    fn in_first(&self, i: u32) -> Option<&'static TyKind> {
+        let kind = self.first.get(i as usize)?;
+        // SAFETY: as in `get`.
+        unsafe { kind.load(Ordering::Acquire).as_ref() }
+    }
+
     fn get(&self, i: u32) -> Option<&'static TyKind> {
         let kind = match self.first.get(i as usize) {
             Some(kind) => kind,
@@ -497,7 +504,11 @@ impl Ty {
 
     /// Whether this is a `readonly T[]`.
     pub fn is_readonly_array(self) -> bool {
-        matches!(self.without_ext().kind(), TyKind::ReadonlyArray(_))
+        match self.kind() {
+            TyKind::ReadonlyArray(_) => true,
+            TyKind::Ext(base, _) => matches!(base.kind(), TyKind::ReadonlyArray(_)),
+            _ => false,
+        }
     }
 
     /// `RegExpExecArray` (`exec`) or `RegExpMatchArray`.
@@ -797,7 +808,15 @@ impl Ty {
                 _ => flat.push(m),
             }
         }
-        if flat.iter().any(|t| t.is_literal()) {
+        let (mut literals, mut ext) = (false, false);
+        for t in &flat {
+            match t.kind() {
+                TyKind::Literal(..) => literals = true,
+                TyKind::Ext(..) => ext = true,
+                _ => {}
+            }
+        }
+        if literals {
             let mut sets: Vec<(Ty, Vec<Lit>)> = Vec::new();
             flat.retain(|t| match t.literals() {
                 Some((base, values)) => {
@@ -826,7 +845,7 @@ impl Ty {
             return Ty::Unknown;
         }
         flat.retain(|t| *t != Ty::Never);
-        if flat.iter().any(|t| matches!(t.kind(), TyKind::Ext(..))) {
+        if ext {
             Ty::merge_fixed(&mut flat);
         }
         flat.sort_by_key(|t| t.0);
@@ -1011,8 +1030,18 @@ impl Ty {
     }
 
     /// The structure of this type.
-    #[inline]
+    #[inline(always)]
     pub fn kind(self) -> &'static TyKind {
+        match KINDS.in_first(self.0) {
+            Some(kind) => kind,
+            None => self.kind_elsewhere(),
+        }
+    }
+
+    /// [`Ty::kind`] of a type that is not in the first table.
+    #[cold]
+    #[inline(never)]
+    fn kind_elsewhere(self) -> &'static TyKind {
         KINDS.get(self.0).unwrap_or_else(|| {
             // (A primitive type, before any other was made.)
             interner();
@@ -1037,17 +1066,36 @@ impl Ty {
             }
             TyKind::MatchIndices(e) => Some(*e),
             TyKind::TemplateStrings => Some(Ty::Str),
-            TyKind::Ext(base, _) => base.elem(),
+            TyKind::Ext(base, _) => Ty::elem_of_base(*base),
             _ => None,
         }
     }
 
+    /// (Of few types. On its own so that [`Ty::elem`], asked everywhere, does
+    /// not call itself and is inlined.)
+    #[cold]
+    #[inline(never)]
+    fn elem_of_base(base: Ty) -> Option<Ty> {
+        base.elem()
+    }
+
     /// The array type and the properties of a [`TyKind::Ext`] type of an
     /// array: `T[] & { p?: U }`, or `[A, ...T[]]` with its fixed elements.
+    #[inline]
     pub fn array_ext(self) -> Option<(Ty, &'static [(String, Ty)])> {
         match self.kind() {
             TyKind::Ext(base, fields) if base.elem().is_some() => Some((*base, fields)),
             _ => None,
+        }
+    }
+
+    /// Whether this is a [`TyKind::Ext`] type or a union with one.
+    #[inline]
+    pub fn has_ext(self) -> bool {
+        match self.kind() {
+            TyKind::Ext(..) => true,
+            TyKind::Union(m) => m.iter().any(|t| matches!(t.kind(), TyKind::Ext(..))),
+            _ => false,
         }
     }
 

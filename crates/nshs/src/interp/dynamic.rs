@@ -163,13 +163,7 @@ pub(crate) unsafe fn checked_cast(
     target: &CastTarget,
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
-    unsafe {
-        // (Most are what they are expected to be.)
-        if matches!(target, CastTarget::Str) && heap.kind_of(v) == ValueKind::Str {
-            return Ok(v);
-        }
-        cast_to(heap, prog, first_class, v, target, false)
-    }
+    unsafe { cast_to(heap, prog, first_class, v, target, false) }
 }
 
 /// As [`checked_cast`]; `exact`: a string is none of other literals' types

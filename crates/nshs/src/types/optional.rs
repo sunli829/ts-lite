@@ -50,9 +50,13 @@ fn may_be_optional(ty: Ty) -> bool {
 
 impl FnCtx {
     /// Notes that `local`, of type `ty`, is declared with type `te`.
+    #[inline]
     pub(crate) fn note_written(&mut self, local: LocalId, te: Option<&ast::TypeExpr>, ty: Ty) {
-        if let Some(te) = te.filter(|_| may_be_optional(ty)) {
-            self.written.insert(local, te.clone());
+        // (Most are no objects.)
+        if matches!(ty.kind(), TyKind::Object(..) | TyKind::Union(_)) {
+            if let Some(te) = te.filter(|_| may_be_optional(ty)) {
+                self.written.insert(local, te.clone());
+            }
         }
     }
 }
