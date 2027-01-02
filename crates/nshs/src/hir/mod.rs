@@ -1329,7 +1329,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 124] = {
+    pub const ALL: [Intrinsic; 125] = {
         use Intrinsic::*;
         [
             StrCharAt,
