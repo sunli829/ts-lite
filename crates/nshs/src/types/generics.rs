@@ -1892,9 +1892,12 @@ impl Checker<'_> {
             outer: Vec::new(),
             ns: self.item_ns(item),
         };
-        let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
+        let Some((mut tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
             return error_expr(span);
         };
+        if let ([o], [arg], true) = (&mut tys[..], args, type_args.is_empty()) {
+            *o = self.with_optional(ctx, sig.ret, arg, *o);
+        }
         let Some(func) = self.instantiate_fn(template, tys, span) else {
             return self.failed_call(ctx, args, span);
         };
@@ -2311,6 +2314,17 @@ impl Checker<'_> {
                 });
                 if let Some(el) = el {
                     self.unify_te(e, el, vars, bindings);
+                }
+            }
+            // (`T[] & { note?: string }`: from the array.)
+            ast::TypeExpr::Intersection(parts, _) if ty.elem().is_some() => {
+                for p in parts {
+                    if matches!(
+                        p,
+                        ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..)
+                    ) {
+                        self.unify_te(p, ty, vars, bindings);
+                    }
                 }
             }
             ast::TypeExpr::Union(parts, _) => {

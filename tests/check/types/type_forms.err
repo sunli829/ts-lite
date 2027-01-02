@@ -1,0 +1,61 @@
+error[NSHS2001]: expected `string`, found `number`
+ --> type_forms.ts:3:17
+  |
+3 | const a: Key = [1, 2];
+  |                 ^
+
+error[NSHS2001]: expected `[string, ...unknown[]]`, found `unknown[]`
+ --> type_forms.ts:4:16
+  |
+4 | const b: Key = [];
+  |                ^^
+
+error[NSHS2001]: expected `[string, ...unknown[]]`, found `unknown[]`
+ --> type_forms.ts:6:16
+  |
+6 | const c: Key = u;
+  |                ^
+
+error[NSHS2001]: expected `string`, found `number`
+ --> type_forms.ts:8:8
+  |
+8 | d[0] = 5;
+  |        ^
+
+error[NSHS2001]: expected `string[] & { id: number }`, found `string[]`
+ --> type_forms.ts:9:38
+  |
+9 | const n: string[] & { id: number } = ["a"];
+  |                                      ^^^^^
+
+error[NSHS2001]: expected `[number, ...unknown[]]`, found `[string, number]`
+  --> type_forms.ts:10:35
+   |
+10 | const f: [number, ...unknown[]] = ["x", 1] as [string, number];
+   |                                   ^^^^^^^^
+   |
+   = help: a tuple used as an array is the same array: its elements must be values of `unknown` with the same representation; copy it into an array with `[...t]`
+
+error[NSHS2001]: expected `(string | { y: number })[]`, found `{ x: number | undefined; z: number | undefined }[]`
+  --> type_forms.ts:12:39
+   |
+12 | const g: (string | { y: number })[] = mixed();
+   |                                       ^^^^^^^
+
+error[NSHS2001]: expected `{ x: number }[]`, found `{ x: number | undefined; z: number | undefined }[]`
+  --> type_forms.ts:13:28
+   |
+13 | const h: { x: number }[] = mixed();
+   |                            ^^^^^^^
+
+error[NSHS2001]: expected `(string | { x: string })[]`, found `{ x: number | undefined; z: number | undefined }[]`
+  --> type_forms.ts:14:39
+   |
+14 | const i: (string | { x: string })[] = mixed();
+   |                                       ^^^^^^^
+
+error[NSHS2001]: expected `number[]`, found `(number | undefined)[]`
+  --> type_forms.ts:16:21
+   |
+16 | const j: number[] = Object.values(maybe);
+   |                     ^^^^^^^^^^^^^^^^^^^^

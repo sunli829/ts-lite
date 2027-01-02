@@ -997,6 +997,7 @@ impl<'a> Checker<'a> {
                 if d.name == ast::DEFINITE_TYPE)
                 || (*kind == ast::LetKind::Var && ty.is_none());
             let local = ctx.add_local(&name.name, t);
+            ctx.note_written(local, ty.as_ref(), t);
             if let (Some(at), true) = (evolving, ctx.probing) {
                 ctx.evolving.push((evolve::Slot::Local(local), at));
             }
@@ -1022,6 +1023,7 @@ impl<'a> Checker<'a> {
         if closure::refers_in_closure(&name.name, init) {
             if let Some(t) = declared.or_else(|| self.self_referring_type(ctx, name, init)) {
                 let local = ctx.add_local(&name.name, t);
+                ctx.note_written(local, ty.as_ref(), t);
                 self.declare_let(ctx, *kind, name, local);
                 out.push(hir::Stmt::Let {
                     local,
@@ -1067,6 +1069,7 @@ impl<'a> Checker<'a> {
             }
         };
         let local = ctx.add_local(&name.name, value.ty);
+        ctx.note_written(local, ty.as_ref(), value.ty);
         if let Some(lit) = literal {
             ctx.literal_locals.insert(local, stmt.span);
             self.note_literal_spreads(stmt.span, Some(lit));

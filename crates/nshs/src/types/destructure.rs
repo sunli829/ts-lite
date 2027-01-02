@@ -717,9 +717,27 @@ impl Checker<'_> {
                     // A copy of the remaining elements.
                     self.temps += 1;
                     let name = format!("#rest{}", self.temps);
-                    let rest_ty = match src_ty.kind() {
-                        hir::TyKind::ReadonlyArray(elem) => Ty::array(*elem),
-                        _ => src_ty,
+                    // (Of `[A, ...T[]]`: of `T`, each checked as it is read, as
+                    // another reference to the array may have put something
+                    // else there.)
+                    let own = (src_ty.rest_elem(elems.len()))
+                        .filter(|&t| self.castable(t) && src_ty.elem().unwrap().is_reference());
+                    let plain = src_ty.without_ext();
+                    let rest_ty = match (own, plain.kind()) {
+                        (Some(own), _) => Ty::array(own),
+                        (_, hir::TyKind::ReadonlyArray(elem)) => Ty::array(*elem),
+                        _ => plain,
+                    };
+                    let item = index(src, name_expr(&format!("#i{}", self.temps), span), span);
+                    let item = match own {
+                        Some(own) => e(
+                            ast::ExprKind::As {
+                                expr: Box::new(item),
+                                ty: ast::TypeExpr::Internal(own.to_raw(), span),
+                            },
+                            span,
+                        ),
+                        None => item,
                     };
                     let local = ctx.add_local(&name, rest_ty);
                     ctx.scopes.last_mut().expect("scope").insert(
@@ -776,7 +794,7 @@ impl Checker<'_> {
                                             span,
                                         )),
                                         type_args: Vec::new(),
-                                        args: vec![index(src, name_expr(&i, span), span)],
+                                        args: vec![item],
                                     },
                                     span,
                                 )),

@@ -1,0 +1,5 @@
+error[NSHS2005]: a value of type `string | (() => string)` is not callable
+ --> tuple_rest_function.ts:5:23
+  |
+5 | if (h[0]) console.log(h[0]());
+  |                       ^^^^

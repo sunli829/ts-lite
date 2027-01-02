@@ -60,6 +60,7 @@ fn kinds_of(ty: Ty) -> Option<Kinds> {
             | TyKind::MatchGroups
             | TyKind::MatchIndices(_)
             | TyKind::TemplateStrings => ARRAY,
+            TyKind::Ext(base, _) if base.elem().is_some() => ARRAY,
             TyKind::Func(..) => FUNCTION,
             TyKind::Class(_) => INSTANCE,
             TyKind::Interface(_)

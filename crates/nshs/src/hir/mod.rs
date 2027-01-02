@@ -6,7 +6,7 @@
 
 mod ty;
 
-pub use ty::{ClassUid, Lit, Members, ObjectKind, Ty, TyKind, TypeTable};
+pub use ty::{ClassUid, Lit, Members, ObjectKind, Ty, TyKind, TypeTable, REST};
 
 use crate::diagnostics::Span;
 

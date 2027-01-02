@@ -523,6 +523,9 @@ impl Checker<'_> {
     /// The type of property `name` of class or object type `of`, a field's
     /// or a getter's.
     pub(crate) fn property_type(&mut self, of: Ty, name: &str) -> Option<Ty> {
+        if let Some((_, fields)) = of.array_ext() {
+            return fields.iter().find(|f| f.0 == name).map(|f| f.1);
+        }
         let Some(class) = self.class_index(of) else {
             let members = self.members_of(of)?;
             return members.property(name).or(members.index);
@@ -852,6 +855,22 @@ impl Checker<'_> {
                     // (The match itself is a `string`.)
                     None if name == "0" && matches!(owner.kind(), hir::TyKind::MatchArray(_)) => {
                         return None;
+                    }
+                    None if owner
+                        .array_ext()
+                        .is_some_and(|x| x.1.iter().any(|f| f.0 == name)) =>
+                    {
+                        // (Of the common type where it is read so.)
+                        let own = self.property_type(owner, &name)?;
+                        match owner.elem() {
+                            Some(e)
+                                if name.parse::<usize>().is_ok()
+                                    && !(e.is_reference() && self.castable(own)) =>
+                            {
+                                e
+                            }
+                            _ => own,
+                        }
                     }
                     // (Nothing is found out about a `number`.)
                     // (A property an object type with an index signature

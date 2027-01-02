@@ -32,9 +32,12 @@ use crate::{
     diagnostics::map::{HashMap, HashSet},
     jit::{clif_ty, sig_code, Callable, Helpers},
     mir,
-    mir::{class_tests::Chains, Const, ElemKind, Inst, MTy, Terminator, TypeTest, UnOp},
+    mir::{
+        class_tests::Chains, Const, ElemKind, Inst, MTy, NativeCast, Terminator, TypeTest, UnOp,
+    },
     runtime::{
         native::{ctx_offset, pending, type_test as tt, Helper},
+        string::STR_ONE_TY,
         NULL, UNDEFINED,
     },
 };
@@ -1261,14 +1264,17 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let join = c.b.create_block();
             c.b.append_block_param(join, types::I64);
             let slow = c.b.create_block();
-            if let Some(kind) = c.h.prog.casts[*target as usize] {
+            let cast = c.h.prog.casts[*target as usize];
+            let tid = (!matches!(cast, NativeCast::Other)).then(|| {
+                let object = c.b.create_block();
+                let present = c.is_object(v);
+                c.b.ins().brif(present, object, NO_ARGS, slow, NO_ARGS);
+                c.b.switch_to_block(object);
+                c.b.ins().load(types::I32, mem(), v, 0)
+            });
+            if let (NativeCast::Prim(kind), Some(tid)) = (cast, tid) {
                 // A box of exactly this primitive: take its value.
                 let fast = c.b.create_block();
-                let boxed = c.b.create_block();
-                let present = c.is_object(v);
-                c.b.ins().brif(present, boxed, NO_ARGS, slow, NO_ARGS);
-                c.b.switch_to_block(boxed);
-                let tid = c.b.ins().load(types::I32, mem(), v, 0);
                 let base = c.b.ins().load(types::I32, mem(), ctx, ctx_offset::PRIM_BOX);
                 let want = c.b.ins().iadd_imm_s(base, kind.tag() as i64);
                 let same = c.b.ins().icmp(IntCC::Equal, tid, want);
@@ -1276,16 +1282,21 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 c.b.switch_to_block(fast);
                 let raw = c.b.ins().load(types::I64, mem(), v, 8);
                 c.b.ins().jump(join, &[BlockArg::Value(raw)]);
+            } else if let Some(tid) = tid {
+                // A string as most are stored: as it is.
+                let one = c.b.ins().icmp_imm_u(IntCC::Equal, tid, STR_ONE_TY as i64);
+                let same = [BlockArg::Value(v)];
+                c.b.ins().brif(one, join, &same, slow, NO_ARGS);
             } else {
                 c.b.ins().jump(slow, NO_ARGS);
             }
             c.b.switch_to_block(slow);
             let k = c.i32c(*target as i64);
             let r = c.rt1(Helper::CheckedCast, &[ctx, v, k]);
+            c.check_pending();
             c.b.ins().jump(join, &[BlockArg::Value(r)]);
             c.b.switch_to_block(join);
             let r = c.b.block_params(join)[0];
-            c.check_pending();
             c.set_raw(*dst, r);
         }
         Inst::DynGet {

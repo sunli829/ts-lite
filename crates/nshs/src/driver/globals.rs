@@ -642,9 +642,10 @@ fn replace_global(modules: &mut Modules, global: &Global) {
 pub(crate) fn declared(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter_map(|line| {
         let (what, rest) = line.split_once(' ')?;
+        if !matches!(what, "class" | "function" | "namespace") || rest.starts_with("__") {
+            return None;
+        }
         let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_')?;
-        let name = &rest[..end];
-        let is = matches!(what, "class" | "function" | "namespace") && !name.starts_with("__");
-        is.then_some(name)
+        Some(&rest[..end])
     })
 }

@@ -604,6 +604,12 @@ pub enum Op {
         s: Reg,
         kind: PrimKind,
     },
+    /// [`ExtOp::CheckedCast`] to a string, which most values already are.
+    CastStr {
+        d: Reg,
+        s: Reg,
+        t: u16,
+    },
     /// `typeof` of a union value, or of a primitive of `prim`.
     TypeOf {
         d: Reg,

@@ -66,7 +66,7 @@ pub use localize::localize_dynamic_values;
 pub use lower::{lower_program, lower_program_with_sources};
 pub use nullcheck::{derefs, insert_null_checks, plain_bools};
 pub use object_copies::copy_objects;
-pub use packed::{Ifaces, Packed};
+pub use packed::{Ifaces, NativeCast, Packed};
 pub use param_version::{version_int_params, IntVersion};
 pub use program::*;
 pub use reach::drop_unreachable_functions;

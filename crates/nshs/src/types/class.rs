@@ -694,6 +694,7 @@ impl Checker<'_> {
                 matches!(self.prelude_get(p).as_ref(),
                     Some(crate::types::Binding::Class(c)) if self.classes[*c].ty == m)
             }),
+            hir::TyKind::Ext(base, _) => self.is_non_primitive(*base),
             _ => false,
         })
     }

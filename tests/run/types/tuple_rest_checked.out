@@ -1,0 +1,8 @@
+console.log: read TypeError cannot convert a number to `string`
+console.log: destructured TypeError cannot convert a number to `string`
+console.log: parameter TypeError cannot convert a number to `string`
+console.log: rest a
+console.log: written B
+console.log: alias TypeError cannot store an object in a `(number | string)[]` (used as `unknown[]`)
+console.log: after alias 1
+console.log: object TypeError cannot convert a string to `{ id: number }`

@@ -259,10 +259,16 @@ pub(crate) fn run_safepoint(
     // are suspended in calls.
     let native_refs = unsafe { native::frames::native_roots(ctx, vm.native.as_ref()) };
     let pins = vm.pins.lock().expect("pins");
-    let extra: [&[Raw]; 2] = [&native_refs, pins.slots()];
-    collect(vm, heap, globals, seg, &extra, Collect::at_safepoint(vm));
-    // SAFETY: `ctx` is the machine's context.
-    limits.after_gc(heap, unsafe { &mut *ctx });
+    loop {
+        let unlisted = [heap.unlisted()];
+        let extra: [&[Raw]; 3] = [&native_refs, pins.slots(), &unlisted];
+        collect(vm, heap, globals, seg, &extra, Collect::at_safepoint(vm));
+        // SAFETY: `ctx` is the machine's context.
+        limits.after_gc(heap, unsafe { &mut *ctx });
+        if !heap.list_names() {
+            break;
+        }
+    }
 }
 
 /// Calls the native code `callee` from the interpreter, whose frames are

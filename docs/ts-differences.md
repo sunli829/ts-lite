@@ -210,6 +210,8 @@ The methods and accessors of the prototypes of built-in classes can be read (`Ob
 | 模块（TS 文件之间的导入） | 只能导入 `export` 的声明 | 被导入文件的所有自身顶层声明都可以导入（不检查 `export`），仅 `import` 引入而未再导出的名字不会泄露；别名导出与再导出（`export { a as b }`、`export ... from`、`export * [as ns] from`）及匿名 `export default` 均受支持 |
 | 顶层声明与标准库全局同名（`class Map`、`function isNaN`、`const Math`） | 模块文件中遮蔽全局；脚本文件（无 `import` / `export`）中报重复声明，或与全局的 `interface` 合并 | 所有文件都按模块处理：用户声明遮蔽标准库的同名全局，标准库内部仍用自己的定义；不能用同名 `interface` 扩充内建类型；同一名字在用户代码中声明两次仍报错 |
 | 对象字面量的属性顺序（`JSON.stringify`、`Object.keys`、`for...in`、`console.log`） | 每个对象按自己创建时的属性顺序 | 相同；在编译期按字段展开的 `for...in`、`Object.values` / `entries` 按类型的属性顺序；展开（`{ ...a, x }`）中被后写的同名可选属性排在最后，运行时才知道的属性排在已知属性之后 |
+| `Object.values` / `entries` of an object with optional properties | `T` for `{ x?: T }` | The same where the type of the argument is declared (a variable, parameter or property with a type, through aliases and mapped types); otherwise `T \| undefined`, as for a variable without a type. |
+| `row[0]` of a `[string, ...number[]]`, after the array was changed so that something else is there (`row.reverse()`, a write through another reference) | The value that is there | Throws a `TypeError` where the element is read |
 | 省略的可选属性（`const o: { a?: number } = {}`） | 对象没有这个属性 | 相同：`Object.keys`、`in`、`console.log`、展开都没有它；可用 `delete` 去掉。之后赋值（也包括 `o.a = undefined`）时才成为它的属性，排在已有属性之后 |
 | 类的静态字段（`Object.keys(C)`、`values`、`entries`、`{ ...C }`、`Object.assign({}, C)`） | 类自己的可枚举属性，按声明顺序 | 相同（含 `private` 的，不含 `#x`）；`for...in` 不列出继承的静态字段，`console.log(C)` 不显示它们 |
 | `console.log` of a class | Its static fields too: `[class N] { x: 1 }`; for `Error`, Node.js's `stackTraceLimit` | The class only: `[class N]`, `[class P extends N]`, `[Function: Error]` |

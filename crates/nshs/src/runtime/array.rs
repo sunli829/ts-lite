@@ -22,7 +22,7 @@
 
 use crate::{
     gc::{ObjHeader, HEADER_SIZE},
-    runtime::{ErrorKind, Heap, Raw, RuntimeError},
+    runtime::{string::Units, ErrorKind, Heap, Raw, RuntimeError},
 };
 
 pub(crate) const ARRAY_SIZE: usize = 32;
@@ -880,6 +880,62 @@ impl Heap {
             (*obj(arr)).header.aux = len + 1;
             Ok(len + 1)
         }
+    }
+}
+
+/// How many names are made between two looks at whether to collect.
+const NAMES_AT_ONCE: u32 = 64;
+
+impl Heap {
+    /// A new `string[]` of `"0"` up to the one before `len`. When it is time
+    /// to collect before all are made, the rest are `undefined` until the
+    /// caller's safepoint, which goes on with [`Heap::list_names`].
+    pub(crate) fn index_names(&mut self, len: u32) -> Raw {
+        let arr = self.alloc_array(ElemLayout::REFS, len);
+        (self.unlisted, self.unlisted_from) = (arr, 0);
+        self.list_names();
+        arr
+    }
+
+    /// The list that is not finished, which a collection must keep, or 0.
+    pub(crate) fn unlisted(&self) -> Raw {
+        self.unlisted
+    }
+
+    /// Goes on with the list that is not finished, if any. Whether it is
+    /// time to collect again before the rest.
+    pub(crate) fn list_names(&mut self) -> bool {
+        let (arr, start) = (std::mem::take(&mut self.unlisted), self.unlisted_from);
+        if arr == 0 {
+            return false;
+        }
+        // (The digits of the index, at the end: counted up in place.)
+        let (mut digits, mut from) = ([b'0'; 10], 9);
+        let (mut rest, mut at) = (start, 9);
+        while rest > 0 {
+            digits[at] = b'0' + (rest % 10) as u8;
+            from = at;
+            rest /= 10;
+            at = at.saturating_sub(1);
+        }
+        // SAFETY: a live array, kept by the collections in between.
+        for i in start..unsafe { array_len(arr) } {
+            if i % NAMES_AT_ONCE == 0 && i > start && self.should_collect() {
+                (self.unlisted, self.unlisted_from) = (arr, i);
+                return true;
+            }
+            let name = self.alloc_units(Units::One(&digits[from..]));
+            // SAFETY: as above, with more than `i` elements.
+            unsafe { array_set_barriered(self, arr, i, name) };
+            let mut at = 9;
+            while digits[at] == b'9' && at > 0 {
+                digits[at] = b'0';
+                at -= 1;
+            }
+            digits[at] += 1;
+            from = from.min(at);
+        }
+        false
     }
 }
 

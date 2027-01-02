@@ -764,6 +764,11 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let mut obj = str_literal_as_string(crate::types::hir_build::used(obj));
+        if let Some((array, fields)) = obj.ty.array_ext() {
+            if fields.iter().all(|f| f.0 != method.name) {
+                obj.ty = array;
+            }
+        }
         // (Of the groups of a match: an array of them, some of which are
         // groups too.)
         if obj.ty.is_match() {

@@ -347,6 +347,13 @@ impl Checker<'_> {
                 if let Some(class) = self.class_index(obj.ty) {
                     return self.field_read(ctx, obj, class, property, span);
                 }
+                let mut obj = obj;
+                if let Some((array, fields)) = obj.ty.array_ext() {
+                    if let Some(f) = fields.iter().find(|f| f.0 == property.name) {
+                        return self.ext_read(obj, &property.name, f.1, span);
+                    }
+                    obj.ty = array;
+                }
                 if property.name == "length" {
                     // (One stored as an array may be used as one of any
                     // length: `const xs: number[] = pair; xs.push(3)`.)
@@ -1116,14 +1123,25 @@ impl Checker<'_> {
                             mk(ExprKind::NonNull(Box::new(read)), Ty::Str, span)
                         }
                     }
-                    t if t.elem().is_some() => checked_elem(mk(
-                        ExprKind::Load(Place::Elem {
-                            array: Box::new(obj),
-                            index: Box::new(idx),
-                        }),
-                        t.elem().unwrap(),
-                        span,
-                    )),
+                    t if t.elem().is_some() => {
+                        // (Checked, as another reference to the array may have
+                        // put something else there; of the common type where
+                        // it cannot be.)
+                        let fixed = fixed_elem_at(t, index)
+                            .filter(|&own| t.elem().unwrap().is_reference() && self.castable(own));
+                        let read = checked_elem(mk(
+                            ExprKind::Load(Place::Elem {
+                                array: Box::new(obj),
+                                index: Box::new(idx),
+                            }),
+                            t.elem().unwrap(),
+                            span,
+                        ));
+                        match fixed {
+                            Some(ty) => self.narrow_checked(read, ty),
+                            None => read,
+                        }
+                    }
                     Ty::Str => mk(
                         ExprKind::StrIndex {
                             string: Box::new(obj),
@@ -1781,4 +1799,15 @@ fn union_of_lists(t: Ty) -> Option<Ty> {
         None => crate::types::typeops::tuple_elems(m).map(Ty::union),
     });
     Some(Ty::union(elems.collect::<Option<Vec<Ty>>>()?))
+}
+
+/// The type of its own that the element of array type `array` at `index` has,
+/// written as a number (see [`Ty::fixed_elem`]).
+pub(super) fn fixed_elem_at(array: Ty, index: &ast::Expr) -> Option<Ty> {
+    match index.kind {
+        ast::ExprKind::Number { value, .. } if value >= 0.0 && value.fract() == 0.0 => {
+            array.fixed_elem(value as usize)
+        }
+        _ => None,
+    }
 }

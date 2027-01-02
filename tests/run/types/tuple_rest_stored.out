@@ -1,0 +1,3 @@
+console.log: rest TypeError
+console.log: tagged TypeError
+console.log: 1 1

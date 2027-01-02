@@ -1145,6 +1145,9 @@ impl Checker<'_> {
             t if t.is_structural() => self.array_like_elem(t),
             t => t.elem(),
         });
+        if let Some(array) = self.fixed_array_literal(ctx, items, expected, span) {
+            return array;
+        }
         // `[[], [0]]`: the empty ones are of the others' type.
         let empty = |x: &ast::Expr| matches!(&x.kind, ast::ExprKind::Array(xs) if xs.is_empty());
         if expected_elem.is_none() && items.iter().any(empty) {
@@ -1213,6 +1216,12 @@ impl Checker<'_> {
                 // missing in some `T | undefined`, as TypeScript normalizes
                 // them (checked again with it).
                 if let Some(n) = self.normalized_array_items(items, &out) {
+                    let own = self.merged_literals.entry(n).or_default();
+                    for x in &out {
+                        if !own.contains(&x.ty) {
+                            own.push(x.ty);
+                        }
+                    }
                     self.diags.truncate(mark);
                     out = items
                         .iter()
@@ -1239,6 +1248,84 @@ impl Checker<'_> {
         }
         self.elements_adapted(elem);
         mk(ExprKind::ArrayLit(out), Ty::array(elem), span)
+    }
+
+    /// An array literal where an array type with properties is expected, `[A,
+    /// ...T[]]`, the first ones of their own types: `None` when it lacks some
+    /// of the elements or properties.
+    pub(super) fn fixed_array_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        items: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let arrays = expected
+            .filter(|t| t.has_ext())?
+            .members()
+            .into_iter()
+            .filter(|t| t.elem().is_some());
+        let (own, plain): (Vec<Ty>, Vec<Ty>) = arrays.partition(|t| t.array_ext().is_some());
+        if let (&[t], []) = (&own[..], &plain[..]) {
+            return self.fixed_array_literal_of(ctx, items, t, span);
+        }
+        // (Of several array types, the first it is one of, as of several
+        // tuples: `[string, ...T[]] | [number, ...T[]]`.)
+        let fits = own.iter().copied().find(|&t| {
+            let (x, d) = self.speculate(|c| c.fixed_array_literal_of(ctx, items, t, span));
+            x.is_some() && !d.has_errors()
+        });
+        let t = fits.or(own.first().copied().filter(|_| plain.is_empty()))?;
+        self.fixed_array_literal_of(ctx, items, t, span)
+    }
+
+    /// [`Self::fixed_array_literal`] for the array type `t`.
+    fn fixed_array_literal_of(
+        &mut self,
+        ctx: &mut FnCtx,
+        items: &[ast::Expr],
+        t: Ty,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let (array, fields) = t.array_ext()?;
+        let fixed = t.fixed_elems();
+        let spread = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::Spread(_));
+        let lacks = |f: &(String, Ty)| {
+            f.0 != hir::REST && f.0.parse::<usize>().is_err() && !f.1.has_member(Ty::Undefined)
+        };
+        if items.len() < fixed || items[..fixed].iter().any(spread) || fields.iter().any(lacks) {
+            return None;
+        }
+        let elem = array.elem()?;
+        // (`[k, ...rest]`: as the array, its first elements checked before.)
+        if items.iter().any(spread) {
+            for (i, item) in items[..fixed].iter().enumerate() {
+                let own = t.fixed_elem(i)?;
+                let (_, d) = self.speculate(|c| c.check_expr_coerce(ctx, item, own));
+                if d.has_errors() {
+                    self.check_expr_coerce(ctx, item, own);
+                    return Some(error_expr(span));
+                }
+            }
+            let made = self.spread_array(ctx, items, Some(array), span);
+            return Some(match made.ty == array {
+                true => hir::Expr { ty: t, ..made },
+                false => made,
+            });
+        }
+        let mut out = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let x = match t.fixed_elem(i).or(t.rest_elem(i)) {
+                Some(own) => {
+                    let x = self.check_expr_coerce(ctx, item, own);
+                    self.coerce(x, elem)
+                }
+                None => self.check_expr_coerce(ctx, item, elem),
+            };
+            out.push(x);
+        }
+        self.elements_adapted(elem);
+        Some(mk(ExprKind::ArrayLit(out), t, span))
     }
 
     /// The normalized type of array items that are object literals with

@@ -1938,10 +1938,16 @@ impl Checker<'_> {
     fn numeric_binary_hir(
         &mut self,
         op: ast::BinaryOp,
-        l: hir::Expr,
-        r: hir::Expr,
+        mut l: hir::Expr,
+        mut r: hir::Expr,
         span: Span,
     ) -> hir::Expr {
+        // (An array with properties: as the array it is.)
+        for x in [&mut l, &mut r] {
+            if let Some((array, _)) = x.ty.array_ext() {
+                x.ty = array;
+            }
+        }
         // (Each operand may be a string: TypeScript's comparable operands.)
         let both_strings = [l.ty, r.ty]
             .iter()

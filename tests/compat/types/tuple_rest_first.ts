@@ -1,0 +1,30 @@
+// nsh-core/nshs#64
+type Key = readonly [string, ...unknown[]];
+const key: Key = ["user", 1, { a: 2 }];
+console.log(key[0].length, key.length, key[1], JSON.stringify(key));
+const [name, ...args] = key;
+console.log(name.toUpperCase(), args.length, JSON.stringify(args));
+const nums: [string, ...number[]] = ["sum", 1, 2, 3];
+const [label, ...values] = nums;
+console.log(label.padEnd(5, "."), nums.slice(1).length, values.length);
+nums.push(4);
+nums[0] = "total";
+console.log(nums[0].slice(0, 3), nums.length);
+const pair: [string, number] = ["k", 7];
+const asKey: Key = pair;
+console.log(asKey[0].charAt(0), asKey.length);
+function call(...[cmd, ...rest]: [string, ...number[]]): string { return cmd.repeat(rest.length); }
+console.log(call("x", 1, 2, 3), call("y"));
+const two: [number, string, ...boolean[]] = [1, "b", true];
+console.log(two[0] + 1, two[1].length, two[2]);
+const list: Key[] = [["a"], ["b", 2]];
+console.log(list.map(([k]) => k.toUpperCase()).join(), list.map((k) => k.length).join());
+const keys = (k: Key): string => k[0].trim();
+console.log(keys([" t ", null]), keys(pair));
+const same: [string, ...string[]] = ["p", "q"];
+console.log(same[0].length, same.join("-"));
+const objs: [{ id: number }, ...unknown[]] = [{ id: 3 }, "x"];
+console.log(objs[0].id);
+const any = key as readonly unknown[];
+console.log(any.length, any[0]);
+console.log(key.includes(1), key.indexOf("user"), key.map((x) => typeof x).join());

@@ -31,6 +31,15 @@ impl Ifaces {
     }
 }
 
+/// What a checked cast is to, for native code.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum NativeCast {
+    Prim(PrimKind),
+    Str,
+    /// Left to the runtime.
+    Other,
+}
+
 /// What native code is generated from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Packed {
@@ -50,8 +59,8 @@ pub struct Packed {
     /// each has a type id, after those of the classes in this order.
     pub n_closures: u32,
     pub n_array_types: u32,
-    /// See [`Program::casts`]: those to a primitive.
-    pub casts: Vec<Option<PrimKind>>,
+    /// See [`Program::casts`]: what native code tests itself.
+    pub casts: Vec<NativeCast>,
     /// The stride of the table of the classes' methods (see
     /// [`crate::mir::table_stride`]).
     pub vt_stride: u32,
@@ -119,8 +128,9 @@ impl Packed {
             n_array_types: prog.array_types.len() as u32,
             casts: (prog.casts.iter())
                 .map(|c| match c {
-                    CastTarget::Prim(k) => Some(*k),
-                    _ => None,
+                    CastTarget::Prim(k) => NativeCast::Prim(*k),
+                    CastTarget::Str => NativeCast::Str,
+                    _ => NativeCast::Other,
                 })
                 .collect(),
             vt_stride: crate::mir::table_stride(prog.classes.iter().map(|c| c.vtable.len())),

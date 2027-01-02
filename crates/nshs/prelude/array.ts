@@ -728,18 +728,6 @@ class __Array {
     }
     return out;
   }
-
-  /** `for (const k in arr)` index keys. */
-  static keys<T>(a: T[]): string[] {
-    const out: string[] = [];
-    if (a.length > 0) {
-      __arrayReserve(out, a.length);
-      for (let i: i32 = 0; i < a.length; i++) {
-        out.push("" + i);
-      }
-    }
-    return out;
-  }
 }
 
 /** What `Array.from` passes to its function: elements, or `undefined`. */

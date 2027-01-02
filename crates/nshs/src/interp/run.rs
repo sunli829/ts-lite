@@ -835,6 +835,25 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 Op::UnboxPrim { d, s, kind } => {
                     set!(d, unsafe { crate::runtime::unbox_prim(kind.tag(), r!(s)) })
                 }
+                Op::CastStr { d, s, t } => {
+                    // SAFETY: `any` registers hold 0 or live objects.
+                    let r = unsafe {
+                        dynamic::checked_cast(
+                            heap,
+                            prog,
+                            first_class,
+                            r!(s),
+                            &prog.casts[t as usize],
+                        )
+                    };
+                    match r {
+                        Ok(v) => {
+                            set!(d, v);
+                            safepoint!();
+                        }
+                        Err(e) => fail!(e),
+                    }
+                }
                 Op::TypeOf { d, s, prim } => {
                     let tag = match prim {
                         Some(k) => prim_typeof(k, r!(s)),

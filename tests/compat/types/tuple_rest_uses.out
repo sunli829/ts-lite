@@ -1,0 +1,17 @@
+a b 2
+A 0
+B 2
+2 -l
+5 3
+3 ls,-l,9
+1.01 2.03
+3.02
+5 3
+1 s
+2
+sleep
+2 true
+1 undefined
+a!,1,2
+case
+str

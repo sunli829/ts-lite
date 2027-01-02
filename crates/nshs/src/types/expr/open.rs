@@ -1,6 +1,6 @@
 //! `as`, and values read by name at run time (design doc 11.17).
 
-use super::coerce::{literal_narrowing, same_value};
+use super::coerce::{literal_narrowing, reads_only, same_value};
 use crate::{
     diagnostics::{
         codes,
@@ -904,7 +904,7 @@ impl Checker<'_> {
         // read as the target's (written ones checked, as for any array
         // used as one of a supertype's); a `readonly` one passed as such.
         // (A tuple of them too, and of `string | T[]` the array type.)
-        if depth > 0 || target.is_readonly_array() {
+        if depth > 0 || reads_only(target) {
             let from_arr = from.tuple_array().unwrap_or(from);
             let tn = target.non_null();
             let tarr = match tn

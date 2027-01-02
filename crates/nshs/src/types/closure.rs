@@ -2056,6 +2056,7 @@ impl Checker<'_> {
                     _ => p.name.clone(),
                 };
                 let local = child.add_local(&name.name, ty);
+                child.note_written(local, p.ty.as_ref(), ty);
                 params.push(local);
                 if spec.takes_groups && p.ty.is_none() && ty == Ty::union([Ty::Str, Ty::Undefined])
                 {

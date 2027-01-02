@@ -16,7 +16,7 @@ use crate::{
         names::{array_index, getter, number_text, sort_index_names, MemberName},
         Span,
     },
-    hir::{Const, FuncId, Lit, Ty, TyKind},
+    hir::{self, Const, FuncId, Lit, Ty, TyKind},
     syntax::ast,
     types::{
         class::{ResolveState, StaticMember},
@@ -812,13 +812,33 @@ impl Checker<'_> {
                     }
                 }
                 if !rest_elems.is_empty() {
-                    let common = fixed
-                        .into_iter()
-                        .chain(rest_elems)
+                    // (Those before a rest element; what follows one may be
+                    // at any index.)
+                    let rest = |e: &ast::TupleElem| matches!(e, ast::TupleElem::Rest(_));
+                    let leading = elems.iter().take_while(|e| !rest(e)).count();
+                    let known = required.unwrap_or(leading).min(leading);
+                    let fixed_types = fixed[..known].to_vec();
+                    // (What may be after those: less than the array's own
+                    // type, where that tells more.)
+                    let after = (fixed[known..].iter().copied().chain(rest_elems))
                         .reduce(common_type)
                         .unwrap_or(Ty::Error);
-                    self.variadic_tuples.insert(Ty::array(common));
-                    return Ty::array(common);
+                    let common = (fixed[..known].iter().copied().chain([after]))
+                        .reduce(common_type)
+                        .unwrap_or(Ty::Error);
+                    let array = Ty::array(common);
+                    self.variadic_tuples.insert(array);
+                    if common == Ty::Error || fixed_types.iter().all(|t| *t == common) {
+                        return array;
+                    }
+                    let fields = fixed_types.into_iter().enumerate();
+                    let mut fields: Vec<_> = fields.map(|(i, t)| (i.to_string(), t)).collect();
+                    if after != common {
+                        fields.push((hir::REST.to_string(), after));
+                    }
+                    let ty = Ty::ext(array, fields);
+                    self.variadic_tuples.insert(ty);
+                    return ty;
                 }
                 match required {
                     Some(n) => Ty::optional_tuple(fixed, n),
@@ -1638,8 +1658,7 @@ impl Checker<'_> {
             ast::TypeExpr::Array(el, _) | ast::TypeExpr::ReadonlyArray(el, _) => {
                 // (A tuple is one of the union of its elements; a `readonly`
                 // array no `(infer U)[]`.)
-                let fixed = matches!(ty.kind(), TyKind::ReadonlyArray(_))
-                    && matches!(pattern, ast::TypeExpr::Array(..));
+                let fixed = ty.is_readonly_array() && matches!(pattern, ast::TypeExpr::Array(..));
                 let elem = (ty.elem()).or_else(|| Some(Ty::union(tuple_elems(ty)?)));
                 match elem.filter(|_| !fixed) {
                     Some(elem) => self.match_infer(el, elem, bindings),
@@ -2163,7 +2182,18 @@ impl Checker<'_> {
             return Ty::Str;
         }
         match t.kind() {
-            TyKind::Object(fields, _) => Ty::union(fields.iter().map(|f| f.1)),
+            // (An optional property that is not there is not listed.)
+            TyKind::Object(fields, kind) => {
+                Ty::union(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| match kind.is_optional(i) {
+                            true if f.1 != Ty::Undefined => f.1.without(Ty::Undefined),
+                            _ => f.1,
+                        }),
+                )
+            }
             _ => Ty::Any,
         }
     }

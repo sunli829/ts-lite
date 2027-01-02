@@ -30,8 +30,8 @@ use crate::{
         array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
         array_get_unchecked, array_len, array_set, array_set_u32_unchecked,
         array_set_u64_unchecked, array_set_u8_unchecked, aux_of, is_nullish, native::NativeCode,
-        num, read_ref_field, same_str, str_len, type_id_of, write_ref_field, ElemLayout, GcTypeId,
-        Heap, Raw,
+        num, read_ref_field, same_str, str_len, string::is_str_type, type_id_of, write_ref_field,
+        ElemLayout, GcTypeId, Heap, Raw,
     },
 };
 
@@ -572,6 +572,14 @@ handlers! { at;
     };
     UnboxPrim { d, s, kind } => {
         at.set(d, crate::runtime::unbox_prim(kind.tag(), at.get(s)))
+    };
+    CastStr { d, s, t } => {
+        // (`t` is for the loop: what is no string throws.)
+        let (v, _) = (at.get(s), t);
+        if !is_nullish(v) && !is_str_type(type_id_of(v)) {
+            return at.leave();
+        }
+        at.set(d, v)
     };
 
     New { d, class } => {

@@ -39,6 +39,36 @@ unsafe fn elems_alike(heap: &Heap, prog: &Program, arr: Raw) -> bool {
     types.into_iter().all(|k| checks(k).by_index.is_empty())
 }
 
+/// The names of the own enumerable properties of `raw`, or its symbols. (Not
+/// inlined: the registers it needs are not saved for the other functions.)
+///
+/// # Safety
+///
+/// As for [`own_keys`].
+#[inline(never)]
+unsafe fn any_keys(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    raw: Raw,
+    symbols: bool,
+) -> Raw {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let kind = heap.kind_of(raw);
+        let class = match kind {
+            ValueKind::Object(t) => prog.class_of_type(t, first_class),
+            ValueKind::Array if !symbols && heap.ext_area(raw).is_none() => {
+                return heap.index_names(array_len(raw));
+            }
+            _ => None,
+        };
+        let mut keys = own_keys_of(heap, prog, kind, class, raw, false);
+        keys.retain(|k| is_symbol(k) == symbols);
+        string_array(heap, keys)
+    }
+}
+
 /// The functions that need the program: `None` for the others.
 ///
 /// # Safety
@@ -72,10 +102,8 @@ pub(crate) unsafe fn program_intrinsic(
                 Ok(inspector.deep_equal(a[0], a[1], strict) as u64)
             }
             Intrinsic::AnyKeys | Intrinsic::AnySymbols => {
-                let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], false);
                 let symbols = op == Intrinsic::AnySymbols;
-                keys.retain(|k| is_symbol(k) == symbols);
-                Ok(string_array(heap, keys))
+                Ok(any_keys(heap, prog, first_class, a[0], symbols))
             }
             Intrinsic::AnyNames => {
                 let mut keys = own_keys(heap, prog, class_of(heap, a[0]), a[0], true);
@@ -330,8 +358,26 @@ pub(crate) unsafe fn own_keys(
     hidden: bool,
 ) -> Vec<String> {
     // SAFETY: guaranteed by the caller.
+    unsafe { own_keys_of(heap, prog, heap.kind_of(raw), class, raw, hidden) }
+}
+
+/// [`own_keys`] of `raw`, which is of kind `kind`.
+///
+/// # Safety
+///
+/// As for [`own_keys`].
+#[inline(always)]
+unsafe fn own_keys_of(
+    heap: &mut Heap,
+    prog: &Program,
+    kind: ValueKind,
+    class: Option<&Class>,
+    raw: Raw,
+    hidden: bool,
+) -> Vec<String> {
+    // SAFETY: guaranteed by the caller.
     unsafe {
-        match heap.kind_of(raw) {
+        match kind {
             // The indices of an array and of a string.
             // (Then the properties given to it besides.)
             ValueKind::Array => {
@@ -355,7 +401,7 @@ pub(crate) unsafe fn own_keys(
             _ => {}
         }
         let mut keys: Vec<String> = Vec::new();
-        if let (None, ValueKind::Object(_)) = (class, heap.kind_of(raw)) {
+        if let (None, ValueKind::Object(_)) = (class, kind) {
             // A function: the properties given to it.
             if let Some(d) = heap.ext_area(raw) {
                 keys.extend(dyn_keys(heap, d, hidden));

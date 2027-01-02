@@ -483,7 +483,11 @@ impl Checker<'_> {
                     .iter()
                     .any(|x| matches!(x.kind, ast::ExprKind::Spread(_))) =>
             {
-                match self.tuple_spread_literal(ctx, items, expected, span) {
+                let made = match self.tuple_spread_literal(ctx, items, expected, span) {
+                    None => self.fixed_array_literal(ctx, items, expected, span),
+                    made => made,
+                };
+                match made {
                     Some(x) => x,
                     None => self.spread_array(ctx, items, expected, span),
                 }

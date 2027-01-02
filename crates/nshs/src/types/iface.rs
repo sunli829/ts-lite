@@ -470,6 +470,12 @@ impl Checker<'_> {
                 return *prim;
             }
         }
+        // An array with object types: the array with their properties.
+        if let [array] = other.as_slice() {
+            if let Some(e) = self.array_with(*array, &structural) {
+                return e;
+            }
+        }
         // A class with object types (`Error & { code?: string }`): the class
         // with the properties it does not declare (design doc 11.17).
         if let [class] = other.as_slice() {
@@ -712,6 +718,37 @@ impl Checker<'_> {
                 }
             }
         }
+    }
+
+    /// `array & objs` (see [`crate::hir::TyKind::Ext`]): `None` when an object
+    /// type has anything but properties, or one that arrays have.
+    fn array_with(&mut self, array: Ty, objs: &[Ty]) -> Option<Ty> {
+        let (base, mut extra) = match array.array_ext() {
+            Some((base, fields)) => (base, fields.to_vec()),
+            None => (array, Vec::new()),
+        };
+        base.array_elem()?;
+        for &o in objs {
+            let fields = self.members_of(o)?.only_properties()?;
+            for (name, ty) in fields.into_iter().map(|f| (f.0, f.1)) {
+                let own = name == "length"
+                    || name.parse::<usize>().is_ok()
+                    || matches!(&*name, "push" | "pop")
+                    || self
+                        .proto_methods
+                        .contains_key(&("Array".to_string(), name.clone()));
+                match extra.iter().find(|f| f.0 == name) {
+                    _ if own => return None,
+                    Some(f) if f.1 == ty => {}
+                    Some(_) => return None,
+                    None => extra.push((name, ty)),
+                }
+            }
+        }
+        Some(match extra.is_empty() {
+            true => base,
+            false => Ty::ext(base, extra),
+        })
     }
 
     /// `class & objs` (see [`crate::hir::TyKind::Ext`]): the properties of

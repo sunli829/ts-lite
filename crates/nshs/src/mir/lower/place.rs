@@ -675,6 +675,7 @@ impl<'a> FnBuilder<'a> {
     /// The array type of a site of (array or tuple) type `site` whose
     /// writes must be checked (see [`Inst::ArrayStoreCheck`]).
     pub(super) fn store_check(&mut self, site: Ty) -> Option<u32> {
+        let site = site.without_ext();
         let elem = match site.kind() {
             hir::TyKind::Array(e) => e,
             _ => return None,

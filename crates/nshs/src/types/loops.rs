@@ -320,7 +320,8 @@ impl<'a> Checker<'a> {
             if matches!(self.lookup(ctx, &id.name), Some(Binding::Enum(_))));
         // (The `name` of an error is one of its own once it is set.)
         let error = |c| self.known_error(c).is_some();
-        if is_enum || self.class_index(t).is_some_and(error) {
+        // (So may an array, whatever it is used as.)
+        if is_enum || t.elem().is_some() || self.class_index(t).is_some_and(error) {
             let ident = |name: &str| ast::Ident {
                 name: name.into(),
                 span,
@@ -423,18 +424,6 @@ impl<'a> Checker<'a> {
             Some(_) => {
                 let keys = self.keys_by_name(ctx, object);
                 self.bind_temp(ctx, keys, out)
-            }
-            None if t.elem().is_some() => {
-                let elem = t.elem().unwrap();
-                let obj_hir = self.check_expr(ctx, object, None);
-                let keys_hir = self.call_prelude_static_hir(
-                    prelude::PreludeClass::Array,
-                    "keys",
-                    &[elem],
-                    vec![obj_hir],
-                    span,
-                );
-                self.bind_temp(ctx, keys_hir, out)
             }
             None if t.dict_value().is_some() => {
                 let obj_hir = self.check_expr(ctx, object, None);
