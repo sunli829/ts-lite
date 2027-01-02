@@ -137,6 +137,20 @@ fn insts(f: &mir::Function) -> impl Iterator<Item = &Inst> {
     f.blocks.iter().flat_map(|b| &b.insts)
 }
 
+/// The function `f` calls when it does nothing else, as one that fills in
+/// arguments left out. It runs as often: with its code made first or at the
+/// same time, `f` calls that directly.
+fn forwards_to(f: &mir::Function) -> Option<u32> {
+    let [block] = &f.blocks[..] else {
+        return None;
+    };
+    let mut insts = (block.insts.iter()).filter(|i| !matches!(i, Inst::Const { .. }));
+    match (insts.next(), insts.next()) {
+        (Some(Inst::Call { func, .. }), None) => Some(func.0),
+        _ => None,
+    }
+}
+
 /// A code for the native signature `(ctx, params) -> ret` (the types as
 /// produced by [`clif_ty`]); 0 when there are more than 8 parameters.
 /// Indirect calls compare it with the callee's code before calling the
@@ -680,6 +694,7 @@ impl Jit {
             if mir::asks_interpreted(&func) {
                 mir::settle_interpreted(&mut func, false);
             }
+            stack.extend(forwards_to(&func));
             let callees = insts(&func).filter(|_| self.with_callees);
             for inst in callees {
                 match inst {

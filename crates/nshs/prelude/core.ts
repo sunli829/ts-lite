@@ -130,8 +130,11 @@ function __replacementText(x: any): string {
 
 /** `groups` of a match, used as strings: all took part in it. */
 function __allMatched(groups: (string | undefined)[]): (string | undefined)[] {
-  const i = groups.indexOf(undefined);
-  if (i >= 0) throw new TypeError(`element ${i} of the match is undefined: its group matched nothing`);
+  for (let i: i32 = 0; i < groups.length; i++) {
+    if (groups[i] === undefined) {
+      throw new TypeError(`element ${i} of the match is undefined: its group matched nothing`);
+    }
+  }
   return groups;
 }
 
@@ -337,7 +340,7 @@ function __typeofMember(o: any, name: string, optional: boolean): string {
       if (Array.isArray(o)) methods = __ARRAY_METHODS;
       else if (name in o) {
         // (A property or a getter that gives `undefined`, or a method.)
-        const read = Object.keys(o).includes(name) || `get#${name}` in o;
+        const read = __named(Object.keys(o), name) || `get#${name}` in o;
         return read ? "undefined" : "function";
       }
       break;
@@ -423,7 +426,9 @@ function __anyText(v: unknown): string {
   if (v === null || v === undefined) return v === null ? "null" : "undefined";
   if (Array.isArray(v)) {
     // (An array in itself is empty there.)
-    if (__joining.includes(v)) return "";
+    for (const array of __joining) {
+      if (array === v) return "";
+    }
     __joining.push(v);
     try {
       return v.join();

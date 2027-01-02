@@ -320,7 +320,12 @@ fn choose(prog: &Packed, config: &ReadyConfig<'_>) -> Vec<(u32, mir::Function)> 
         place.map_or(u32::MAX, |(file, ..)| (config.order)(file))
     };
     let mut all: Vec<((u32, usize, u32), mir::Function)> = (prog.funcs.unpack_all().zip(0..))
-        .map(|(f, i)| ((order(&f), insts(&f).count(), i), f))
+        .map(|(mut f, i)| {
+            if mir::asks_interpreted(&f) {
+                mir::settle_interpreted(&mut f, false);
+            }
+            ((order(&f), insts(&f).count(), i), f)
+        })
         .filter(|((_, n, _), f)| *n <= LARGE && !f.blocks.is_empty())
         .collect();
     all.sort_by_key(|(key, _)| *key);
