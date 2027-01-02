@@ -1,32 +1,32 @@
-class 3 0
-number field 6 0
-kind 6 0
-not a string 3 0
-not an array 3 0
-unknown 3
-unknown 0
-unknown 0
-unknown 0
-unknown 0
-unknown 0
-unknown 0
-switch 18 10.5
-number 6 4.5
-boolean 6 0
-taken 6 0
-taken before 6 0
-tested before 3 0
-field 3 0
-field twice 3 0
-field twice 9 0
-variable 3 9
-variable 0 0
-optional 6 0 0
-nested 9 0
-both 12 9 10.5
-subclass 5 3 3
-inlined 3 0
-elements 7.5 0
-state 9
-state 12
-missing 3 0
+console.log: class 3 0
+console.log: number field 6 0
+console.log: kind 6 0
+console.log: not a string 3 0
+console.log: not an array 3 0
+console.log: unknown 3
+console.log: unknown 0
+console.log: unknown 0
+console.log: unknown 0
+console.log: unknown 0
+console.log: unknown 0
+console.log: unknown 0
+console.log: switch 18 10.5
+console.log: number 6 4.5
+console.log: boolean 6 0
+console.log: taken 6 0
+console.log: taken before 6 0
+console.log: tested before 3 0
+console.log: field 3 0
+console.log: field twice 3 0
+console.log: field twice 9 0
+console.log: variable 3 9
+console.log: variable 0 0
+console.log: optional 6 0 0
+console.log: nested 9 0
+console.log: both 12 9 10.5
+console.log: subclass 5 3 3
+console.log: inlined 3 0
+console.log: elements 7.5 0
+console.log: state 9
+console.log: state 12
+console.log: missing 3 0
