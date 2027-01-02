@@ -684,6 +684,11 @@ impl Ctx<'_, '_> {
         let slow = self.b.create_block();
         let join = self.b.create_block();
         self.b.append_block_param(fast, types::I64);
+        // (`dst` keeps what it had when the call fails, for the handler.)
+        let result = dst.map(|d| {
+            let t = self.ty(d);
+            (d, t, self.b.append_block_param(join, clif_ty(t)))
+        });
         if !known_valid {
             let check = self.b.create_block();
             let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, func, -1);
@@ -732,10 +737,8 @@ impl Ctx<'_, '_> {
             let call = self.b.ins().call_indirect(sig, code_ptr, &vals);
             self.stack_map(call, &spilled);
             let r = self.b.inst_results(call).first().copied();
-            if let (Some(d), Some(r)) = (dst, r) {
-                self.set(d, r);
-            }
-            self.b.ins().jump(join, NO_ARGS);
+            let r = r.map(BlockArg::Value);
+            self.b.ins().jump(join, r.as_slice());
 
             self.b.set_cold_block(entry_path);
             self.b.switch_to_block(entry_path);
@@ -765,10 +768,8 @@ impl Ctx<'_, '_> {
         let call = self.b.ins().call_indirect(sig, entry, &[ctx, addr]);
         self.stack_map(call, &spilled);
         let r = self.b.inst_results(call)[0];
-        if let Some(d) = dst {
-            self.set_raw(d, r);
-        }
-        self.b.ins().jump(join, NO_ARGS);
+        let r = result.map(|(_, t, _)| BlockArg::Value(from_raw(&mut self.b, t, r)));
+        self.b.ins().jump(join, r.as_slice());
 
         self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
@@ -779,13 +780,14 @@ impl Ctx<'_, '_> {
         vals.push(addr);
         vals.push(n);
         let r = self.rt1(h, &vals);
-        if let Some(d) = dst {
-            self.set_raw(d, r);
-        }
-        self.b.ins().jump(join, NO_ARGS);
+        let r = result.map(|(_, t, _)| BlockArg::Value(from_raw(&mut self.b, t, r)));
+        self.b.ins().jump(join, r.as_slice());
 
         self.b.switch_to_block(join);
         self.check_pending();
+        if let Some((d, _, r)) = result {
+            self.set(d, r);
+        }
     }
 
     /// Records a pending error and continues at the error target.
