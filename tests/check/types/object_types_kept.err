@@ -1,0 +1,41 @@
+error[NSHS2001]: the value may be `null` (its type is `string | null`)
+ --> object_types_kept.ts:6:26
+  |
+6 |     if (m) fs.push(() => m.length);
+  |                          ^
+  |
+  = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `null` (its type is `string | null`)
+  --> object_types_kept.ts:14:28
+   |
+14 |       if (m) fs.push(() => m.length);
+   |                            ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `null` (its type is `string | null`)
+  --> object_types_kept.ts:22:26
+   |
+22 |     if (m) fs.push(() => m.length);
+   |                          ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2011]: a value of type `{ kind: "a"; size: number } | { kind: "b"; z: string }` cannot be indexed
+  --> object_types_kept.ts:26:48
+   |
+26 | const read = (s: Shape, k: "kind" | "size") => s[k];
+   |                                                ^
+
+error[NSHS2010]: type `Loop` has no property `zz`
+  --> object_types_kept.ts:28:6
+   |
+28 |   a: Loop["zz"];
+   |      ^^^^^^^^^^
+
+error[NSHS2001]: type `{ id: number }` does not satisfy the constraint `{ id: string | undefined }` of `T`
+  --> object_types_kept.ts:33:1
+   |
+33 | first({ id: 3 });
+   | ^^^^^^^^^^^^^^^^

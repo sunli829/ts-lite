@@ -7,7 +7,9 @@
 //! `typeof k === "string"` in a generic function instantiated for `string`:
 //! the function is then straight-line code the inliner accepts.
 
-use crate::mir::{par, Block, BlockId, Const, Function, Inst, Program, SourceLoc, Terminator};
+use crate::mir::{
+    par, Block, BlockId, Const, Function, Inst, Intrinsic, Program, SourceLoc, Terminator, Var,
+};
 
 /// By block, those that go to it, each once ([`preds`]).
 pub(crate) struct Preds {
@@ -273,6 +275,35 @@ pub(crate) fn simplify_function(f: &mut Function) {
     if fold_branches(f) {
         empty_unreachable(f);
     }
+}
+
+/// Whether `f` asks who runs it ([`Intrinsic::Interpreted`]).
+pub fn asks_interpreted(f: &Function) -> bool {
+    f.blocks.iter().any(|b| asked(b).is_some())
+}
+
+/// The answer's variable where `block` branches on it.
+fn asked(block: &Block) -> Option<Var> {
+    match block.insts.last() {
+        Some(&Inst::Intrinsic {
+            op: Intrinsic::Interpreted,
+            dst,
+            ..
+        }) => dst,
+        _ => None,
+    }
+}
+
+/// Makes `f` the function for the interpreter, if `interpreted`, or for
+/// native code. Its blocks keep their numbers.
+pub fn settle_interpreted(f: &mut Function, interpreted: bool) {
+    for block in &mut f.blocks {
+        if let (Some(dst), Some(last)) = (asked(block), block.insts.last_mut()) {
+            let value = Const::Bool(interpreted);
+            *last = Inst::Const { dst, value };
+        }
+    }
+    simplify_function(f);
 }
 
 /// Turns branches on constants into jumps; returns whether there were any.

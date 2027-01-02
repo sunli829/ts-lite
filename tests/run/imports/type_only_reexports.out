@@ -1,0 +1,3 @@
+console.log: dep
+console.log: always
+console.log: main

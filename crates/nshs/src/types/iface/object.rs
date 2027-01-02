@@ -139,8 +139,9 @@ impl Checker<'_> {
             Some(_) => hir::ClassKind::Tuple,
             None => hir::ClassKind::ObjectLiteral,
         };
-        let name = crate::types::generics::shown_name(shape.to_string());
-        let ty = Ty::new_class(&shape.to_string());
+        let name = shape.name();
+        let ty = Ty::new_class(&name);
+        let name = crate::types::generics::shown_name(name);
         let idx = self.anonymous_class(name, ty, fields, kind);
         self.shape_classes.insert(shape, idx);
         let methods: Vec<(usize, String, Ty)> = self.classes[idx]

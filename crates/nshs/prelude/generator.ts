@@ -188,7 +188,7 @@ interface AsyncIterableIterator<T, TReturn = void, TNext = undefined> {
   [Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
 }
 
-/** The array {@link Generator.__all} wants all the values in, for a step of
+/** The array {@link __allOf} wants all the values in, for a step of
  * an iterator of the library with the mode 4: it may push them there and end
  * instead of giving the next one. */
 let __wanted: unknown = null;
@@ -242,11 +242,12 @@ class Generator<T, TReturn = void, TNext = undefined> {
   sent: TNext | undefined = undefined;
   /** `true` once the generator has finished executing or been closed. */
   done: boolean = false;
-  /** Resume mode used by the compiled generator state machine (`0`: next, `1`: return, `2`: throw, `3`: close, `4`: all at once, see {@link __all}). */
+  /** Resume mode used by the compiled generator state machine (`0`: next, `1`: return, `2`: throw, `3`: close, `4`: all at once, see {@link __allOf}). */
   mode: i32 = 0;
   /** Error injected by {@link throw} to be raised at the current suspension point. */
   thrown: Error | null = null;
-  private started: boolean = false;
+  /** Whether it was resumed before. */
+  started: boolean = false;
   /**
    * Creates a new `Generator` backed by a compiled step function.
    *
@@ -255,7 +256,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    */
   constructor(
     private step: (g: Generator<T, TReturn, TNext>) => boolean,
-    private kind: string = "",
+    public kind: string = "",
   ) {}
   get [Symbol.toStringTag](): string {
     return this.kind === "" ? "Generator" : this.kind;
@@ -280,23 +281,6 @@ class Generator<T, TReturn = void, TNext = undefined> {
     }
     this.done = true;
     return false;
-  }
-  /** Pushes all the values there are to `out`. */
-  __all(out: T[]): void {
-    if (!this.started && this.kind !== "") {
-      __wanted = out;
-      this.mode = 4;
-      const more = this.advance();
-      this.mode = 0;
-      __wanted = null;
-      if (!more) {
-        return;
-      }
-      out.push(this.value);
-    }
-    while (this.advance()) {
-      out.push(this.value);
-    }
   }
   /**
    * Resumes execution of the generator until the next `yield` or completion.
@@ -437,6 +421,25 @@ class Generator<T, TReturn = void, TNext = undefined> {
    */
   [Symbol.iterator](): Generator<T, TReturn, TNext> {
     return this;
+  }
+}
+
+/** Pushes all the values of `g` there are to `out`: `[...g]`. (Not a method,
+ * which each kind of generator would have, used or not.) */
+function __allOf<T, R, N>(g: Generator<T, R, N>, out: T[]): void {
+  if (!g.started && g.kind !== "") {
+    __wanted = out;
+    g.mode = 4;
+    const more = g.advance();
+    g.mode = 0;
+    __wanted = null;
+    if (!more) {
+      return;
+    }
+    out.push(g.value);
+  }
+  while (g.advance()) {
+    out.push(g.value);
   }
 }
 

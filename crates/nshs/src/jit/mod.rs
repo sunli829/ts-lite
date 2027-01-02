@@ -676,7 +676,10 @@ impl Jit {
             if compiled || !self.may_compile(f) || !in_batch.insert(f) {
                 continue;
             }
-            let func = self.function(f);
+            let mut func = self.function(f);
+            if mir::asks_interpreted(&func) {
+                mir::settle_interpreted(&mut func, false);
+            }
             let callees = insts(&func).filter(|_| self.with_callees);
             for inst in callees {
                 match inst {

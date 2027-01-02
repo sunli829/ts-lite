@@ -21,9 +21,6 @@
 declare module "native:hash" {
   /** The identity hash of an object (not `null` or `undefined`). */
   export function ref<T>(value: T): i32;
-  /** Whether the interpreter runs this, where one call of the runtime is
-   * faster than a loop. (In native code it is the other way round.) */
-  export function interpreted(): boolean;
   /** The entry of `key` in `keys`, or `-1 - slot`, the slot a new one goes
    * to (-1 without slots). */
   export function find<K>(slots: i32[], keys: K[], live: boolean[], key: unknown): i32;
@@ -43,7 +40,6 @@ import {
   num as __hashNum,
   value as __hashValue,
   ref as __hashRef,
-  interpreted as __interpreted,
   find as __hashFind,
   findNum as __hashFindNum,
   findWeak as __hashFindWeak,
