@@ -801,6 +801,29 @@ unsafe fn extended(pc: *const Op, fp: *mut Raw, cx: *mut Fast<'static>, idx: u32
                 let v = |i: usize| at.get(*cx.func.arg_pool.as_ptr().add(list as usize + i));
                 return heap.bytes_grow(v(0), v(1) as u32 as i32).is_ok();
             }
+            ExtOp::Intrinsic {
+                op:
+                    op @ (Intrinsic::ArrayFind
+                    | Intrinsic::ArrayFindNumber
+                    | Intrinsic::ArrayFindBoolean),
+                d,
+                args: list,
+                ..
+            } => {
+                let v = |i: usize| at.get(*cx.func.arg_pool.as_ptr().add(list as usize + i));
+                let from = f64::from_bits(v(2));
+                let found = match op {
+                    Intrinsic::ArrayFindNumber => {
+                        let (value, nan) = (f64::from_bits(v(1)), v(3) & 1 == 1);
+                        heap.array_find_number(v(0), value, from, nan)
+                    }
+                    Intrinsic::ArrayFind => heap.array_find(v(0), v(1), from),
+                    _ => heap.array_find_boolean(v(0), v(1) & 1 == 1, from),
+                };
+                if d != NO_REG {
+                    at.set(d, found as u32 as Raw);
+                }
+            }
             _ => return false,
         }
     }
