@@ -400,29 +400,6 @@ pub unsafe fn array_vacate(arr: Raw, i: u32) {
     }
 }
 
-/// Moves the `count` elements from `from` on to `to` on (which may
-/// overlap); false (nothing is done) when they are not all in the array.
-///
-/// # Safety
-///
-/// `arr` must be a live array of a [`Heap`].
-pub unsafe fn array_move(arr: Raw, to: u32, from: u32, count: u32) -> bool {
-    // SAFETY: guaranteed by the caller; the ranges are checked. (No write
-    // barrier: the array has held the elements all along.)
-    unsafe {
-        let len = u64::from(array_len(arr));
-        let end = u64::from(to.max(from)) + u64::from(count);
-        if end > len {
-            return false;
-        }
-        if count > 0 {
-            let bytes = count as usize * (*obj(arr)).elem_size as usize;
-            std::ptr::copy(slot(arr, from), slot(arr, to), bytes);
-        }
-        true
-    }
-}
-
 /// Reads one element at `p`.
 ///
 /// # Safety
@@ -730,6 +707,33 @@ impl Heap {
                 self.gc.write_barrier_all((*obj(arr)).buffer, added);
             }
             Ok(true)
+        }
+    }
+
+    /// Moves the `count` elements from `from` on to `to` on (which may
+    /// overlap); false (nothing is done) when they are not all in the array.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_move(&mut self, arr: Raw, to: u32, from: u32, count: u32) -> bool {
+        // SAFETY: guaranteed by the caller; the ranges are checked.
+        unsafe {
+            let len = u64::from(array_len(arr));
+            let end = u64::from(to.max(from)) + u64::from(count);
+            if end > len {
+                return false;
+            }
+            if count > 0 {
+                // (The array has held the elements all along: only one that
+                // is part way through being marked can miss any.)
+                if self.gc.is_marking() && (*obj(arr)).is_ref != 0 {
+                    self.gc.move_slots((*obj(arr)).buffer, to, from, count);
+                }
+                let bytes = count as usize * (*obj(arr)).elem_size as usize;
+                std::ptr::copy(slot(arr, from), slot(arr, to), bytes);
+            }
+            true
         }
     }
 

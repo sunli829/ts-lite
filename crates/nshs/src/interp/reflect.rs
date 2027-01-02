@@ -20,9 +20,9 @@ use crate::{
     },
     mir::{ClassKind, PrimKind},
     runtime::{
-        array_get, array_len, array_move, dyn_slots, str_ref, type_id_of, DynProp, ErrorKind, Heap,
-        Intrinsic, Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY, LOCKED_KEY, NULL,
-        OWN_IF_DEFINED, READONLY_KEY, SETTER_KEY, UNDEFINED,
+        array_get, array_len, dyn_slots, str_ref, type_id_of, DynProp, ErrorKind, Heap, Intrinsic,
+        Raw, RuntimeError, ValueKind, GETTER_KEY, HIDDEN_KEY, LOCKED_KEY, NULL, OWN_IF_DEFINED,
+        READONLY_KEY, SETTER_KEY, UNDEFINED,
     },
 };
 
@@ -124,7 +124,7 @@ pub(crate) unsafe fn program_intrinsic(
                 let [array, to, from, count] = [a[0], a[1], a[2], a[3]];
                 let alike = elems_alike(heap, prog, array);
                 Ok(u64::from(
-                    alike && { array_move(array, to as u32, from as u32, count as u32) },
+                    alike && { heap.array_move(array, to as u32, from as u32, count as u32) },
                 ))
             }
             Intrinsic::ArrayAppend => {

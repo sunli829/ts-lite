@@ -1185,6 +1185,41 @@ impl Heap {
         }
     }
 
+    /// The write barrier for `count` slots of `container`, an object of
+    /// [`Trace::Slots`], about to be copied within it from `from` on to `to`
+    /// on.
+    ///
+    /// Marks only those that leave the part of it not scanned yet for the part
+    /// scanned already. Scanned completely, all it holds is marked; not
+    /// scanned at all, all of it will be.
+    ///
+    /// # Safety
+    ///
+    /// `container` must be a live object of this heap with these slots, which
+    /// hold live objects or values below [`MIN_ADDRESS`].
+    #[cold]
+    pub unsafe fn move_slots(&mut self, container: u64, to: u32, from: u32, count: u32) {
+        let (to, from, count) = (to as usize, from as usize, count as usize);
+        let chunk = (self.mark_chunks.iter()).find(|c| c.obj.as_ptr() as u64 == container);
+        let Some(&ArrayChunk { obj, next }) = chunk else {
+            return;
+        };
+        // SAFETY: a live object, its type registered with this heap.
+        let trace = unsafe { self.types.pointers((*obj.as_ptr()).type_id) };
+        let Pointers::Slots(start) = trace else {
+            unreachable!("only slot arrays are chunked");
+        };
+        // (Those from `next` on that land before it.)
+        let end = (next + from.saturating_sub(to)).min(from + count);
+        for i in next.max(from)..end {
+            // SAFETY: a slot of the object, as the caller guarantees.
+            unsafe {
+                let slot = obj.as_ptr().cast::<u8>().add(start + i * 8);
+                Marker { heap: self }.mark((slot as *const u64).read());
+            }
+        }
+    }
+
     /// Clears all sticky mark bits before starting a full (major) collection.
     fn clear_all_marks(&mut self) {
         for span in &mut self.spans {

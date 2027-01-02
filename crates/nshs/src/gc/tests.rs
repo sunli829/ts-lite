@@ -315,6 +315,61 @@ fn large_slot_array_is_scanned_in_chunks_across_incremental_steps() {
     }
 }
 
+/// Slots moved within a partly scanned array stay marked, whichever way and
+/// however far they move across where the marking is.
+#[test]
+fn slots_moved_during_marking_keep_their_objects() {
+    let n = 50_000usize;
+    // (`to`, `from`, `count`; the array holds `n` slots.)
+    let moves = [
+        (0, 1, n - 1),
+        (0, 5_000, n - 5_000),
+        (100, 40_000, 10_000),
+        (1, 0, n - 1),
+        (30_000, 20_000, 20_000),
+        (20_000, 45_000, 3),
+    ];
+    for (to, from, count) in moves {
+        let mut heap = Heap::new(Config {
+            gc_percent: 100,
+            min_heap: 1 << 20,
+            start_heap: 0,
+            burst_heap: 0,
+            incremental: true,
+            memory_limit: 0,
+            verify: true,
+        });
+        let leaf = heap.register_type(Trace::Leaf);
+        let slots_ty = heap.register_type(Trace::Slots { start: 8 });
+        let arr = heap.alloc(slots_ty, 8 + n * 8, n as u32);
+        // SAFETY: the slots of `arr`.
+        let slots = unsafe {
+            let first = arr.as_ptr().cast::<u8>().add(8) as *mut u64;
+            std::slice::from_raw_parts_mut(first, n)
+        };
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = raw(heap.alloc(leaf, 16, i as u32));
+        }
+        let mut expected: Vec<u32> = (0..n as u32).collect();
+        // SAFETY (here and below): `arr` is live.
+        heap.step(|m| unsafe { m.mark(raw(arr)) });
+        heap.step(|m| unsafe { m.mark(raw(arr)) });
+        assert!(!heap.mark_chunks.is_empty(), "the array is partly scanned");
+        // SAFETY: the slots are in the array and hold live objects.
+        unsafe { heap.move_slots(raw(arr), to as u32, from as u32, count as u32) };
+        slots.copy_within(from..from + count, to);
+        expected.copy_within(from..from + count, to);
+        while heap.is_marking() {
+            heap.step(|m| unsafe { m.mark(raw(arr)) });
+        }
+        heap.finish_sweep();
+        for (slot, aux) in slots.iter().zip(&expected) {
+            // SAFETY: the array holds live objects.
+            assert_eq!(unsafe { (*(*slot as *const ObjHeader)).aux }, *aux);
+        }
+    }
+}
+
 #[test]
 fn pacer_scales_budget_and_scavenges_free_pages() {
     let mut heap = Heap::new(Config {

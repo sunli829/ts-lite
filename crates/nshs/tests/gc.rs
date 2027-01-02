@@ -512,6 +512,54 @@ export function run(): number {
 }
 
 #[test]
+fn arrays_shifted_during_marking_keep_their_elements() {
+    // (Longer than one step of marking scans.)
+    let src = r#"
+const N = 100000;
+const q: string[] = [];
+for (let i = 0; i < N; i++) q.push("q" + i);
+
+export function run(): number {
+  let bad = 0;
+  let next = 0;
+  let keep: string[][] = [];
+  for (let k = 0; k < 4000; k++) {
+    const g: string[] = [];
+    for (let i = 0; i < 12; i++) g.push("garbage " + i + k);
+    keep.push(g);
+    if (keep.length > 1500) keep = [];
+    if (k % 3 === 2) {
+      const [a, b] = q.splice(0, 2);
+      if (a !== "q" + next || b !== "q" + (next + 1)) bad++;
+      next += 2;
+    } else if (q.shift() !== "q" + next++) bad++;
+  }
+  for (let i = 0; i < q.length; i++) if (q[i] !== "q" + (next + i)) bad++;
+  return bad;
+}
+"#;
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            gc: nshs::GcConfig {
+                gc_percent: 25,
+                min_heap: 16 << 10,
+                start_heap: 0,
+                burst_heap: 0,
+                incremental: true,
+                memory_limit: 0,
+                verify: true,
+            },
+            ..VmConfig::default()
+        });
+        vm.load("shift.ts", src).unwrap();
+        let run = vm.get_func::<(), i32>("run").unwrap();
+        assert_eq!(run.call(&mut vm, ()).unwrap(), 0);
+        assert!(vm.gc_stats().incremental_collections > 2);
+    }
+}
+
+#[test]
 fn boxed_value_localization_eliminates_loop_boxing() {
     let src = r#"
 export function sumAny(n: number): number {

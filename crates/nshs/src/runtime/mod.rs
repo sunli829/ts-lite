@@ -19,7 +19,7 @@ mod dynobj;
 mod own;
 pub use array::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
-    array_get_unchecked, array_layout, array_len, array_move, array_pop, array_prim, array_set,
+    array_get_unchecked, array_layout, array_len, array_pop, array_prim, array_set,
     array_set_u32_unchecked, array_set_u64_unchecked, array_set_u8_unchecked, layout_of,
     set_array_type, ElemLayout, ARRAY_TY, MAX_ARRAY_LENGTH, PRIM_REF,
 };
