@@ -936,7 +936,6 @@ impl Heap {
                 | I::HashFindWeak
                 | I::HashAdd
                 | I::HashFill
-                | I::Interpreted
                 | I::Inspect
                 | I::ReflectDeepEqual => {
                     return Err(RuntimeError::new(
@@ -967,6 +966,8 @@ impl Heap {
                     let (from, nan) = (a[2] as u32, a[3] & 1 == 1);
                     self.array_find_number(a[0], f(a[1]), from, nan) as u32 as Raw
                 }
+                // (Where it was not settled before.)
+                I::Interpreted => 1,
                 I::DateIso => {
                     let time = match self.units(a[0]) {
                         Units::One(text) => self.parse_iso_date(text),
@@ -975,8 +976,12 @@ impl Heap {
                     ret_f(time.unwrap_or(f64::NAN))
                 }
                 I::UriEncode => {
-                    let (text, kept) = (self.units(a[0]), self.units(a[1]));
-                    match crate::runtime::uri::encode(&text, &kept) {
+                    let text = self.units(a[0]);
+                    let kept = crate::runtime::uri::kept(a[1] & 1 == 1);
+                    if crate::runtime::uri::is_encoded(&text, kept) {
+                        return Ok(a[0]);
+                    }
+                    match crate::runtime::uri::encode(&text, kept) {
                         // (All ASCII.)
                         Some(text) if text.len() > MAX_LENGTH => return Err(length_error()),
                         Some(text) => self.alloc_str(text),
@@ -984,8 +989,11 @@ impl Heap {
                     }
                 }
                 I::UriDecode => {
-                    let (text, reserved) = (self.units(a[0]), self.units(a[1]));
-                    match crate::runtime::uri::decode(&text, &reserved) {
+                    let text = self.units(a[0]);
+                    if !crate::runtime::uri::has_escapes(&text) {
+                        return Ok(a[0]);
+                    }
+                    match crate::runtime::uri::decode(&text, a[1] & 1 == 1) {
                         Some(text) => self.alloc_units(text.units()),
                         None => UNDEFINED,
                     }
@@ -1036,6 +1044,11 @@ impl Heap {
                 I::BytesCopy => {
                     let at = [a[1], a[3], a[4]].map(|x| x as u32 as i32);
                     crate::runtime::bytes::copy(a[0], a[2], at)?;
+                    0
+                }
+                I::BytesRepeat => {
+                    let at = [a[1], a[2], a[3]].map(|x| x as u32 as i32);
+                    crate::runtime::bytes::repeat(a[0], at)?;
                     0
                 }
                 I::BytesGrow => {

@@ -1,7 +1,7 @@
 //! The members of a class that is still being resolved, for the types in its
 //! own declaration that name them: `opts: B["opts"]`, `keyof B` in `B`.
 
-use super::{class::ResolveState, Checker, RetMode};
+use super::{class::ResolveState, Binding, Checker, RetMode};
 use crate::{
     diagnostics::{codes, names::MemberName, Span},
     hir::{Ty, TyKind},
@@ -146,6 +146,66 @@ impl Checker<'_> {
             true => Ty::Never,
             false => Ty::union(types),
         }
+    }
+
+    /// The type of property `name` of interface `ty`, which is being resolved
+    /// (`CopiedItem["language"]` in `CopiedItem`), as it is declared.
+    pub(super) fn early_property(&mut self, ty: Ty, name: &str) -> Option<Ty> {
+        let idx = self.iface_index(ty)?;
+        if self.ifaces[idx].state != ResolveState::InProgress {
+            return None;
+        }
+        // (Its type is that of itself.)
+        let member = (idx, name.to_string());
+        if self.early_properties.contains(&member) {
+            return None;
+        }
+        let sigs = self.ifaces[idx].sigs.clone();
+        let declared = sigs.iter().find_map(|s| match s {
+            ast::MemberSig::Property {
+                name: n,
+                ty,
+                optional,
+                ..
+            } if n.name == name => Some((ty, *optional)),
+            _ => None,
+        });
+        self.early_properties.push(member);
+        let env = self.ifaces[idx].type_args.clone();
+        let ns = self.iface_ns(idx);
+        let t = self.with_ns(ns, |this| {
+            this.with_type_env(&env, |this| match declared {
+                Some((declared, _)) => Some(this.resolve_type(declared)),
+                None => this.base_property(idx, name),
+            })
+        });
+        self.early_properties.pop();
+        let (t, optional) = (t?, declared.is_some_and(|d| d.1));
+        Some(match optional && t != Ty::Error {
+            true => Ty::union([t, Ty::Undefined]),
+            false => t,
+        })
+    }
+
+    /// The type of property `name` of the bases of interface `idx`.
+    fn base_property(&mut self, idx: usize, name: &str) -> Option<Ty> {
+        let bases = self.ifaces[idx].extends.clone();
+        bases.into_iter().find_map(|(base, args)| {
+            let b = match self.type_get(&base.name)? {
+                Binding::Interface(b) if self.ifaces[b].type_params.is_empty() => b,
+                Binding::Interface(_) if !args.is_empty() => {
+                    let ty = self.resolve_generic(&base, &args, base.span);
+                    self.iface_index(ty)?
+                }
+                _ => return None,
+            };
+            self.resolve_interface(b);
+            let ty = self.ifaces[b].ty;
+            match self.ifaces[b].state {
+                ResolveState::Done => self.property_of(ty, name, base.span),
+                _ => self.early_property(ty, name),
+            }
+        })
     }
 
     fn declared_member(&mut self, idx: usize, name: &str) -> Option<Ty> {

@@ -134,6 +134,7 @@ pub(crate) fn function(
         roots,
         live_across: None,
         known_const: HashMap::default(),
+        literals: None,
         fresh_objs: HashSet::default(),
         cur_loc: func_loc,
         plain: mir::plain_bools(f),
@@ -194,12 +195,6 @@ pub(crate) fn function(
                     c.tick();
                 }
                 c.b.ins().jump(c.blocks[t.0 as usize], NO_ARGS);
-            }
-            Terminator::Branch { cond, else_, .. }
-                if matches!(c.known_const.get(cond), Some(Const::Bool(false)))
-                    && else_.0 as usize > bi =>
-            {
-                c.b.ins().jump(c.blocks[else_.0 as usize], NO_ARGS);
             }
             Terminator::Branch { cond, then, else_ } => {
                 if (then.0 as usize) <= bi || (else_.0 as usize) <= bi {
@@ -348,16 +343,6 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         }
         Inst::Intrinsic {
             dst: Some(d),
-            op: mir::Intrinsic::Interpreted,
-            ..
-        } => {
-            let no = Const::Bool(false);
-            let x = constant(c, no);
-            c.set(*d, x);
-            c.known_const.insert(*d, no);
-        }
-        Inst::Intrinsic {
-            dst: Some(d),
             op: mir::Intrinsic::ParseInt,
             args,
         } => {
@@ -473,6 +458,41 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             }
         }
         Inst::Intrinsic {
+            op: mir::Intrinsic::BytesGrow,
+            args,
+            ..
+        } => {
+            let (bytes, count) = (c.get(args[0]), c.get(args[1]));
+            c.rt(Helper::BytesGrow, &[ctx, bytes, count]);
+            c.check_pending();
+        }
+        Inst::Intrinsic {
+            op: op @ (mir::Intrinsic::BytesCopy | mir::Intrinsic::BytesRepeat),
+            args,
+            ..
+        } => {
+            let v: Vec<_> = args.iter().map(|&a| c.get(a)).collect();
+            let done = match op {
+                mir::Intrinsic::BytesCopy => {
+                    c.rt1(Helper::BytesCopy, &[v[0], v[2], v[1], v[3], v[4]])
+                }
+                _ => c.rt1(Helper::BytesRepeat, &v),
+            };
+            // (The runtime reports the error.)
+            let err = c.b.create_block();
+            let next = c.b.create_block();
+            c.b.ins().brif(done, next, NO_ARGS, err, NO_ARGS);
+            c.b.set_cold_block(err);
+            c.b.switch_to_block(err);
+            let addr = c.raw_array(args);
+            let k = c.i32c(*op as i64);
+            let n = c.i32c(args.len() as i64);
+            c.rt1(Helper::Intrinsic, &[ctx, k, addr, n]);
+            let loc = c.i32c(c.cur_loc as i64);
+            c.b.ins().jump(c.err, &[ir::BlockArg::Value(loc)]);
+            c.b.switch_to_block(next);
+        }
+        Inst::Intrinsic {
             dst: Some(d),
             op: mir::Intrinsic::BytesElemSlot,
             args,
@@ -517,6 +537,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let are = c.rt1(Helper::OwnAre, &[ctx, value, names]);
             let are = c.nonzero(are);
             c.set(*d, are);
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::Interpreted,
+            ..
+        } => {
+            // (In the rest of a function, entered at a loop.)
+            let no = c.b.ins().iconst(types::I8, 0);
+            c.set(*d, no);
         }
         Inst::Intrinsic { dst, op, args } if is_bytes_op(*op) => {
             c.bytes_op(ctx, *op, args, *dst);
@@ -579,7 +608,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         } => {
             let a = c.get(*lhs);
             let b = c.get(*rhs);
-            let r = compare(c, *op, *ty, a, b);
+            let r = compare(c, *op, *ty, (*lhs, a), (*rhs, b));
             c.set(*dst, r);
         }
         Inst::Convert { dst, op, src } => {
@@ -1552,11 +1581,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.b.ins().store(mem(), raw, e, (8 + 8 * index) as i32);
         }
     }
-    let constant = match inst {
-        Inst::Intrinsic { op, .. } => matches!(op, mir::Intrinsic::Interpreted),
-        _ => matches!(inst, Inst::Const { .. } | Inst::Copy { .. }),
-    };
-    if !constant {
+    if !matches!(inst, Inst::Const { .. } | Inst::Copy { .. }) {
         if let Some(d) = inst.def() {
             c.known_const.remove(&d);
         }

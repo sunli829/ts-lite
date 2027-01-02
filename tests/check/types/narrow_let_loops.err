@@ -1,0 +1,55 @@
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+ --> narrow_let_loops.ts:5:38
+  |
+5 |   if (a !== undefined) fs.push(() => a.length);
+  |                                      ^
+  |
+  = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> narrow_let_loops.ts:11:40
+   |
+11 |     if (b !== undefined) fs.push(() => b.length);
+   |                                        ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> narrow_let_loops.ts:17:17
+   |
+17 |   fs.push(() => d.length);
+   |                 ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> narrow_let_loops.ts:22:17
+   |
+22 |   fs.push(() => e.length);
+   |                 ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> narrow_let_loops.ts:30:40
+   |
+30 |     if (g !== undefined) fs.push(() => g.length);
+   |                                        ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> narrow_let_loops.ts:36:38
+   |
+36 |   if (h !== undefined) fs.push(() => h.length);
+   |                                      ^
+   |
+   = help: check it first, or use `?.` or `!`
+
+error[NSHS2001]: the value may be `undefined` (its type is `string | undefined`)
+  --> narrow_let_loops.ts:46:38
+   |
+46 |   if (m !== undefined) fs.push(() => m.length);
+   |                                      ^
+   |
+   = help: check it first, or use `?.` or `!`

@@ -991,6 +991,8 @@ struct Checker<'a> {
     own_members_of: Option<(usize, bool)>,
     /// The members of classes being resolved whose types are looked up.
     early_members: Vec<(usize, String)>,
+    /// Likewise of interfaces (see `early_property`).
+    early_properties: Vec<(usize, String)>,
     /// Whether the types of what the module declares are known.
     declared: bool,
     /// The variables local classes with type parameters capture, bound in
@@ -1517,6 +1519,7 @@ impl<'a> Checker<'a> {
             captures_waited: None,
             own_members_of: None,
             early_members: Vec::new(),
+            early_properties: Vec::new(),
             declared: false,
             template_captures: HashMap::default(),
             discriminants: HashMap::default(),

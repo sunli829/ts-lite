@@ -87,6 +87,8 @@ pub(crate) fn same_value(original: &hir::Expr, converted: &hir::Expr) -> bool {
     fn strip(e: &hir::Expr) -> &hir::Expr {
         match &e.kind {
             ExprKind::Seq { stmts, value } if stmts.is_empty() => strip(value),
+            // (A property read by its type or by its name: the same one.)
+            ExprKind::IfOpen { closed, .. } => strip(closed),
             _ => e,
         }
     }
@@ -795,6 +797,20 @@ impl Checker<'_> {
                 if let Some(x) = self.dict_copy(&e, d) {
                     return self.coerce(x, target);
                 }
+            }
+        }
+        // One of several object types, each of which is used as a dictionary
+        // as it is: likewise the same object.
+        if let Some(d) = Self::dict_member(target).filter(|_| e.ty.is_union()) {
+            let fits = e.ty.members().into_iter().all(|m| match m.is_nullish() {
+                true => target.has_member(m),
+                false => m == d || self.is_non_primitive(m) && self.dict_view(m, d),
+            });
+            let ty = Ty::union([d, e.ty.nullish_part()]);
+            if fits && ty != e.ty {
+                let span = e.span;
+                let object = self.coerce(e, Ty::Any);
+                return self.coerce(seq(Vec::new(), object, ty, span), target);
             }
         }
         // A number or a boolean (or one of a union's) as `{}`, which every

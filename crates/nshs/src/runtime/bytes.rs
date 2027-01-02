@@ -124,14 +124,55 @@ pub unsafe fn copy(bytes: Raw, source: Raw, at: [i32; 3]) -> Result<(), RuntimeE
     if count > 0 {
         // SAFETY: in bounds (a non-empty array has a buffer).
         unsafe {
-            let byte = |array: Raw, i: i64| {
-                let buffer = *(array as *const Raw).add(1) as *mut u8;
-                buffer.add(HEADER_SIZE + i as usize)
-            };
-            std::ptr::copy(byte(source, from), byte(bytes, to), count as usize);
+            std::ptr::copy(byte_ptr(source, from), byte_ptr(bytes, to), count as usize);
         }
     }
     Ok(())
+}
+
+/// Fills the bytes `from..end` of the `u8[]` `bytes` with the first `size` of
+/// them, over and over (`BytesRepeat`).
+///
+/// # Safety
+///
+/// `bytes` must be a live `u8[]`.
+pub unsafe fn repeat(bytes: Raw, at: [i32; 3]) -> Result<(), RuntimeError> {
+    let [from, end, size] = at.map(i64::from);
+    // SAFETY: guaranteed by the caller.
+    let len = i64::from(unsafe { array_len(bytes) });
+    if from < 0 || size <= 0 || from + size > end || end > len {
+        return Err(RuntimeError::range("offset is out of bounds"));
+    }
+    let (size, count) = (size as usize, (end - from) as usize);
+    // SAFETY: in bounds (the array is not empty, so it has a buffer), and no
+    // range overlaps the one before it that it is copied from.
+    unsafe {
+        let first = byte_ptr(bytes, from);
+        if size == 1 {
+            std::ptr::write_bytes(first, *first, count);
+            return Ok(());
+        }
+        let mut done = size;
+        while done < count {
+            let n = done.min(count - done);
+            std::ptr::copy_nonoverlapping(first, first.add(done), n);
+            done += n;
+        }
+    }
+    Ok(())
+}
+
+/// The address of byte `i`.
+///
+/// # Safety
+///
+/// `array` must be a live `u8[]` with a buffer, and `i` at most its length.
+unsafe fn byte_ptr(array: Raw, i: i64) -> *mut u8 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let buffer = *(array as *const Raw).add(1) as *mut u8;
+        buffer.add(HEADER_SIZE + i as usize)
+    }
 }
 
 /// The half-precision number of these bits.

@@ -43,7 +43,6 @@ import {
   num as __hashNum,
   value as __hashValue,
   ref as __hashRef,
-  interpreted as __interpreted,
   find as __hashFind,
   findNum as __hashFindNum,
   findWeak as __hashFindWeak,

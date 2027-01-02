@@ -178,7 +178,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<hir::Expr> {
         let (keys, t) = self.literal_keys(ctx, object, index)?;
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(3);
         let o = self.check_expr(ctx, object, None);
         let o = self.bind_temp(ctx, o, &mut stmts);
         let k = self.check_expr(ctx, index, None);
@@ -201,19 +201,53 @@ impl Checker<'_> {
             })
         };
         let (last, rest) = keys.split_last()?;
-        let mut chain = store(last);
-        for key in rest.iter().rev() {
-            chain = ex(ast::ExprKind::Cond {
-                cond: Box::new(ex(ast::ExprKind::Binary {
-                    op: ast::BinaryOp::Eq,
-                    lhs: Box::new(k.clone()),
-                    rhs: Box::new(ex(ast::ExprKind::Str(key.clone()))),
-                })),
-                then: Box::new(store(key)),
-                else_: Box::new(chain),
-            });
+        let test = |key: &str| {
+            ex(ast::ExprKind::Binary {
+                op: ast::BinaryOp::Eq,
+                lhs: Box::new(k.clone()),
+                rhs: Box::new(ex(ast::ExprKind::Str(key.to_string()))),
+            })
+        };
+        // (One of them runs: what is known after all of them is.)
+        let before = ctx.narrow.clone();
+        let last = self.check_expr(ctx, &store(last), None);
+        let mut others = Vec::new();
+        for key in rest {
+            let known = std::mem::replace(&mut ctx.narrow, before.clone());
+            others.push((test(key), self.check_expr(ctx, &store(key), None)));
+            ctx.join(known);
         }
-        let value = self.check_expr(ctx, &chain, None);
+        // (A key that is missing, `undefined as K`, is not the last one: the
+        // property it names is written. Without a place, as the program has
+        // no write of an `any` value there to warn of.)
+        let made = |kind| ast::Expr {
+            kind,
+            span: Span::default(),
+        };
+        let any = |x: &ast::Expr| {
+            made(ast::ExprKind::As {
+                expr: Box::new(x.clone()),
+                ty: ast::TypeExpr::Internal(Ty::Any.to_raw(), Span::default()),
+            })
+        };
+        let write = made(ast::ExprKind::Assign {
+            op: None,
+            target: Box::new(made(ast::ExprKind::Index {
+                object: Box::new(any(&o)),
+                index: Box::new(k.clone()),
+                optional: false,
+            })),
+            value: Box::new(any(&v)),
+        });
+        let known = std::mem::replace(&mut ctx.narrow, before);
+        let write = self.check_expr(ctx, &write, None);
+        ctx.join(known);
+        let [key, written] = [&k, &v].map(|x| self.check_expr(ctx, x, None));
+        let ty = last.ty;
+        let written = self.coerce(written, ty);
+        let missing = seq(vec![hir::Stmt::Expr(write)], written, ty, span);
+        let last = self.unless_missing(key, missing, last);
+        let value = self.one_of(ctx, others, last, span);
         let ty = value.ty;
         Some(seq(stmts, value, ty, span))
     }
@@ -1382,7 +1416,7 @@ impl Checker<'_> {
 
     /// Drops what is known of `target`, which is written: of a property,
     /// through whatever name; of a variable's properties.
-    pub(super) fn forget_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) {
+    pub(crate) fn forget_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) {
         if let Some((key, _)) = self.path_of(ctx, target) {
             ctx.given.add(key, None);
         }

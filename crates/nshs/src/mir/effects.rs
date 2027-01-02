@@ -199,7 +199,6 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::HashNum
         | I::HashRef
         | I::HashValue
-        | I::Interpreted
         | I::FnLength
         | I::ParseInt
         | I::ArrayExtra
@@ -222,7 +221,9 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::BytesSetF64
         | I::BytesSetI64
         | I::BytesElemIndex
-        | I::BytesElemSlot => CHECK,
+        | I::BytesElemSlot
+        | I::BytesCopy
+        | I::BytesRepeat => CHECK,
         // (It reads the object's list of properties and fields.)
         I::AnyOwnAre => RUNTIME,
         // Converting to text or from JSON may call `toString` / `toJSON`.
