@@ -884,7 +884,7 @@ impl Heap {
 }
 
 /// How many names are made between two looks at whether to collect.
-const NAMES_AT_ONCE: u32 = 1024;
+const NAMES_AT_ONCE: u32 = 64;
 
 impl Heap {
     /// A new `string[]` of `"0"` up to the one before `len`. When it is time
