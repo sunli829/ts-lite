@@ -32,7 +32,9 @@ use crate::{
     diagnostics::map::{HashMap, HashSet},
     jit::{clif_ty, sig_code, Callable, Helpers},
     mir,
-    mir::{Const, ElemKind, Inst, MTy, NativeCast, Terminator, TypeTest, UnOp},
+    mir::{
+        class_tests::Chains, Const, ElemKind, Inst, MTy, NativeCast, Terminator, TypeTest, UnOp,
+    },
     runtime::{
         native::{ctx_offset, pending, type_test as tt, Helper},
         string::STR_ONE_TY,
@@ -154,7 +156,12 @@ pub(crate) fn function(
     c.tick();
     c.b.ins().jump(c.blocks[0], NO_ARGS);
 
+    let chains = Chains::of(f, live.as_ref());
     for (bi, block) in f.blocks.iter().enumerate() {
+        if chains.skips(bi) {
+            continue;
+        }
+        let chain = chains.at(bi);
         c.b.switch_to_block(c.blocks[bi]);
         c.known_const.clear();
         c.fresh_objs.clear();
@@ -169,7 +176,9 @@ pub(crate) fn function(
         let after = live.as_ref().map(|l| {
             crate::mir::live::live_after(block, l.live_out.of(bi), l.handler_live[bi].as_ref())
         });
-        for (i, inst) in block.insts.iter().enumerate() {
+        // (A chain of class tests starts with the last one.)
+        let insts = block.insts.len() - usize::from(chain.is_some());
+        for (i, inst) in block.insts[..insts].iter().enumerate() {
             let loc = block.loc_at(i).bits();
             c.cur_loc = if loc != 0 { loc } else { func_loc };
             if c.cur_loc != 0 {
@@ -190,6 +199,10 @@ pub(crate) fn function(
             c.b.set_srcloc(ir::SourceLoc::new(c.cur_loc));
         }
         c.live_across = live.as_ref().map(|l| l.live_out.of(bi).to_set());
+        if let Some(chain) = chain {
+            c.class_jump(chain);
+            continue;
+        }
         match &block.term {
             Terminator::Jump(t) => {
                 if (t.0 as usize) <= bi {

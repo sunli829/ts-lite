@@ -8,6 +8,7 @@
 mod bce;
 pub mod census;
 mod cfg;
+pub mod class_tests;
 pub mod codec;
 mod const_globals;
 mod copyprop;
