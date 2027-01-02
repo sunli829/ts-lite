@@ -290,7 +290,28 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
-    use crate::driver::plain_path;
+    use crate::{driver::plain_path, Vm};
+
+    #[test]
+    fn an_idle_program_forgets_what_it_decoded() {
+        let source = r#"
+class Named { constructor(public name: string) {} text(): string { return `<${this.name}>`; } }
+export function run(name: string): string { return new Named(name).text(); }
+"#;
+        let module = Vm::default().compile("main.ts", source).unwrap();
+        let mut vm = Vm::default();
+        vm.load_bytes(&module.to_bytes().unwrap()).unwrap();
+        for _ in 0..3 {
+            let run = vm.get_func::<(String,), String>("run").unwrap();
+            assert_eq!(run.call(&mut vm, ("a".to_string(),)).unwrap(), "<a>");
+            let funcs =
+                |vm: &Vm| (vm.machine.as_ref()).is_some_and(|m| m.program().funcs.has_decoded());
+            assert!(funcs(&vm));
+            vm.collect_gc();
+            vm.trim_memory();
+            assert!(!funcs(&vm));
+        }
+    }
 
     #[test]
     fn a_windows_verbatim_root_is_named_as_plain_path() {

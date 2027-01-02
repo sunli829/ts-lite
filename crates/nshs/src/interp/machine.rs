@@ -339,10 +339,14 @@ impl Machine {
     /// Gives the memory that is free back to the system: for a program that
     /// is idle, after a collection.
     pub fn trim(&mut self) {
-        // (Not of a program that other machines run.)
+        // (The heap has the program too, as what its classes are. What is
+        // decoded is kept when others have the program: machines that run
+        // it, or a host that keeps its module.)
+        self.heap.classes = None;
         if let Some(prog) = std::sync::Arc::get_mut(&mut self.vm.prog) {
             prog.forget_decoded();
         }
+        self.heap.classes = Some(Classes::of(&self.vm.prog, self.vm.first_class));
         if let Some(native) = &self.vm.native {
             native.take_finished();
         }
@@ -468,6 +472,11 @@ struct Classes {
 }
 
 impl Classes {
+    fn of(prog: &std::sync::Arc<Program>, first_class: u32) -> Box<Self> {
+        let prog = prog.clone();
+        Box::new(Self { prog, first_class })
+    }
+
     /// Method `func` of a class.
     fn method_of_class(&self, func: u32) -> crate::runtime::MethodOf {
         // (The same after the program is replaced.)
@@ -578,10 +587,7 @@ pub(crate) fn link(
     gc_stress: bool,
 ) -> Linked {
     heap.ics = vec![[u32::MAX, 0]; prog.n_ics as usize];
-    heap.classes = Some(Box::new(Classes {
-        prog: prog.clone(),
-        first_class: types.first_class,
-    }));
+    heap.classes = Some(Classes::of(&prog, types.first_class));
     let strings = prog.strings.iter().map(|s| heap.alloc_str(s)).collect();
     let ptr_globals = prog
         .globals

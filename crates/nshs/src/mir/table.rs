@@ -476,6 +476,13 @@ impl<T> Table<T> {
         self.ends.is_empty()
     }
 
+    /// Whether something is decoded.
+    #[cfg(test)]
+    pub fn has_decoded(&self) -> bool {
+        let block = |b: &AtomicPtr<Block<T>>| !b.load(Ordering::Acquire).is_null();
+        self.decoded.blocks.iter().any(block)
+    }
+
     /// Drops what was decoded: the items used again are decoded again.
     pub fn forget(&mut self) {
         self.decoded.forget();
